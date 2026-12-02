@@ -1,0 +1,17 @@
+{
+  "openai-suite-safety-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "mcp_openai-suite_bridge_codex_.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./hooks/pre-tool-guard.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
+}

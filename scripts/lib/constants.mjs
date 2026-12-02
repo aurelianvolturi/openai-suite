@@ -1,0 +1,161 @@
+import os from "node:os";
+import path from "node:path";
+import process from "node:process";
+import { z } from "zod";
+
+export const SERVER_NAME = "openai-suite";
+export const SERVER_VERSION = "2.0.0";
+
+export const UI_APP_URI = "ui://openai-suite/app.html";
+export const UI_MIME_TYPE = "text/html;profile=mcp-app";
+
+export const PLUGIN_DATA_DIR =
+  process.env.PLUGIN_DATA ||
+  path.join(os.tmpdir(), "antigravity-openai-suite-data");
+export const JOBS_DIR = path.join(PLUGIN_DATA_DIR, "jobs");
+export const USAGE_LEDGER_PATH = path.join(PLUGIN_DATA_DIR, "usage.jsonl");
+export const API_CODEX_HOME = path.join(PLUGIN_DATA_DIR, "codex-api-home");
+
+export const MAX_JOBS_RETAINED = Math.max(
+  10,
+  Number.parseInt(process.env.OPENAI_SUITE_MAX_JOBS || "100", 10) || 100
+);
+export const JOB_RETENTION_DAYS = Math.max(
+  1,
+  Number.parseInt(process.env.OPENAI_SUITE_RETENTION_DAYS || "14", 10) || 14
+);
+export const MAX_TIMEOUT_SEC = 1800;
+
+export const CODEX_FAMILIES = new Set(["sol", "astra", "terra", "luna"]);
+export const MODEL_ALIASES = new Map([
+  ["sol", "gpt-6.2-sol"],
+  ["astra", "gpt-6.2-astra"],
+  ["terra", "gpt-6.1-terra"],
+  ["luna", "gpt-6-luna"],
+  ["sunburst", "gpt-image-2.6-sunburst"],
+  ["flare", "gpt-image-2.6-flare"]
+]);
+
+export const EFFORT_ENUM = z.enum([
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra"
+]);
+
+export const API_EFFORT_ENUM = z.enum([
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max"
+]);
+
+export const CODEX_TIER_ENUM = z.enum([
+  "default",
+  "priority",
+  "fast",
+  "ultrafast",
+  "flex"
+]);
+
+export const API_TIER_ENUM = z.enum([
+  "auto",
+  "default",
+  "flex",
+  "priority",
+  "fast",
+  "ultrafast"
+]);
+
+export const SANDBOX_ENUM = z.enum([
+  "read-only",
+  "workspace-write",
+  "danger-full-access"
+]);
+
+export const IMAGE_QUALITY_ENUM = z.enum([
+  "auto",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max"
+]);
+
+export const IMAGE_FORMAT_ENUM = z.enum(["png", "webp", "jpeg", "gif", "svg"]);
+export const IMAGE_BACKGROUND_ENUM = z.enum(["auto", "transparent", "opaque"]);
+export const IMAGE_MODERATION_ENUM = z.enum(["auto", "low"]);
+export const IMAGE_FIDELITY_ENUM = z.enum(["low", "high"]);
+
+export const REVIEW_OUTPUT_SCHEMA = {
+  type: "object",
+  additionalProperties: false,
+  required: ["verdict", "summary", "findings", "next_steps"],
+  properties: {
+    verdict: { type: "string", enum: ["APPROVE", "NEEDS_CHANGES", "BLOCK"] },
+    summary: { type: "string" },
+    findings: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["severity", "file", "line", "title", "detail", "fix"],
+        properties: {
+          severity: { type: "string", enum: ["P0", "P1", "P2"] },
+          file: { type: "string" },
+          line: { type: "integer" },
+          title: { type: "string" },
+          detail: { type: "string" },
+          fix: { type: "string" }
+        }
+      }
+    },
+    next_steps: { type: "array", items: { type: "string" } }
+  }
+};
+
+export const RISK_PATTERNS = [
+  {
+    label: "auth/secrets",
+    re: /\b(password|passwd|secret|api_?key|access_?token|auth(?:enticat|oriz)|oauth|jwt|bearer|token|session|is_admin|permission|hmac|signature|encrypt|decrypt)\b/i
+  },
+  {
+    label: "payments/billing",
+    re: /\b(payment|billing|invoice|ledger|balance|wallet|refund|charge|price|pricing|subscription|payout|withdraw|deposit|currency|stripe|credits?)\b/i
+  },
+  {
+    label: "sql/migrations",
+    re: /\b(sql|migrat|transaction|rollback|drop\s+table|delete\s+from|truncate|insert\s+into|update\s+\w+\s+set|alter\s+table)\b/i
+  },
+  {
+    label: "concurrency/locks",
+    re: /\b(lock|mutex|semaphore|atomic|idempoten|race|asyncio\.lock|threading|weakref)\b/i
+  },
+  {
+    label: "dangerous-exec",
+    re: /(\beval\s*\(|\bexec\s*\(|shell\s*=\s*true|child_process|spawnSync?\s*\(|innerHTML|dangerouslySetInnerHTML|pickle|yaml\.load)/i
+  }
+];
+
+export const SENSITIVE_FILE_PATTERNS = [
+  /(?:^|\/)\.env(?:\.[^/]+)?$/i,
+  /(?:^|\/)\.npmrc$/i,
+  /(?:^|\/)\.netrc$/i,
+  /(?:^|\/)\.pypirc$/i,
+  /(?:^|\/)id_(?:rsa|dsa|ecdsa|ed25519)(?:\.pub)?$/i,
+  /\.(?:pem|key|p12|pfx|jks|keystore|kdbx)$/i,
+  /(?:^|\/)(?:auth|credentials|secrets?)(?:[._-][^/]*)?\.json$/i,
+  /(?:^|\/)service[-_]?account[^/]*\.json$/i
+];
+
+export const VALID_JOB_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+
+export function isSensitiveRelativePath(relPath) {
+  const normalized = String(relPath || "").replace(/\\/g, "/");
+  return SENSITIVE_FILE_PATTERNS.some((re) => re.test(normalized));
+}

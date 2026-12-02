@@ -1,0 +1,46 @@
+{
+  "name": "openai-suite-mcp",
+  "version": "2.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Dual-engine Antigravity MCP server & interactive MCP App bridging local Codex CLI (any ChatGPT subscription: Plus / Pro) and OpenAI Platform API credits.",
+  "author": "aurelianvolturi <https://github.com/aurelianvolturi>",
+  "homepage": "https://github.com/aurelianvolturi/openai-suite#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/aurelianvolturi/openai-suite.git"
+  },
+  "bugs": {
+    "url": "https://github.com/aurelianvolturi/openai-suite/issues"
+  },
+  "keywords": [
+    "antigravity",
+    "antigravity-plugin",
+    "mcp",
+    "mcp-server",
+    "mcp-app",
+    "openai",
+    "codex",
+    "codex-cli",
+    "gpt-image",
+    "responses-api",
+    "swarm"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build:ui": "node ui/build.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "check": "node --check scripts/mcp-server.mjs && node --check hooks/pre-tool-guard.mjs && npm test"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.0",
+    "zod": "^4.2.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "esbuild": "^0.25.0"
+  }
+}

@@ -1,0 +1,48 @@
+{
+  "mcpServers": {
+    "bridge": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/mcp-server.mjs"
+      ],
+      "timeoutSeconds": 1800,
+      "tools": {
+        "codex_run": {
+          "eager": true,
+          "background": "always"
+        },
+        "codex_review": {
+          "eager": true,
+          "background": "always"
+        },
+        "codex_resume": {
+          "eager": true,
+          "background": "always"
+        },
+        "codex_fork": {
+          "background": "always"
+        },
+        "openai_responses": {
+          "background": "always"
+        },
+        "openai_image_generate": {
+          "background": "always"
+        },
+        "openai_image_edit": {
+          "background": "always"
+        }
+      },
+      "env": {
+        "OPENAI_API_KEY": "${OPENAI_API_KEY}"
+      },
+      "variables": [
+        {
+          "name": "OPENAI_API_KEY",
+          "title": "OpenAI API Key (for OpenAI Platform API)",
+          "description": "Used by GPT-Image generation/editing, OpenAI Responses API, and Audio tools. Codex CLI tools use your local ChatGPT subscription login (Plus / Pro) and work without it — enter 'skip' if you only want Codex CLI right now.",
+          "link": "https://platform.openai.com/api-keys"
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,28 @@
+---
+name: openai-image
+description: >-
+  Generate or edit images (PNG, WEBP, JPEG, GIF, SVG) using OpenAI GPT-Image
+  models (gpt-image-2.6-sunburst, gpt-image-2.6-flare) funded by your OpenAI
+  Platform API credits (`OPENAI_API_KEY`). Use when the user asks for
+  OpenAI/ChatGPT image generation, transparent UI assets, icons, illustrations,
+  or image editing.
+---
+
+# OpenAI GPT-Image Generation & Editing
+
+Use `openai_image_generate` and `openai_image_edit` from the `openai-suite` MCP server to create and edit visual assets using your OpenAI Platform API credits (`OPENAI_API_KEY`). Generated assets automatically render in the inline Asset Preview UI (with light/dark/checkerboard backdrop toggles).
+
+## Model Selection
+
+- **`gpt-image-2.6-sunburst`** *(default, alias `"sunburst"`)* — highest visual fidelity, precise typography/UI details, complex editing, transparent PNG/WEBP, and SVG/GIF support.
+- **`gpt-image-2.6-flare`** *(alias `"flare"`)* — fast iteration for drafts, variations, and concept exploration.
+- **`gpt-image-1.5`** — fallback if a specific project requires 1.5 behavior.
+
+## Workflow
+
+1. Pass `cwd` (the target workspace) and an explicit `output_path`. Relative `output_path`, `image_paths`, and `mask_path` resolve against `cwd`.
+2. `output_format` is inferred from the `output_path` extension when omitted, and validated if both are provided (prevents writing mismatched format bytes).
+3. For UI icons/logos/stickers needing transparency, set `background: "transparent"` and `output_format: "png"` (or `"webp"`, optionally with `output_compression: 85`).
+4. For scalable vector icons or diagrams, set `output_format: "svg"` (`n: 1`).
+5. For editing existing files, call `openai_image_edit` with `image_paths`, optional `mask_path` (PNG where transparent pixels mark editable regions), and optional `input_fidelity: "high"` (to tightly preserve source structure) or `output_compression`.
+6. Set `return_preview: true` if you want an inline MCP image block returned immediately for visual inspection without an extra `read_file` turn; otherwise inspect via the inline Asset Preview UI or `read_file`.
