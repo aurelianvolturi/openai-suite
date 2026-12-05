@@ -41,6 +41,9 @@ if (args.length === 0) {
   writeSync(1, stdout);
   process.exitCode = exitCode;
 } else if (args.includes("exec")) {
+  if (args.at(-1) === "-") {
+    try { readFileSync(0); } catch {}
+  }
   if (process.env.FIXTURE_TURN_GATE) {
     writeSync(1, JSON.stringify({ type: "thread.started", thread_id: "live-mcp-thread" }) + "\\n");
     writeSync(1, JSON.stringify({ type: "turn.completed", usage: {

@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" alt="OpenAI & Codex Suite" width="96" height="96" />
   <h1>OpenAI &amp; Codex Suite for Antigravity</h1>
   <p>Codex CLI and OpenAI Platform API tools, a low-quota worker, and an interactive dashboard.</p>
-  <img src="https://img.shields.io/badge/version-2.1.4-10A37F" alt="Version 2.1.4" />
+  <img src="https://img.shields.io/badge/version-2.1.5-10A37F" alt="Version 2.1.5" />
   <img src="https://img.shields.io/badge/node-%3E%3D20.3-2563EB" alt="Node >= 20.3" />
 </div>
 

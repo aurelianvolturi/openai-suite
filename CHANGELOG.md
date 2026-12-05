@@ -2,6 +2,12 @@
 
 All notable changes to **OpenAI & Codex Suite** are documented in this file.
 
+## [2.1.5] - 2026-12-05
+
+### Fixed
+- **Restored visible Before/After comparison slider in Images gallery:** Anchored `.compare` inside `.asset-stage` (`position: absolute; inset: 8px; flex-direction: column`) and positioned both `.compare-before` and `.compare-after` images absolutely (`inset: 0`) so high-resolution images no longer push the `<input type="range">` slider past `.asset-stage`'s `overflow: hidden` boundary, and boosted slider track contrast on dark/checker stages.
+- **Eliminated transient Windows `EPIPE` test flake:** Drained stdin in the `CODEX_FIXTURE` test helper when invoked with `-` so fast fixture exits on Windows Node 22 never race `child.stdin.end(prompt)`.
+
 ## [2.1.4] - 2026-12-05
 
 ### Security & API Key Hardening
