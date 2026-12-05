@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { constants as fsFlags, createReadStream } from "node:fs";
 import { lstat, open, readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 
 import { jobSpeedTier, jobThroughput } from "./constants.mjs";
 import { estimateTokenCostUsd } from "./pricing.mjs";
@@ -105,15 +107,23 @@ function trackTurn(state, payload, eventTime) {
   state.lifecycleMs = end;
 }
 
+function completedLogItem(event) {
+  const payload = event?.type === "event_msg" ? event.payload : event;
+  return (payload?.type === "item_completed" || payload?.type === "item.completed") &&
+    typeof payload.item?.type === "string";
+}
+
 function processLine(line, state) {
   // Avoid parsing tool output, prompts and embedded media in the common case.
-  if (!/"(?:session_meta|turn_context|thread_settings_applied|collaboration_mode|fast_mode|ultrafast_mode|token_count|task_started|task_complete|turn_aborted)"/.test(line)) return;
+  const checkFormat = !state.hasCompletedItems && /"item[._]completed"/.test(line);
+  if (!checkFormat && !/"(?:session_meta|turn_context|thread_settings_applied|collaboration_mode|fast_mode|ultrafast_mode|token_count|task_started|task_complete|turn_aborted)"/.test(line)) return;
   let evt;
   try {
     evt = JSON.parse(line);
   } catch {
     return; // A live writer can leave the final line incomplete.
   }
+  if (checkFormat && completedLogItem(evt)) state.hasCompletedItems = true;
   const p = evt?.payload;
   if (!p || typeof p !== "object" || Array.isArray(p)) return;
 
@@ -155,12 +165,13 @@ function processLine(line, state) {
   }
 }
 
-async function readRollout(file, stat) {
+async function readRollout(file, stat, forTail) {
   const state = {
-    meta: null, snapshots: [], model: null, effort: null, service_tier: null,
+    meta: null, snapshots: [], model: null, effort: null, service_tier: null, hasCompletedItems: false,
     lifecycle: null, lifecycleMs: null, turnDurationMs: null, turnStartMs: null,
     missingTurnDuration: false, finishedTurns: new Set(), rate_limits: null
   };
+  const row = { file, mtimeMs: stat.mtimeMs, state };
   try {
     const stream = createReadStream(file, { flags: READ_FLAGS, encoding: "utf8", end: stat.size - 1 });
     const partial = [];
@@ -175,6 +186,9 @@ async function readRollout(file, stat) {
         } else {
           processLine(segment, state);
         }
+        // Tail lookup only needs the session header and format. The usage
+        // reader must continue through the remaining turns and token counts.
+        if (forTail && state.meta && state.hasCompletedItems) return row;
         start = end + 1;
       }
       if (start < chunk.length) partial.push(chunk.slice(start));
@@ -183,22 +197,22 @@ async function readRollout(file, stat) {
   } catch {
     return null;
   }
-  return { file, mtimeMs: stat.mtimeMs, state };
+  return row;
 }
 
-async function parseRollout(file, stat, cache) {
+async function parseRollout(file, stat, cache, forTail = false) {
   const cached = cache.get(file);
-  if (cached && stat.mtimeMs === cached.stat.mtimeMs && stat.size === cached.stat.size &&
-      stat.ino === cached.stat.ino && stat.ctimeMs === cached.stat.ctimeMs) return cached.parsed;
+  if (cached && (!cached.forTail || forTail) && stat.mtimeMs === cached.stat.mtimeMs && stat.size === cached.stat.size &&
+      stat.dev === cached.stat.dev && stat.ino === cached.stat.ino && stat.ctimeMs === cached.stat.ctimeMs) return cached.parsed;
   // The dashboard requests its job list and usage summary concurrently.
-  const entry = { stat, parsed: readRollout(file, stat) };
+  const entry = { stat, forTail, parsed: readRollout(file, stat, forTail) };
   cache.set(file, entry);
   const result = await entry.parsed;
   if (!result && cache.get(file) === entry) cache.delete(file);
   return result;
 }
 
-async function scan({ limit, sinceMs, codexHome }) {
+async function scan({ limit, sinceMs, codexHome, jobId }) {
   const root = path.resolve(codexHome || process.env.CODEX_HOME || path.join(os.homedir(), ".codex"), "sessions");
   if (!limit) return [];
   const paths = [];
@@ -227,14 +241,21 @@ async function scan({ limit, sinceMs, codexHome }) {
   const sessions = new Map();
   for (let i = 0; i < files.length && sessions.size < limit;) {
     const batch = files.slice(i, i + Math.min(8, limit - sessions.size));
-    const rows = await Promise.all(batch.map(({ file, stat }) => parseRollout(file, stat, cache)));
+    const rows = await Promise.all(batch.map(({ file, stat }) => parseRollout(file, stat, cache, jobId !== undefined)));
     for (const row of rows) {
       const id = row?.state.meta?.thread_id;
-      if (id && !sessions.has(id)) sessions.set(id, row);
+      if (id && (jobId === undefined || id === jobId || `local-${id}` === jobId) && !sessions.has(id)) sessions.set(id, row);
     }
     i += batch.length;
   }
   return [...sessions.values()];
+}
+
+export async function findLocalSessionLog(jobId, codexHome) {
+  const [row] = await scan({ limit: 1, sinceMs: 0, codexHome, jobId });
+  if (!row) return null;
+  const { meta, hasCompletedItems } = row.state;
+  return { job_id: `local-${meta.thread_id}`, file: row.file, cwd: meta.cwd, hasCompletedItems };
 }
 
 function sessionJob(row, sinceMs = 0, ledgerTotals) {
@@ -333,34 +354,417 @@ export async function getLocalSessionUsageSummary({
   return summary;
 }
 
-export async function readSessionTail(rolloutPath, { tailLines = 80, maxChars = 16000 } = {}) {
+// A single world_state or command record can exceed 256 KiB. Stop as soon
+// as we have the line window, with a hard byte ceiling for very large rows.
+const LOG_SCAN_BYTES = 1024 * 1024;
+const LOG_SCAN_LINES = 400;
+
+// Input has LF separators and no final line terminator. Keep the end of long
+// raw lines, including when that line was already cut by the disk window.
+export function clipRawTail(raw, tailLines, maxChars) {
+  const lines = raw.split("\n");
+  if (!tailLines || !maxChars) return { text: "", truncated: raw.length > 0 };
+  const last = lines.slice(-tailLines).join("\n");
+  const text = last.slice(-maxChars).replace(/^[\uDC00-\uDFFF]/, "");
+  return { text, truncated: lines.length > tailLines || last.length > text.length };
+}
+
+export async function readLogTailWindow(file, { tailLines = 80, maxChars = 16000 } = {}) {
   const lines = count(tailLines, 80);
   const chars = count(maxChars, 16000);
-  if (!lines || !chars) return "";
+  const empty = { text: "", records: "", offset: 0, truncated: false };
   let handle;
   try {
-    handle = await open(rolloutPath, READ_FLAGS);
+    handle = await open(file, READ_FLAGS);
     const stat = await handle.stat();
-    if (!stat.isFile()) return "";
-    // Four bytes per character covers UTF-8. Read backwards for small tails of long logs.
+    if (!stat.isFile() || !stat.size) return empty;
+    // Include a lookbehind byte to distinguish an exact line boundary from
+    // a partial JSON record. Both views use the same end-of-file snapshot.
     let end = stat.size;
-    const start = Math.max(0, end - (chars * 4 + 8));
+    const start = Math.max(0, end - Math.max(chars * 4 + 8, LOG_SCAN_BYTES + 1));
     const chunks = [];
     let newlines = 0;
-    while (end > start && newlines <= lines) {
-      const buf = Buffer.alloc(Math.min(16384, end - start));
+    while (end > start && newlines <= Math.max(lines, LOG_SCAN_LINES)) {
+      const buf = Buffer.alloc(Math.min(65536, end - start));
       end -= buf.length;
-      const { bytesRead } = await handle.read(buf, 0, buf.length, end);
-      const slice = buf.subarray(0, bytesRead);
-      for (const b of slice) if (b === 10) newlines++;
-      chunks.push(slice);
+      let n = 0;
+      while (n < buf.length) {
+        const { bytesRead } = await handle.read(buf, n, buf.length - n, end + n);
+        if (!bytesRead) return empty; // File was truncated during the read.
+        n += bytesRead;
+      }
+      for (let i = buf.indexOf(10); i !== -1; i = buf.indexOf(10, i + 1)) newlines++;
+      chunks.push(buf);
     }
-    const text = Buffer.concat(chunks.reverse()).toString("utf8").replace(/\r?\n$/, "");
-    const tail = text.split(/\r?\n/).slice(-lines).join("\n").slice(-chars);
-    return tail.replace(/^[\uDC00-\uDFFF]/, "");
+    const buf = Buffer.concat(chunks.reverse());
+    const rawStart = Math.max(0, buf.length - (chars * 4 + 8));
+    const raw = clipRawTail(buf.toString("utf8", rawStart).replace(/\r\n/g, "\n").replace(/\n$/, ""), lines, chars);
+    let first = Math.max(0, buf.length - LOG_SCAN_BYTES);
+    if ((first || end) && buf[first - 1] !== 10) {
+      const newline = buf.indexOf(10, first);
+      first = newline < 0 ? buf.length : newline + 1;
+    }
+    // Keep original line endings so byte offsets give id-less events stable
+    // identities as the window advances across polls.
+    let cursor = buf.length - (buf.at(-1) === 10 ? 2 : 1);
+    for (let i = 1; i <= LOG_SCAN_LINES && cursor >= first; i++) {
+      const newline = buf.lastIndexOf(10, cursor);
+      if (newline < first) break;
+      if (i === LOG_SCAN_LINES) first = newline + 1;
+      cursor = newline - 1;
+    }
+    return { text: raw.text, records: buf.toString("utf8", first), offset: end + first,
+      truncated: raw.truncated || rawStart > 0 || end + first > 0 };
   } catch {
-    return "";
+    return empty;
   } finally {
     await handle?.close();
   }
+}
+
+export async function readSessionTail(file, options) {
+  return (await readLogTailWindow(file, options)).text;
+}
+
+function logText(value) {
+  if (typeof value !== "string") return "";
+  return stripVTControlCharacters(value).replace(/\r\n?/g, "\n")
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, "[REDACTED]")
+    .replace(/\b(?:sk-[\w-]{12,}|gh[pousr]_[\w-]{12,}|github_pat_[\w-]{12,}|AKIA[A-Z0-9]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+)/g, "[REDACTED]")
+    .replace(/(\bBearer[ \t]+|\bAuthorization["']?\s*[:=]\s*["']?Basic[ \t]+)[\w.+/=-]+/gi, "$1[REDACTED]")
+    .replace(/((?:api[_-]?key|secret[_-]access[_-]key|private[_-]?key|token|password|secret)["']?\s*[:=]\s*|--(?:api[_-]?key|token|password|secret)\s+)(?:"(?:\\.|[^"\\])*"|'[^']*'|[^\s&,;}]+)/gi, "$1[REDACTED]")
+    .trim();
+}
+
+function clipped(text, limit) {
+  return text.length <= limit ? text : text.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, "") + "…";
+}
+
+function oneLine(value) {
+  return logText(value).replace(/\s+/g, " ");
+}
+
+function contentText(value) {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) return "";
+  return value.map(part => typeof part === "string" ? part : part?.text).filter(s => typeof s === "string").join("\n");
+}
+
+function preview(value) {
+  if (typeof value === "string" || value == null) return value ?? "";
+  // Redact before JSON escaping can obscure quoted shell arguments or
+  // turn a multiline private key into a string containing literal escapes.
+  return JSON.stringify(value, (key, field) => {
+    if (/(?:authorization|api[_-]?key|private[_-]?key|secret[_-]access[_-]key|token|password|secret)$/i.test(key)) {
+      return "[REDACTED]";
+    }
+    return typeof field === "string" ? logText(field) : field;
+  });
+}
+
+function entry(kind, status, title, summary, detail, meta, summaryLimit = 240) {
+  title = oneLine(title);
+  summary = oneLine(summary);
+  detail = logText(detail);
+  meta = oneLine(meta);
+  return {
+    kind, status, title: clipped(title, 100), summary: clipped(summary, summaryLimit),
+    detail: clipped(detail, 1200) || null, meta: clipped(meta, 120) || null,
+    previewTruncated: title.length > 100 || summary.length > summaryLimit || detail.length > 1200 || meta.length > 120
+  };
+}
+
+function messageEntry(kind, title, value, limit) {
+  const full = logText(contentText(value));
+  if (!full) return null;
+  const firstLine = oneLine(full.split("\n", 1)[0]);
+  const detail = full !== firstLine || full.length > limit ? full : null;
+  return entry(kind, "info", title, firstLine, detail, null, limit);
+}
+
+function commandText(command) {
+  if (Array.isArray(command)) {
+    if (/(?:^|\/)(?:ba|da|z|k)?sh$/.test(command[0]) && /^-[a-z]*c$/.test(command[1])) return command[2];
+    // Keep a credential's argv boundary even when its value contains spaces.
+    return command.map((arg, index) => /^--(?:api[_-]?key|token|password|secret)$/i.test(command[index - 1])
+      ? "[REDACTED]" : arg).join(" ");
+  }
+  if (typeof command !== "string") return "";
+  const shell = command.trim().match(/^(?:\/[^\s]*\/)?(?:ba|da|z|k)?sh\s+-[a-z]*c\s+([\s\S]+)$/);
+  if (!shell) return command;
+  const inner = shell[1];
+  if (!/^['"]/.test(inner)) return inner;
+  // Decode the shell-quoted argument as data. A single argument can be made
+  // up of adjoining quoted segments (e.g. shlex's quoting of apostrophes).
+  const word = /'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\([\s\S])|([^\s"'\\]+)/gy;
+  let commandWord = "";
+  let part;
+  while ((part = word.exec(inner))) {
+    commandWord += part[1] ?? part[2]?.replace(/\\(["\\$\x60\n])/g, (_, c) => c === "\n" ? "" : c) ?? part[3] ?? part[4];
+    if (word.lastIndex === inner.length || /\s/.test(inner[word.lastIndex])) return commandWord;
+  }
+  return inner; // Incomplete shell quoting in the log.
+}
+
+function durationText(ms) {
+  return Number.isFinite(ms) && ms >= 0 ? (ms / 1000).toFixed(1).replace(/\.0$/, "") + "s" : "";
+}
+
+function fileEntry(item, cwd, running) {
+  const changes = Array.isArray(item.changes) ? item.changes :
+    Object.entries(item.changes ?? {}).map(([path, change]) => ({ ...change, path }));
+  const files = changes.filter(change => typeof change?.path === "string" && change.path);
+  const names = [];
+  const list = [];
+  const diffs = [];
+  const actions = new Map();
+  for (const change of files) {
+    const file = change.path;
+    const relative = typeof cwd === "string" && path.isAbsolute(file) ? path.relative(cwd, file) : file;
+    const inside = cwd && !path.isAbsolute(relative) && !/^\.\.(?:[/\\]|$)/.test(relative);
+    names.push(inside ? relative : file.split(/[/\\]/).slice(-2).join("/"));
+    const action = change.type || change.kind?.type || change.kind;
+    const label = typeof action === "string" ? action.toLowerCase() : "change";
+    actions.set(label, (actions.get(label) || 0) + 1);
+    list.push(label + " " + file);
+    if (change.unified_diff) diffs.push(file + "\n" + change.unified_diff);
+  }
+  const count = files.length + (files.length === 1 ? " file" : " files");
+  const meta = Array.from(actions, ([label, n]) => n + " " + label + (n === 1 ? "" : "s")).join(" · ");
+  return entry("file", running ? "running" : item.status === "failed" ? "error" : "ok",
+    (running ? "Editing " : "Edited ") + count, names.join(", "), [list.join("\n"), ...diffs].join("\n\n"), meta);
+}
+
+function itemEntry(item, payload, cwd, running) {
+  const type = String(item?.type ?? "").replaceAll("_", "").toLowerCase();
+  const status = running ? "running" : item.status === "failed" || item.error ? "error" : "ok";
+  switch (type) {
+    case "commandexecution": {
+      const code = item.exit_code ?? item.exitCode;
+      const failed = code == null ? item.status === "failed" : Number(code) !== 0;
+      const elapsed = Number.isFinite(payload.completed_at_ms) && Number.isFinite(payload.started_at_ms)
+        ? payload.completed_at_ms - payload.started_at_ms : item.duration_ms;
+      const meta = [code != null && "exit " + code, durationText(elapsed)].filter(Boolean).join(" · ");
+      const output = item.aggregated_output || item.output || [item.stdout, item.stderr].filter(Boolean).join("\n");
+      const command = commandText(item.command);
+      return entry("command", running ? "running" : failed ? "error" : "ok",
+        running ? "Running command" : failed ? "Command failed" : "Ran command",
+        logText(command).replace(/\n+/g, " ↵ "), contentText(output), meta);
+    }
+    case "filechange":
+      return fileEntry(item, item.cwd || cwd, running);
+    case "agentmessage":
+      return messageEntry("message", item.phase === "commentary" ? "Progress note" : "Assistant response", item.text || item.content, 200);
+    case "usermessage":
+      return messageEntry("session", "Prompt", item.content || item.text, 180);
+    case "reasoning":
+      return messageEntry("thinking", "Thinking", contentText(item.summary_text).trim() || item.text, 200);
+    case "mcptoolcall": {
+      const error = item.error || item.result?.Err;
+      const detail = [preview(error), preview(item.arguments ?? item.args)].filter(Boolean).join("\n");
+      return entry("tool", error ? "error" : status, item.server ? "MCP · " + item.server : "MCP tool",
+        item.tool || item.name, detail);
+    }
+    case "subagentactivity":
+      return entry("tool", "info", "Subagent activity",
+        [item.kind, item.model, item.reasoning_effort, item.agent_path].filter(Boolean).join(" · "));
+    case "extension":
+    case "websearch": {
+      const web = type === "websearch" || item.kind === "web.search";
+      return entry("tool", running ? "running" : type === "extension" ? "info" : status,
+        web ? "Web search" : item.kind || "Extension", item.query || item.action?.query ||
+        (Array.isArray(item.action?.queries) && item.action.queries.join(", ")) || item.action?.url || item.name || item.kind);
+    }
+    default:
+      return null;
+  }
+}
+
+// Older rollouts only have response items. Pair calls and outputs by call_id
+// and suppress system/developer messages and internal response metadata.
+function legacyItem(item, previous) {
+  switch (item.type) {
+    case "message":
+      if (item.role === "user") return itemEntry({ ...item, type: "UserMessage" }, {});
+      if (item.role !== "assistant") return null;
+      return itemEntry({ ...item, type: "AgentMessage" }, {});
+    case "agent_message":
+      return itemEntry(item, {});
+    case "function_call":
+    case "custom_tool_call": {
+      let args = item.arguments ?? item.input;
+      if (typeof args === "string") {
+        try { args = JSON.parse(args); } catch { /* Free-form tool input. */ }
+      }
+      if (item.name === "exec_command" && args?.cmd) {
+        return entry("command", "running", "Running command", commandText(args.cmd));
+      }
+      return entry("tool", "running", "Tool call", item.name, preview(args));
+    }
+    case "function_call_output":
+    case "custom_tool_call_output": {
+      const output = contentText(item.output);
+      if (previous?.kind === "command") {
+        const exit = output.match(/(?:Process exited with code|Exit code:)\s*(-?\d+)/i)?.[1];
+        return itemEntry({ type: "CommandExecution", command: previous.summary, exit_code: exit, output }, {});
+      }
+      return entry("tool", "ok", "Tool result", previous?.summary || item.name || "Tool output", output);
+    }
+    default:
+      return null;
+  }
+}
+
+function eventEntry(event, payload, context, previous) {
+  const type = payload.type;
+  switch (type) {
+    case "item.started":
+    case "item.completed":
+    case "item_completed": {
+      if (!payload.item) return null;
+      const running = type === "item.started";
+      const result = itemEntry(payload.item, payload, context.cwd, running);
+      if (running && result) result.status = "running";
+      return result;
+    }
+    case "thread_settings_applied": {
+      const settings = payload.thread_settings ?? event.payload?.thread_settings ?? event.payload ?? payload;
+      const state = {};
+      applySettings(state, settings);
+      const policy = settings.approval_policy ?? settings.approval;
+      const approval = typeof policy === "string" ? policy : Object.keys(policy ?? {})[0];
+      const summary = [state.model, jobSpeedTier(state.service_tier).speed_tier_label,
+        state.effort && state.effort + " effort", approval && "approval " + approval].filter(Boolean);
+      return entry("session", "info", "Session configured", summary.join(" · "));
+    }
+    case "thread.started":
+      return entry("session", "info", "Session started", payload.thread_id);
+    case "turn.started":
+    case "task_started":
+      context.turnStart = timestamp(payload.started_at) ?? timestamp(event.timestamp);
+      return entry("turn", "info", "Turn started", payload.collaboration_mode_kind || payload.collaboration_mode?.mode || "Turn started");
+    case "task_complete": {
+      const start = timestamp(payload.started_at) ?? context.turnStart;
+      const end = timestamp(payload.completed_at) ?? timestamp(event.timestamp);
+      const elapsed = durationText(payload.duration_ms ?? (start != null && end != null ? end - start : null));
+      const message = payload.last_agent_message;
+      return entry("complete", "ok", "Turn completed", [elapsed && "Completed in " + elapsed, message].filter(Boolean).join(" · "), message);
+    }
+    case "turn.completed": {
+      const usage = payload.usage ?? {};
+      const compact = n => n >= 1000 ? Number((n / 1000).toFixed(1)) + "k" : String(n);
+      const tokens = [Number.isFinite(usage.input_tokens) && compact(usage.input_tokens) + " in",
+        Number.isFinite(usage.output_tokens) && compact(usage.output_tokens) + " out"].filter(Boolean);
+      return entry("complete", "ok", "Turn completed", tokens.join(" · "));
+    }
+    case "turn_aborted":
+    case "turn.failed":
+    case "error": {
+      const title = type === "turn_aborted" ? "Turn interrupted" : type === "error" ? "Error" : "Turn failed";
+      const reason = payload.message || payload.error?.message || payload.reason || preview(payload.error);
+      return entry("error", "error", title, reason || title, preview(payload.error) || reason);
+    }
+    default:
+      return event.type === "response_item" ? legacyItem(payload, previous) : null;
+  }
+}
+
+function logSummary(entries, activeStep) {
+  const summary = { total: entries.length, commands: 0, files: 0, tools: 0, messages: 0, errors: 0, warnings: 0, active_step: activeStep };
+  for (const e of entries) {
+    if (["command", "file", "tool", "message"].includes(e.kind)) summary[e.kind + "s"]++;
+    if (e.status === "error") summary.errors++;
+    if (e.status === "warn") summary.warnings++;
+  }
+  return summary;
+}
+
+const APPROVAL_CHATTER = /^(?:WARNING:\s*This thread is configured to ask a human\b|-\s*To (?:review requests|change the thread['’]s saved|disable approval prompts)\b)/i;
+const KEY_BOUNDARY = /-----(BEGIN|END) [A-Z ]*PRIVATE KEY-----/g;
+
+export function parseJobLogEntries(rawJsonlText, {
+  stderrText = "", source = "codex-cli", maxEntries = 60, cwd, hasCompletedItems = false, offset = 0, stderrOffset = 0
+} = {}) {
+  const rows = [];
+  for (const line of rawJsonlText.split("\n")) {
+    try {
+      const event = JSON.parse(line);
+      if (typeof event?.type === "string") rows.push({ event, offset });
+      if (completedLogItem(event)) hasCompletedItems = true;
+    } catch { /* Non-JSON log text and a live writer's unfinished last line. */ }
+    offset += Buffer.byteLength(line) + 1;
+  }
+  const byId = new Map();
+  const started = new Map();
+  const running = new Map();
+  const context = { cwd, turnStart: null };
+  for (const row of rows) {
+    const { event } = row;
+    const rollout = event.type === "event_msg";
+    const legacy = event.type === "response_item";
+    if (legacy && hasCompletedItems) continue;
+    if (event.type === "session_meta" || event.type === "turn_context") {
+      context.cwd = event.payload?.cwd || context.cwd;
+      continue;
+    }
+    let p = rollout || legacy ? event.payload : event;
+    if (typeof p?.type !== "string") continue;
+    if (p.thread_settings?.cwd) context.cwd = p.thread_settings.cwd;
+    const itemId = legacy ? p.call_id || p.id : p.item?.id;
+    let key = Number.isSafeInteger(itemId) ? String(itemId) : null;
+    if (typeof itemId === "string" && itemId) {
+      key = itemId.length <= 128 && logText(itemId) === itemId ? itemId : createHash("sha256").update(itemId).digest("hex");
+    }
+    const location = Number.isSafeInteger(event.ordinal) ? event.ordinal : row.offset;
+    const id = key != null ? source + ":item:" + key : source + ":" + p.type + ":" + location;
+    if (p.type === "item.started" && key != null) started.set(id, p.item);
+    const completed = p.type === "item.completed" || p.type === "item_completed";
+    if (completed && started.has(id)) {
+      p = { ...p, item: { ...started.get(id), ...p.item } };
+      started.delete(id);
+    }
+    const result = eventEntry(event, p, context, byId.get(id));
+    if (!result) {
+      if (completed && running.delete(id)) byId.delete(id);
+      continue;
+    }
+    if (result.kind === "turn" || result.kind === "complete" || ["turn.failed", "turn_aborted", "error"].includes(p.type)) {
+      running.clear();
+      started.clear();
+    } else if (result.status === "running") {
+      running.set(id, [result.title, result.summary].filter(Boolean).join(": "));
+    } else {
+      running.delete(id);
+    }
+    const ms = timestamp(event.timestamp ?? p.timestamp ?? p.completed_at ?? p.started_at) ??
+      (Number.isFinite(p.completed_at_ms) ? p.completed_at_ms : null);
+    const iso = ms != null && Number.isFinite(new Date(ms).getTime()) ? new Date(ms).toISOString() : null;
+    // Map.set preserves the position of an item.started record on completion.
+    byId.set(id, { id, ...result, timestamp: iso });
+  }
+  // A PEM block can span several stderr entries or begin outside the tail.
+  let inKey = stderrOffset > 0 && stderrText.matchAll(KEY_BOUNDARY).next().value?.[1] === "END";
+  for (const line of stderrText.split("\n")) {
+    const id = source + ":stderr:" + stderrOffset;
+    stderrOffset += Buffer.byteLength(line) + 1;
+    let visible = "", start = 0;
+    for (const boundary of line.matchAll(KEY_BOUNDARY)) {
+      if (!inKey) visible += line.slice(start, boundary.index) + "[REDACTED]";
+      inKey = boundary[1] === "BEGIN";
+      start = boundary.index + boundary[0].length;
+    }
+    if (!inKey) visible += line.slice(start);
+    const message = logText(visible);
+    if (!message || APPROVAL_CHATTER.test(message)) continue;
+    const error = /\b(?:error|fatal|failed|failure|panic(?:ked)?)\b/i.test(message);
+    const e = entry(error ? "error" : "warning", error ? "error" : "warn", error ? "Error" : "Warning", message,
+      message.length > 240 ? message : null);
+    byId.set(id, { id, ...e, timestamp: null });
+  }
+  const limit = Math.min(count(maxEntries, 60), 80);
+  const latest = limit ? Array.from(byId.values()).slice(-limit) : [];
+  const truncated = latest.length < byId.size || latest.some(e => e.previewTruncated);
+  const entries = latest.map(({ previewTruncated, ...fields }) => fields);
+  return { entries, summary: logSummary(entries, Array.from(running.values()).at(-1) ?? null), truncated };
 }

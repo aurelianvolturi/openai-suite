@@ -615,7 +615,7 @@ export function registerUiAppResourcesAndTools(server, { mode = "codex" } = {}) 
                 ? job.final_message.slice(0, 120000)
                 : ""
           },
-          tail: tail || null
+          tail: tail?.toJSON?.() ?? tail ?? null
         }
       };
     }
@@ -639,7 +639,7 @@ export function registerUiAppResourcesAndTools(server, { mode = "codex" } = {}) 
       const tail = await jobsStore.tailJobLog(job_id, { tailLines, maxChars });
       return {
         content: [{ type: "text", text: tail.ok ? "ok" : (tail.text || "Job log unavailable.") }],
-        structuredContent: tail
+        structuredContent: tail.toJSON?.() ?? tail
       };
     }
   );

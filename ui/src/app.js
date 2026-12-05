@@ -7,7 +7,7 @@ import {
 import { z } from "zod";
 
 const root = document.getElementById("root");
-const app = new App({ name: "openai-suite-ui", version: "2.1.1" }, {});
+const app = new App({ name: "openai-suite-ui", version: "2.1.2" }, {});
 const views = { dashboard: "Dashboard", code_review: "Review", image_preview: "Images" };
 const periods = ["today", "7d", "30d", "all"];
 const PAGE_SIZE = 30;
@@ -74,10 +74,35 @@ root.innerHTML = `
       <section id="panel-${view}" role="tabpanel" aria-labelledby="tab-${view}" tabindex="0" hidden></section>
     `).join("")}
   </div>
-  <dialog class="job-dialog" aria-labelledby="job-dialog-title"></dialog>
+  <dialog class="job-dialog" aria-labelledby="job-dialog-title">
+    <div class="dialog-header">
+      <div class="dialog-heading"></div>
+      <button class="btn" data-action="close-job" autofocus>Close</button>
+    </div>
+    <div class="dialog-body">
+      <div class="job-overview"></div>
+      <section class="live-log-card" aria-labelledby="live-log-title">
+        <header class="live-log-banner">
+          <div class="live-log-heading">
+            <div class="live-log-title">
+              <h3 id="live-log-title">Live Log Tail</h3>
+              <span class="pill log-badge log-badge-ok live" hidden>Live</span>
+            </div>
+            <p class="live-log-status" role="status"></p>
+          </div>
+          <div class="live-log-actions">
+            <button type="button" class="btn btn-sm" data-action="refresh-job-log"
+              aria-label="Refresh job activity log">Refresh</button>
+          </div>
+        </header>
+        <div class="live-log-content"></div>
+      </section>
+    </div>
+  </dialog>
   <div class="toast" role="status" hidden></div>`;
 
 const dialog = root.querySelector("dialog");
+const logRefresh = root.querySelector('[data-action="refresh-job-log"]');
 const toast = root.querySelector(".toast");
 const viewTabs = [...root.querySelectorAll(".tab")];
 
@@ -98,6 +123,9 @@ function string(value) {
 const numbers = new Intl.NumberFormat();
 const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
 const percentages = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 });
+const logTimes = new Intl.DateTimeFormat(undefined, {
+  hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23"
+});
 
 function fmtNum(value) {
   return numbers.format(Number(value) || 0);
@@ -301,15 +329,15 @@ async function openFile(filePath, options = {}) {
   }
 }
 
-async function copyPath(path) {
-  if (!path) return;
+async function copyText(text, success, fallback) {
+  if (!text) return;
   try {
-    await navigator.clipboard.writeText(path);
+    await navigator.clipboard.writeText(text);
   } catch {
     // Some hosts embed the app without the Clipboard API permission.
     const active = document.activeElement;
     const field = document.createElement("textarea");
-    field.value = path;
+    field.value = text;
     field.readOnly = true;
     field.className = "clipboard-field";
     (dialog.open ? dialog : document.body).append(field);
@@ -318,17 +346,17 @@ async function copyPath(path) {
       field.select();
       copied = document.execCommand?.("copy");
     } catch {
-      // The visible path is still selectable when the host blocks copying.
+      // The text remains selectable when the host blocks copying.
     } finally {
       field.remove();
       active?.focus({ preventScroll: true });
     }
     if (!copied) {
-      showToast("Select the file path to copy it.");
+      showToast(fallback);
       return;
     }
   }
-  showToast("Path copied");
+  showToast(success);
 }
 
 async function sendChatPrompt(text, { background = false } = {}) {
@@ -602,10 +630,19 @@ function selectView(view) {
 function openJob(jobId) {
   const summary = list(state.dashboard?.recent_jobs).find((job) => job?.job_id === jobId);
   if (!summary) return;
-  const current = { job: summary, loading: true };
+  redraw(dialog.querySelector(".live-log-content"), "");
+  const current = {
+    job: summary,
+    loading: true,
+    logFilter: "all",
+    expandedLogIds: new Set(),
+    rawLogOpen: false,
+    logScrolls: new Map()
+  };
   state.job = current;
   jobTriggerId = jobId;
   renderJobDialog();
+  dialog.querySelector(".dialog-body").scrollTop = 0;
   dialog.showModal();
   void refreshJob(current);
   schedulePoll();
@@ -625,9 +662,27 @@ dialog.addEventListener("close", () => {
   schedulePoll();
 });
 
+function rememberLogDisclosure(current, disclosure) {
+  if (disclosure.matches(".log-raw")) {
+    current.rawLogOpen = disclosure.open;
+  } else if (disclosure.matches(".log-entry-detail")) {
+    const id = disclosure.dataset.entryId;
+    if (disclosure.open) current.expandedLogIds.add(id);
+    else current.expandedLogIds.delete(id);
+  }
+}
+
+dialog.addEventListener("toggle", (event) => {
+  if (state.job && event.target instanceof HTMLDetailsElement) {
+    rememberLogDisclosure(state.job, event.target);
+  }
+}, true);
+
 async function refreshJob(current) {
   if (current.refreshing) return;
   current.refreshing = true;
+  const refreshHadFocus = document.activeElement === logRefresh;
+  logRefresh.disabled = true;
   const jobId = current.job.job_id;
   const loadTail = async () => {
     try {
@@ -659,7 +714,13 @@ async function refreshJob(current) {
     await Promise.all([loadDetail(), canCallTools() ? loadTail() : null]);
   } finally {
     current.refreshing = false;
-    if (state.job === current) schedulePoll();
+    if (state.job === current) {
+      logRefresh.disabled = !canCallTools();
+      if (refreshHadFocus && [document.body, dialog].includes(document.activeElement)) {
+        logRefresh.focus({ preventScroll: true });
+      }
+      schedulePoll();
+    }
   }
 }
 
@@ -950,6 +1011,149 @@ function renderDashboard() {
       data-focus="load-more" ${state.dashboardBusy ? "disabled" : ""}>Load more</button>` : ""}`;
 }
 
+const logFilters = [
+  ["all", "All", () => true],
+  ["commands", "Commands", (entry) => entry.kind === "command"],
+  ["files", "Files", (entry) => entry.kind === "file"],
+  ["messages", "Messages", (entry) => entry.kind === "message" || entry.kind === "complete"],
+  ["tools", "Tools", (entry) => entry.kind === "tool"],
+  ["issues", "Issues", (entry) => ["warn", "error"].includes(entry.status) || ["warning", "error"].includes(entry.kind)]
+];
+
+const logKinds = {
+  command: ["CMD", "ok"], file: ["FILE", "ok"], tool: ["TOOL", "info"], message: ["MSG", "info"],
+  thinking: ["THINK", "neutral"], complete: ["DONE", "ok"], session: ["STEP", "neutral"], turn: ["STEP", "neutral"],
+  warning: ["WARN", "warn"], error: ["ERR", "error"]
+};
+
+function jobLogText(tail) {
+  return string(tail?.text) || list(tail?.lines).join("\n");
+}
+
+function renderLogEntry(entry, expanded, live) {
+  const { id, kind, status, title, summary, meta, timestamp, detail } = entry;
+  const [label, defaultTone] = Object.hasOwn(logKinds, kind) ? logKinds[kind] : ["STEP", "neutral"];
+  const running = live && status === "running";
+  const tones = { warn: "warn", error: "error" };
+  const tone = running ? "ok" : Object.hasOwn(tones, status) ? tones[status] : defaultTone;
+  const time = timestamp && Number.isFinite(Date.parse(timestamp)) ? logTimes.format(new Date(timestamp)) : "";
+  const code = kind === "command" || kind === "file";
+  const detailLabel = kind === "command" ? "Show output" : kind === "file" ? "Show file details" : "Show details";
+  return `<li class="log-entry log-badge-${esc(tone)}" data-log-id="${esc(id)}">
+    <div class="log-entry-top">
+      <span class="log-badge${running ? " live" : ""}">${esc(running ? "LIVE" : label)}</span>
+      <strong>${esc(title)}</strong>
+      ${meta || time ? `<div class="log-entry-meta">
+        ${meta ? `<span>${esc(meta)}</span>` : ""}${meta && time ? '<span aria-hidden="true">·</span>' : ""}
+        ${time ? `<time datetime="${esc(timestamp)}">${esc(time)}</time>` : ""}
+      </div>` : ""}
+    </div>
+    ${summary ? `<p${code ? ' class="log-entry-cmd"' : ""}>${esc(summary)}</p>` : ""}
+    ${detail ? `<details class="log-entry-detail" data-entry-id="${esc(id)}"${expanded ? " open" : ""}>
+      <summary data-focus="log-detail-${esc(id)}">${esc(detailLabel)}</summary>
+      <pre class="pre-box log-entry-pre" tabindex="0" data-focus="log-output-${esc(id)}" aria-label="${esc(title)} details">
+${esc(detail)}</pre>
+    </details>` : ""}
+  </li>`;
+}
+
+function renderLiveLog(current, live) {
+  const { tail, tailError, logFilter } = current;
+  const entries = list(tail?.entries);
+  const summary = tail?.summary ?? {};
+  const tailText = jobLogText(tail);
+  const legacy = Boolean(tail && !Array.isArray(tail.entries));
+  const status = live ? string(summary.active_step) || "Following live updates…" :
+    entries.length ? `${fmtNum(entries.length)} recent ${entries.length === 1 ? "step" : "steps"}${tail.truncated ? " · showing latest" : ""}` :
+    legacy && tailText ? "Showing the raw activity log." :
+    tail || tailError ? "No activity recorded yet." : "Loading activity log…";
+  dialog.querySelector(".live-log-title .live").hidden = !live;
+  const statusLine = dialog.querySelector(".live-log-status");
+  if (statusLine.textContent !== status) statusLine.textContent = status;
+
+  // The job's duration can change even when the activity log is identical.
+  const fingerprint = JSON.stringify([entries, tailText, legacy, Boolean(tail?.truncated),
+    tailError || "", logFilter, live]);
+  if (current.logFingerprint === fingerprint) return;
+  current.logFingerprint = fingerprint;
+  const filterChanged = current.renderedLogFilter != null && current.renderedLogFilter !== logFilter;
+  current.renderedLogFilter = logFilter;
+  const content = dialog.querySelector(".live-log-content");
+  const log = content.querySelector(".log-tail");
+  const logScroll = log?.scrollTop ?? 0;
+  const keepScroll = log && log.scrollHeight - log.clientHeight - logScroll > 12;
+  const logTop = log?.getBoundingClientRect().top;
+  const anchor = keepScroll && !filterChanged && [...log.querySelectorAll(".log-entry")]
+    .find((entry) => entry.getBoundingClientRect().bottom > logTop);
+  const anchorOffset = anchor ? anchor.getBoundingClientRect().top - logTop : 0;
+  const focused = content.contains(document.activeElement);
+  const detailScrolls = [...content.querySelectorAll("details[open] .pre-box[data-focus]")]
+    .map((pre) => [pre.dataset.focus, pre.scrollTop]);
+  // Read the DOM as well in case a native toggle event is still queued.
+  for (const disclosure of content.querySelectorAll("details")) rememberLogDisclosure(current, disclosure);
+
+  const filters = logFilters
+    .map(([id, label, matches]) => ({ id, label, entries: entries.filter(matches) }));
+  const visible = filters.find(({ id }) => id === logFilter).entries;
+  const copy = `<div class="log-raw-actions">
+    <button type="button" class="btn btn-sm" data-action="copy-raw-log" data-focus="copy-raw-log">Copy raw log</button>
+  </div>`;
+  const updated = redraw(content, `
+    ${tailError ? notice("Log unavailable", tailError, "error") : ""}
+    ${entries.length ? `<div class="live-log-filters" role="group" aria-label="Filter job activity">
+      ${filters.map(({ id, label, entries }) =>
+        `<button type="button" class="btn btn-sm" data-action="filter-job-log" data-filter="${esc(id)}"
+          data-focus="log-filter-${esc(id)}" aria-pressed="${id === logFilter}">${esc(label)} (${esc(fmtNum(entries.length))})</button>`
+      ).join("")}
+    </div>` : ""}
+    ${legacy ? `
+      <div class="log-legacy toolbar">
+        <p class="sub">Raw log (JSONL / stderr${tail.truncated ? " · latest lines" : ""})</p>
+        ${tailText ? copy : ""}
+      </div>
+      <pre class="pre-box log-tail" tabindex="0" data-focus="log-tail" aria-label="Job activity log">
+${esc(tailText || "No log lines available.")}</pre>` :
+    entries.length || logFilter !== "all" ? `
+      <div class="log-feed log-tail" role="region" tabindex="0" data-focus="log-tail" aria-label="Job activity log">
+        ${visible.length ? `<ol role="list">${visible.map((entry) => renderLogEntry(entry, current.expandedLogIds.has(entry.id), live)).join("")}</ol>` :
+          `<div class="empty log-empty"><p>No matching log entries.</p>
+            <button type="button" class="btn btn-sm" data-action="filter-job-log" data-filter="all"
+              data-focus="log-clear-filter">Clear filter</button>
+          </div>`}
+      </div>` : ""}
+    ${tailText && !legacy ? `<details class="doctor-raw log-raw"${current.rawLogOpen ? " open" : ""}>
+      <summary data-focus="log-raw">Raw log (JSONL / stderr${tail?.truncated ? " · latest lines" : ""})</summary>
+      ${copy}
+      <pre class="pre-box log-raw-pre" tabindex="0" data-focus="log-raw-pre" aria-label="Raw job log">
+${esc(tailText)}</pre>
+    </details>` : ""}
+  `.trim());
+
+  if (!updated) return;
+  const nextLog = content.querySelector(".log-tail");
+  if (nextLog) {
+    if (filterChanged) {
+      nextLog.scrollTop = current.logScrolls.get(logFilter) ?? 0;
+    } else if (!keepScroll) {
+      nextLog.scrollTop = nextLog.scrollHeight;
+    } else {
+      const nextAnchor = anchor && nextLog.querySelector(`[data-log-id="${CSS.escape(anchor.dataset.logId)}"]`);
+      nextLog.scrollTop = nextAnchor
+        ? nextAnchor.getBoundingClientRect().top - nextLog.getBoundingClientRect().top - anchorOffset
+        : logScroll;
+    }
+  }
+  for (const [key, top] of detailScrolls) {
+    const pre = content.querySelector(`[data-focus="${CSS.escape(key)}"]`);
+    if (pre) pre.scrollTop = top;
+  }
+  if (focused && !content.contains(document.activeElement)) {
+    const target = content.querySelector('[aria-pressed="true"]') ||
+      content.querySelector('[data-focus="log-clear-filter"]') || nextLog || logRefresh;
+    target.focus({ preventScroll: true });
+  }
+}
+
 function renderJobDialog() {
   const current = state.job;
   if (!current) return;
@@ -960,21 +1164,15 @@ function renderJobDialog() {
   const outputOrigin = `job-output-${detail.job_id}`;
   const files = list(detail.files_changed).slice(0, 12);
   const errors = Array.isArray(detail.errors) ? detail.errors.join("\n") : string(detail.errors);
-  const tail = current.tail;
-  const tailText = tail?.text || list(tail?.lines).join("\n");
   const live = detail.status === "running";
-  const log = dialog.querySelector(".log-tail");
-  const keepScroll = log && log.scrollHeight - log.clientHeight - log.scrollTop > 12;
-  const logScroll = log?.scrollTop;
-  redraw(dialog, `
-    <div class="dialog-header">
-      <div class="dialog-heading">
-        <div class="toolbar"><h2 id="job-dialog-title">Codex job details</h2>${tierBadge(detail)}</div>
-        <div class="sub mono">${esc(detail.job_id)}</div>
-      </div>
-      <button class="btn" data-action="close-job" data-focus="close-job" autofocus>Close</button>
-    </div>
-    <div class="dialog-body">
+  const body = dialog.querySelector(".dialog-body");
+  const bodyScroll = body.scrollTop;
+  logRefresh.disabled = current.refreshing || !canCallTools();
+  redraw(dialog.querySelector(".dialog-heading"), `
+    <div class="toolbar"><h2 id="job-dialog-title">Codex job details</h2>${tierBadge(detail)}</div>
+    <div class="sub mono">${esc(detail.job_id)}</div>
+  `);
+  redraw(dialog.querySelector(".job-overview"), `
       <div class="toolbar">${statusPill(detail.status)}
         <span class="pill source-pill">${detail.source === "codex-cli" ? "CLI" : "MCP"}</span>
       </div>
@@ -1004,13 +1202,9 @@ function renderJobDialog() {
       ${renderFileError(outputOrigin)}
       ${detail.final_message ? `<h3>Final message</h3><pre class="pre-box">${esc(detail.final_message)}</pre>` : ""}
       ${errors ? `<h3>Errors</h3><pre class="pre-box">${esc(errors)}</pre>` : ""}
-      <h3>Live Log Tail ${tail?.truncated ? '<span class="sub">· latest lines</span>' : ""}</h3>
-      ${current.tailError ? notice("Log unavailable", current.tailError, "error") : ""}
-      <pre class="pre-box log-tail" tabindex="0" data-focus="log-tail" aria-label="Job log">${esc(tailText ||
-        (tail || current.tailError ? "No log lines available." : "Waiting for log…"))}</pre>
-    </div>`, ".dialog-body");
-  const nextLog = dialog.querySelector(".log-tail");
-  nextLog.scrollTop = keepScroll ? logScroll : nextLog.scrollHeight;
+  `);
+  renderLiveLog(current, live);
+  if (body.scrollTop !== bodyScroll) body.scrollTop = bodyScroll;
 }
 
 function findingPasses(finding) {
@@ -1305,19 +1499,17 @@ function renderFileError(origin, { copy = true } = {}) {
 }
 
 const markup = new WeakMap();
-function redraw(container, html, scrollSelector) {
-  if (markup.get(container) === html) return;
+function redraw(container, html) {
+  if (markup.get(container) === html) return false;
   markup.set(container, html);
   const active = container.contains(document.activeElement) ? document.activeElement : null;
   const focusKey = active?.dataset.focus;
   const selection = active instanceof HTMLInputElement ? [active.selectionStart, active.selectionEnd] : [];
-  const scrollTop = scrollSelector ? container.querySelector(scrollSelector)?.scrollTop : null;
-  const diagnosticsOpen = container.querySelectorAll(".doctor-raw")[0]?.open;
-  const toastInDialog = container === dialog && toast.parentElement === dialog;
+  const diagnostics = ".doctor-raw:not(.log-raw)";
+  const diagnosticsOpen = container.querySelectorAll(diagnostics)[0]?.open;
   container.innerHTML = html;
-  if (toastInDialog) dialog.append(toast);
   if (diagnosticsOpen) {
-    const details = container.querySelector(".doctor-raw");
+    const details = container.querySelector(diagnostics);
     if (details) details.open = true;
   }
   if (focusKey) {
@@ -1325,7 +1517,7 @@ function redraw(container, html, scrollSelector) {
     replacement?.focus({ preventScroll: true });
     if (selection[0] != null) replacement?.setSelectionRange(...selection);
   }
-  if (scrollTop != null) container.querySelector(scrollSelector).scrollTop = scrollTop;
+  return true;
 }
 
 const viewRenderers = { dashboard: renderDashboard, code_review: renderReview, image_preview: renderImages };
@@ -1372,6 +1564,21 @@ root.addEventListener("click", (event) => {
     case "open-job": openJob(jobId); break;
     case "close-job": closeJob(); break;
     case "cancel-job": void cancelJob(); break;
+    case "refresh-job-log":
+      if (state.job && canCallTools()) void refreshJob(state.job);
+      break;
+    case "filter-job-log": {
+      const current = state.job;
+      const { filter } = target.dataset;
+      if (!current || filter === current.logFilter || !logFilters.some(([id]) => id === filter)) break;
+      current.logScrolls.set(current.logFilter, dialog.querySelector(".log-tail")?.scrollTop ?? 0);
+      current.logFilter = filter;
+      renderJobDialog();
+      break;
+    }
+    case "copy-raw-log":
+      void copyText(jobLogText(state.job?.tail), "Copied raw log", "Select the raw log text to copy it.");
+      break;
     case "refresh": void refreshDashboard(); break;
     case "doctor": void runDoctor(); break;
     case "dismiss-doctor":
@@ -1383,7 +1590,7 @@ root.addEventListener("click", (event) => {
     case "load-more": void refreshDashboard({ more: true }); break;
     case "open-file": void openFile(file, { cwd, origin, preferOs: preferOs === "true" }); break;
     case "reveal-file": void openFile(file, { origin, preferOs: true, reveal: true }); break;
-    case "copy-path": void copyPath(file); break;
+    case "copy-path": void copyText(file, "Path copied", "Select the file path to copy it."); break;
     case "resume-thread":
     case "fork-thread": {
       const job = state.job?.job;

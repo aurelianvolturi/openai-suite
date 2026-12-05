@@ -133,7 +133,7 @@ const {
   tailJobLog
 } = await import("../scripts/lib/jobs-store.mjs");
 const { estimateTokenCostUsd, formatUsd } = await import("../scripts/lib/pricing.mjs");
-const { listLocalCodexSessions } = await import("../scripts/lib/codex-sessions.mjs");
+const { listLocalCodexSessions, parseJobLogEntries } = await import("../scripts/lib/codex-sessions.mjs");
 const { buildFriendlyDoctorReport } = await import("../scripts/lib/ui-app.mjs");
 const {
   cancelOpenAIResponse,
@@ -716,6 +716,275 @@ describe("local Codex sessions and unified jobs", () => {
     assert.equal((await tailJobLog(running.job_id, { tailLines: 1 })).text,
       JSON.stringify(task("task_started")));
     assert.equal((await tailJobLog("missing-thread")).ok, false);
+  });
+});
+
+function jsonLog(...events) {
+  return events.map(event => JSON.stringify(event) + "\n").join("");
+}
+
+function rolloutEvent(type, fields = {}) {
+  return { type: "event_msg", payload: { type, ...fields } };
+}
+
+function rolloutItem(type, fields) {
+  return rolloutEvent("item_completed", { item: { type, ...fields } });
+}
+
+async function localLogFixture() {
+  const codexHome = await makeTmpDir("log-home-");
+  const dir = path.join(codexHome, "sessions", "2026", "12", "04");
+  await fsp.mkdir(dir, { recursive: true });
+  const file = path.join(dir, "rollout-fixture.jsonl");
+  const header = { type: "session_meta", payload: { id: "log-thread", cwd: TEST_ROOT } };
+  await fsp.writeFile(file, jsonLog(header));
+  return { codexHome, file, tail: options => tailJobLog("local-log-thread", { codexHome, ...options }) };
+}
+
+function mcpLogFixture(t, id, jobsDir = JOBS_DIR) {
+  saveJobRecord({ job_id: id, status: "completed", cwd: TEST_ROOT }, jobsDir);
+  const base = path.join(jobsDir, id);
+  t.after(() => Promise.all([".json", ".jsonl", ".stderr.log"].map(s => fsp.rm(base + s, { force: true }))));
+  return { file: base + ".jsonl", stderr: base + ".stderr.log" };
+}
+
+describe("Live Log Tail parsing and storage", () => {
+  it("renders local rollout actions, shell arguments, exit codes, diffs and lifecycle events in order", async () => {
+    const { file, tail } = await localLogFixture();
+    const changed = path.join(TEST_ROOT, "src", "app.js");
+    const start = "2026-12-04T10:00:00.000Z";
+    await fsp.appendFile(file, jsonLog(
+      rolloutEvent("thread_settings_applied", { thread_settings: {
+        model: "fixture-model", service_tier: "priority", reasoning_effort: "high", approval_policy: "on-request"
+      } }),
+      { ...rolloutEvent("task_started", { collaboration_mode_kind: "plan" }), timestamp: start },
+      rolloutItem("CommandExecution", { command: ["/bin/bash", "-lc", "echo 'two words'"], exit_code: 0, stdout: "two words" }),
+      rolloutItem("CommandExecution", { command: "/bin/sh -c 'echo '\"'\"'no'\"'\"''", exit_code: 2, stderr: "bad input" }),
+      rolloutItem("FileChange", { changes: { [changed]: { type: "update", unified_diff: "-old\n+new" } } }),
+      rolloutItem("AgentMessage", { phase: "commentary", content: [{ text: "Progress\nMore detail" }] }),
+      rolloutItem("McpToolCall", { server: "docs", tool: "lookup", arguments: { page: 7 } }),
+      rolloutItem("SubAgentActivity", { kind: "finished", model: "worker", agent_path: "/helper" }),
+      rolloutItem("Extension", { kind: "web.search", action: { queries: ["first query", "second query"] } }),
+      rolloutItem("Reasoning", { summary_text: [{ text: "Consider alternatives" }] }),
+      rolloutItem("Reasoning", { summary_text: [{ text: " \t" }] }),
+      rolloutEvent("world_state"), rolloutEvent("token_usage_record"), rolloutEvent("token_count"),
+      { type: "response_item", payload: { type: "message", role: "assistant", content: [{ text: "duplicate echo" }] } },
+      { ...rolloutEvent("task_complete", { last_agent_message: "Done" }), timestamp: "2026-12-04T10:00:02.500Z" },
+      rolloutEvent("turn_aborted", { reason: "interrupted by user" })
+    ));
+    const result = await tail();
+    assert.equal(result.source, "codex-cli");
+    assert.equal(result.truncated, false);
+    const entries = result.entries;
+    assert.deepEqual(entries.map(e => e.title), ["Session configured", "Turn started", "Ran command", "Command failed",
+      "Edited 1 file", "Progress note", "MCP · docs", "Subagent activity", "Web search", "Thinking", "Turn completed", "Turn interrupted"]);
+    assert.deepEqual(entries.map(e => e.summary), ["fixture-model · Fast · high effort · approval on-request", "plan",
+      "echo 'two words'", "echo 'no'", path.join("src", "app.js"), "Progress", "lookup", "finished · worker · /helper",
+      "first query, second query", "Consider alternatives", "Completed in 2.5s · Done", "interrupted by user"]);
+    assert.deepEqual(entries.slice(2, 4).map(e => [e.status, e.meta, e.detail]),
+      [["ok", "exit 0", "two words"], ["error", "exit 2", "bad input"]]);
+    assert.equal(entries[1].timestamp, start);
+    assert.equal(entries[4].meta, "1 update");
+    assert.ok(entries[4].detail.includes(changed + "\n-old\n+new"));
+    assert.equal(entries[5].detail, "Progress\nMore detail");
+    assert.deepEqual(JSON.parse(entries[6].detail), { page: 7 });
+    assert.deepEqual(result.summary, { total: 12, commands: 2, files: 1, tools: 3, messages: 1,
+      errors: 2, warnings: 0, active_step: null });
+  });
+
+  it("redacts structured previews and the active step before clipping or escaping nested tool arguments", () => {
+    const token = "sk-fixtureOnly1234567890";
+    const secret = "private fixture phrase";
+    const raw = jsonLog(
+      rolloutItem("McpToolCall", { id: token, server: token, tool: "lookup", arguments: {
+        headers: { Authorization: "Basic YWxwaGE6YmV0YQ==" }, nested: { password: ["hidden-one", "hidden-two"] },
+        cmd: 'run PASSWORD="' + secret + '"', public: "visible argument"
+      } }),
+      rolloutItem("AgentMessage", { text: "Result\n-----BEGIN PRIVATE KEY-----\nkey-body\n-----END PRIVATE KEY-----" }),
+      rolloutItem("CommandExecution", { command: ["fixture", "--password", secret], exit_code: 0 }),
+      { type: "item.started", item: { type: "command_execution", id: "active", command: 'check --api-key "' + secret + '"' } }
+    );
+    const parsed = parseJobLogEntries(raw);
+    const structured = JSON.stringify(parsed);
+    for (const hidden of [token, "YWxwaGE6YmV0YQ==", "hidden-one", "hidden-two", "private", "phrase", "key-body"]) {
+      assert.ok(!structured.includes(hidden), hidden);
+    }
+    assert.match(parsed.entries[0].detail, /visible argument/);
+    assert.match(parsed.entries[1].detail, /Result\n\[REDACTED\]/);
+    assert.equal(parsed.entries[2].summary, "fixture --password [REDACTED]");
+    assert.equal(parsed.summary.active_step, "Running command: check --api-key [REDACTED]");
+  });
+
+  it("pairs legacy response calls with outputs, ignores internal messages and tolerates corrupt or unfinished JSONL", () => {
+    const response = (type, fields) => ({ type: "response_item", payload: { type, ...fields } });
+    const start = jsonLog(response("function_call", { call_id: "call_1", name: "exec_command",
+      arguments: JSON.stringify({ cmd: "list files" }) }));
+    const legacy = start + "broken JSON\nnull\n" + jsonLog(
+      rolloutEvent("item_completed"), // A malformed wrapper is not evidence of a modern rollout.
+      response("message", { role: "developer", content: [{ text: "internal" }] }),
+      response("message", { role: "assistant", content: [{ text: "Older answer" }] }),
+      response("function_call_output", { call_id: "call_1", output: "Exit code: 3\nlegacy output" }),
+      response("custom_tool_call", { call_id: "call_2", name: "fixture", input: "free form" }),
+      response("custom_tool_call_output", { call_id: "call_2", output: "tool output" })
+    ) + '{"type":"unfinished"';
+    const { entries, summary } = parseJobLogEntries(legacy);
+    assert.deepEqual(entries.map(e => [e.kind, e.summary]), [
+      ["command", "list files"], ["message", "Older answer"], ["tool", "fixture"]
+    ]);
+    assert.equal(entries[0].id, parseJobLogEntries(start).entries[0].id);
+    assert.equal(entries[0].meta, "exit 3");
+    assert.equal(entries[0].status, "error");
+    assert.match(entries[0].detail, /legacy output/);
+    assert.equal(entries[2].detail, "tool output");
+    assert.equal(summary.active_step, null);
+  });
+
+  it("hides multiline stderr credentials across windows while keeping later warning IDs stable", () => {
+    const header = "warning: 🪶 -----BEGIN RSA PRIVATE KEY-----\n";
+    const body = "private-fixture-line\nanother-private-line\n-----END RSA PRIVATE KEY-----\n";
+    const warning = "warning: visible diagnostic";
+    for (const [prefix, offset] of [[header, 0], ["", Buffer.byteLength(header)]]) {
+      const { entries, summary } = parseJobLogEntries("", {
+        source: "mcp", stderrText: prefix + body + warning, stderrOffset: offset
+      });
+      assert.deepEqual(entries.map(e => e.summary), prefix ? ["warning: 🪶 [REDACTED]", warning] : [warning]);
+      assert.equal(entries.at(-1).id, "mcp:stderr:" + Buffer.byteLength(header + body));
+      assert.doesNotMatch(JSON.stringify({ entries, summary }), /private-fixture|another-private/);
+    }
+  });
+
+  it("bounds entry count and Unicode previews and clears a live item with an empty completion", () => {
+    const old = Array.from({ length: 81 }, (_, i) => rolloutItem("AgentMessage", { text: "message " + i }));
+    const long = rolloutItem("AgentMessage", { text: "a".repeat(198) + "🪶" + "b".repeat(999) + "🪶tail" });
+    const result = parseJobLogEntries(jsonLog(...old, long), { maxEntries: 200 });
+    assert.equal(result.entries.length, 80);
+    assert.equal(result.entries[0].summary, "message 2");
+    const last = result.entries.at(-1);
+    assert.equal(last.summary, "a".repeat(198) + "…");
+    assert.equal(last.detail, "a".repeat(198) + "🪶" + "b".repeat(999) + "…");
+    assert.equal(result.summary.messages, 80);
+    assert.equal(result.truncated, true);
+    assert.equal(parseJobLogEntries(jsonLog(long)).truncated, true);
+    const start = { type: "item.started", item: { id: "thinking", type: "Reasoning", text: "Considering" } };
+    const done = { type: "item.completed", item: { id: "thinking", text: "" } };
+    assert.equal(parseJobLogEntries(jsonLog(start)).summary.active_step, "Thinking: Considering");
+    const cleared = parseJobLogEntries(jsonLog(start, done));
+    assert.equal(cleared.summary.active_step, null);
+    assert.deepEqual(cleared.entries, []);
+  });
+
+  it("tails across a partial UTF-8 record over 1 MiB and retains stable byte-offset IDs on append", async () => {
+    const { file, tail } = await localLogFixture();
+    const limit = 1024 * 1024;
+    const latest = jsonLog(
+      { type: "response_item", payload: { type: "message", role: "assistant", content: ["old echo"] } },
+      rolloutEvent("task_started", { collaboration_mode_kind: "plan 🪶" })
+    ).replaceAll("\n", "\r\n");
+    // The byte window starts at the second byte of the emoji inside world_state.
+    const suffix = '"}}\r\n' + latest;
+    const padding = "a".repeat(limit - 3 - Buffer.byteLength(suffix));
+    await fsp.appendFile(file, jsonLog(rolloutItem("AgentMessage", { text: "Outside the window" })) +
+      '{"type":"event_msg","payload":{"type":"world_state","blob":"🪶' + padding + suffix);
+    const first = await tail();
+    assert.equal(first.truncated, true);
+    assert.deepEqual(first.entries.map(e => e.summary), ["plan 🪶"]);
+    assert.ok(first.text.endsWith(latest.trimEnd().replaceAll("\r\n", "\n")));
+    assert.ok(!first.text.includes("\uFFFD"));
+    await fsp.appendFile(file, 'not JSON: 🪶end\n');
+    const next = await tail({ maxChars: 4 });
+    assert.equal(next.text, "end"); // The character limit splits a surrogate pair.
+    assert.deepEqual(next.entries, first.entries);
+    assert.equal(next.truncated, true);
+  });
+
+  it("keeps usage scans complete after a tail lookup and rechecks the thread after an in-place rewrite", async () => {
+    const { codexHome, file, tail } = await localLogFixture();
+    await fsp.appendFile(file, jsonLog(rolloutItem("AgentMessage", { text: "original" }),
+      rolloutEvent("token_count", { info: { total_token_usage: { total_tokens: 101 } } }),
+      rolloutEvent("task_complete")));
+    assert.equal((await tail()).entries[0].summary, "original");
+    const [session] = await listLocalCodexSessions({ codexHome });
+    assert.equal(session.status, "completed");
+    assert.equal(session.usage.total_tokens, 101);
+    // writeFile truncates and rewrites the same inode. A larger size alone
+    // cannot distinguish this replacement from an append.
+    await fsp.writeFile(file, jsonLog(
+      { type: "session_meta", payload: { id: "replacement" } },
+      rolloutEvent("world_state", { text: "x".repeat(4096) }),
+      { type: "response_item", payload: { type: "message", role: "assistant", content: ["replacement only"] } }
+    ));
+    assert.equal((await tail()).ok, false);
+    const replacement = await tailJobLog("replacement", { codexHome });
+    assert.equal(replacement.job_id, "local-replacement");
+    assert.deepEqual(replacement.entries.map(e => e.summary), ["replacement only"]);
+  });
+
+  it("uses the lookbehind byte to distinguish a complete record from a parseable fragment at exactly 1 MiB", async () => {
+    const event = jsonLog(rolloutItem("AgentMessage", { text: "At the boundary" }));
+    const filler = jsonLog(rolloutEvent("world_state", { text: "" }));
+    const padding = "x".repeat(1024 * 1024 - Buffer.byteLength(event + filler));
+    for (const prefix of ["", "broken record before cutoff "]) {
+      const { file, tail } = await localLogFixture();
+      await fsp.appendFile(file, prefix + event + jsonLog(rolloutEvent("world_state", { text: padding })));
+      const result = await tail({ maxChars: 10 });
+      assert.equal(result.truncated, true);
+      assert.deepEqual(result.entries.map(e => e.summary), prefix ? [] : ["At the boundary"]);
+      assert.equal(result.text.length, 10);
+    }
+  });
+
+  it("upgrades concurrent MCP items in place, clears completed live steps and classifies stderr", async t => {
+    const id = "mcp-live-tail";
+    const { file, stderr } = mcpLogFixture(t, id);
+    const start = (id, command) => ({ type: "item.started", item: { id, type: "command_execution", command } });
+    const finish = (id, fields) => ({ type: "item.completed", item: { id, ...fields } });
+    await fsp.writeFile(file, jsonLog({ type: "turn.started" }, start("A", "first"), start("B", "second")));
+    const current = await tailJobLog(id);
+    const ids = current.entries.map(e => e.id);
+    assert.equal(current.summary.active_step, "Running command: second");
+    await fsp.appendFile(file, jsonLog(finish("B", { exit_code: 1, aggregated_output: "failed B" })));
+    const partial = await tailJobLog(id, { tailLines: 1 });
+    assert.deepEqual(partial.entries.map(e => [e.id, e.summary, e.detail]), [[ids[2], "second", "failed B"]]);
+    assert.equal(partial.summary.active_step, "Running command: first");
+    await fsp.appendFile(file, jsonLog(finish("A", { exit_code: 0 })));
+    const done = await tailJobLog(id);
+    assert.deepEqual(done.entries.map(e => e.id), ids);
+    assert.deepEqual(done.entries.map(e => e.status), ["info", "ok", "error"]);
+    assert.equal(done.summary.active_step, null);
+    await fsp.appendFile(file, jsonLog(
+      finish("files", { type: "file_change", changes: [{ path: "one", kind: "add" }, { path: "two", kind: "update" }] }),
+      { type: "turn.completed", usage: { input_tokens: 1200, output_tokens: 40 } },
+      { type: "turn.started" }, start("C", "last"), { type: "turn.failed", error: { message: "provider unavailable" } }
+    ));
+    await fsp.writeFile(stderr, "WARNING: This thread is configured to ask a human\nwarning: retrying\nfatal: retry failed\n");
+    const final = await tailJobLog(id);
+    assert.equal(final.entries[3].summary, "one, two");
+    assert.equal(final.entries[3].meta, "1 add · 1 update");
+    assert.deepEqual(final.entries.slice(4).map(e => [e.title, e.summary]), [
+      ["Turn completed", "1.2k in · 40 out"], ["Turn started", "Turn started"], ["Running command", "last"],
+      ["Turn failed", "provider unavailable"], ["Warning", "warning: retrying"], ["Error", "fatal: retry failed"]
+    ]);
+    assert.deepEqual(final.summary, { total: 10, commands: 3, files: 1, tools: 0, messages: 0,
+      errors: 3, warnings: 1, active_step: null });
+    assert.match(final.text, /fatal: retry failed$/);
+  });
+
+  it("returns empty activity for absent and empty files while preserving the enumerable raw-tail contract", async t => {
+    const id = "mcp-empty-tail";
+    const { file, stderr } = mcpLogFixture(t, id);
+    const absent = await tailJobLog(id);
+    await Promise.all([fsp.writeFile(file, ""), fsp.writeFile(stderr, "")]);
+    for (const tail of [absent, await tailJobLog(id), await tailJobLog("no-such-job", { codexHome: await makeTmpDir() })]) {
+      assert.deepEqual(Object.keys(tail).sort(), ["job_id", "ok", "source", "text"]);
+      assert.equal(tail.ok, tail.job_id === id);
+      assert.equal(tail.source, tail.ok ? "mcp" : null);
+      assert.equal(tail.text, "");
+      assert.equal(tail.truncated, false);
+      assert.deepEqual(tail.entries, []);
+      assert.deepEqual(tail.summary, { total: 0, commands: 0, files: 0, tools: 0, messages: 0,
+        errors: 0, warnings: 0, active_step: null });
+      assert.deepEqual(JSON.parse(JSON.stringify(tail)), { ...tail, truncated: false, entries: [], summary: tail.summary });
+    }
   });
 });
 
@@ -1917,6 +2186,39 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
     return client;
   }
 
+  for (const transport of ["stdio", "in-memory"]) {
+    it(`exposes every structured tail field through ${transport} MCP`, async t => {
+      const data = await makeTmpDir("log-protocol-");
+      const id = "mcp-log-protocol";
+      const { file } = mcpLogFixture(t, id, transport === "stdio" ? path.join(data, "jobs") : JOBS_DIR);
+      const row = { type: "item.started", item: { id: "s1", type: "command_execution", command: "fixture" } };
+      await fsp.writeFile(file, jsonLog(row));
+      let client;
+      if (transport === "stdio") {
+        client = await connectStdio(t, "mcp-codex-server.mjs", { PLUGIN_DATA: data });
+      } else {
+        client = new Client({ name: "tail-test", version: "1" });
+        const [local, remote] = InMemoryTransport.createLinkedPair();
+        await Promise.all([client.connect(local), createServer({ mode: "codex" }).connect(remote)]);
+        t.after(() => client.close());
+      }
+      const args = { job_id: id };
+      const call = (name, extra) => client.callTool({ name, arguments: { ...args, ...extra } });
+      const { isError, structuredContent: tail } = await call("app_tail_job_log");
+      assert.equal(isError, undefined);
+      assert.deepEqual(tail, {
+        ok: true, job_id: id, source: "mcp", text: JSON.stringify(row), truncated: false,
+        entries: [{ id: "mcp:item:s1", kind: "command", status: "running", title: "Running command",
+          summary: "fixture", detail: null, meta: null, timestamp: null }],
+        summary: { total: 1, commands: 1, files: 0, tools: 0, messages: 0, errors: 0,
+          warnings: 0, active_step: "Running command: fixture" }
+      });
+      assert.deepEqual((await call("app_get_job_detail")).structuredContent.tail, tail);
+      assert.deepEqual((await call("app_tail_job_log", { max_chars: 5 })).structuredContent,
+        { ...tail, text: tail.text.slice(-5), truncated: true });
+    });
+  }
+
   async function seedGallery(dataDir) {
     const asset = {
       asset_id: "gallery-fixture",
@@ -2356,7 +2658,7 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
     }
   });
 
-  async function mountApp({ callServerTool, request, toolName = "codex_status", assetKey }) {
+  async function mountApp({ callServerTool, request, toolName = "codex_status", assetKey, setupDom }) {
     const [{ runInNewContext }, { transform }, { z }, source] = await Promise.all([
       import("node:vm"), import("esbuild"), import("zod"),
       fsp.readFile(path.join(PLUGIN_ROOT, "ui", "src", "app.js"), "utf8")
@@ -2372,7 +2674,10 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
       getAttribute: () => "panel-dashboard",
       setAttribute: () => { renderCount++; }
     };
-    const element = { addEventListener() {}, contains: () => false, querySelectorAll: () => [], focus() {} };
+    const element = {
+      addEventListener() {}, contains: () => false, querySelectorAll: () => [], querySelector: () => null,
+      focus() { document.activeElement = this; }
+    };
     const root = {
       ...element,
       append(child) { child.parentElement = this; },
@@ -2405,10 +2710,11 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
     const timers = new Map();
     let now = Date.parse("2026-01-01T10:00:00Z");
     let nextTimerId = 0;
+    const browserGlobals = setupDom?.({ document, root, nodes, element });
     runInNewContext(code, {
       require: name => name === "@modelcontextprotocol/ext-apps" ? { App: TestApp } : { z },
       document, window: { addEventListener: (name, handler) => windowHandlers.set(name, handler) },
-      AbortController, URL, HTMLInputElement: class {},
+      AbortController, URL, HTMLInputElement: class {}, ...browserGlobals,
       Date: class extends Date { static now() { return now; } },
       clearTimeout: id => timers.delete(id),
       setTimeout(callback, delay) {
@@ -2441,6 +2747,251 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
     };
     return { bridge, click, nodes, setHidden, windowEvent, advanceTime, renderCount: () => renderCount };
   }
+
+  async function mountJobLog(tail, { status = "running", clipboard, execCommand } = {}) {
+    const calls = [];
+    const fixture = { tail, job: { job_id: "log-job", source: "mcp", status } };
+    const dashboard = () => ({ view: "dashboard", recent_jobs: [fixture.job], recent_assets: [],
+      active_job_count: Number(fixture.job.status === "running") });
+    const ui = await mountApp({
+      callServerTool({ name, arguments: args }) {
+        calls.push({ name, args });
+        const responses = { app_refresh_dashboard: dashboard(), app_get_job_detail: { job: fixture.job },
+          app_tail_job_log: fixture.tail };
+        assert.ok(Object.hasOwn(responses, name), name);
+        return { structuredContent: responses[name] };
+      },
+      setupDom({ document, root, element }) {
+        const dialog = root.querySelector("dialog");
+        const content = root.querySelector(".live-log-content");
+        Object.assign(dialog, {
+          querySelector: s => s === ".log-tail" ? content.querySelector(s) : root.querySelector(s),
+          showModal() { this.open = true; }, append: root.append
+        });
+        document.activeElement = document.body = {};
+        document.createElement = tag => {
+          assert.equal(tag, "textarea");
+          return { ...element, select() { document.activeElement = this; }, remove() { this.parentElement = null; } };
+        };
+        document.execCommand = cmd => execCommand(cmd, document.activeElement);
+        fixture.document = document;
+        fixture.root = root;
+        return { navigator: { clipboard }, CSS: { escape: s => s } };
+      }
+    });
+    ui.bridge.ontoolresult({ structuredContent: dashboard() });
+    ui.click("open-job", { jobId: fixture.job.job_id });
+    await new Promise(setImmediate);
+    return { ...ui, fixture, calls, content: ui.nodes.get(".live-log-content") };
+  }
+
+  it("ships the live log renderer and stylesheet built from the current UI sources", async () => {
+    const [{ build }, html, css] = await Promise.all([import("esbuild"),
+      fsp.readFile(path.join(PLUGIN_ROOT, "ui/dist/app.html"), "utf8"),
+      fsp.readFile(path.join(PLUGIN_ROOT, "ui/src/styles.css"), "utf8")]);
+    const bundle = await build({ absWorkingDir: PLUGIN_ROOT, entryPoints: ["ui/src/app.js"], bundle: true,
+      format: "iife", platform: "browser", target: "es2022", minify: true, write: false });
+    const normalized = html.replaceAll("\r\n", "\n");
+    assert.ok(normalized.includes("<script>" + bundle.outputFiles[0].text.replace(/<\/script/gi, "<\\/script").replaceAll("\r\n", "\n") + "</script>"),
+      "rebuild ui/dist/app.html after changing ui/src/app.js");
+    assert.ok(normalized.includes("<style>" + css.replaceAll("\r\n", "\n") + "</style>"));
+  });
+
+  it("renders a live summary and treats every untrusted feed field and raw text as literal text", async () => {
+    const mark = `"'<tag>&`;
+    const escaped = "&quot;&#39;&lt;tag&gt;&amp;";
+    const entry = { kind: "command", status: "running" };
+    for (const key of ["id", "title", "detail", "summary", "meta"]) entry[key] = key + mark;
+    const { nodes, content, fixture } = await mountJobLog({ entries: [entry], text: "raw" + mark, truncated: true,
+      summary: { active_step: "active" + mark, commands: 1, files: 2, warnings: 1, errors: 2 } });
+    assert.match(fixture.root.innerHTML, /<h3 id="live-log-title">Live Log Tail<\/h3>/);
+    assert.equal(nodes.get(".live-log-status").textContent, "active" + mark);
+    assert.equal(nodes.get(".live-log-title .live").hidden, false);
+    assert.ok(!fixture.root.innerHTML.includes("live-log-counts"));
+    assert.equal(nodes.has(".live-log-counts"), false);
+    const html = content.innerHTML;
+    assert.ok(!html.includes("<tag>"));
+    for (const attr of ["data-log-id", "data-entry-id"]) assert.ok(html.includes(attr + '="id' + escaped + '"'));
+    for (const key of ["title", "summary", "meta", "detail", "raw"]) assert.ok(html.includes(key + escaped), key);
+    assert.match(html, /class="log-feed log-tail"[^>]+role="region"/);
+    assert.match(html, />LIVE<\/span>/);
+    assert.match(html, /Raw log \(JSONL \/ stderr · latest lines\)/);
+  });
+
+  it("filters all six activity categories and clears an empty selection", async () => {
+    const entries = [
+      ["command", "error"], ["file", "ok"], ["message", "info"], ["complete", "ok"], ["tool", "info"], ["warning", "warn"]
+    ].map(([kind, status]) => ({ id: kind, title: kind, kind, status }));
+    const { click, content, fixture, advanceTime } = await mountJobLog({ entries, summary: { tools: 1, warnings: 1 } });
+    for (const [label, expected] of [
+      ["All", entries.map(e => e.id)], ["Commands", ["command"]], ["Files", ["file"]],
+      ["Messages", ["message", "complete"]], ["Tools", ["tool"]], ["Issues", ["command", "warning"]]
+    ]) {
+      const filter = label.toLowerCase();
+      assert.ok(content.innerHTML.includes(">" + label + " (" + expected.length + ")</button>"));
+      click("filter-job-log", { filter });
+      assert.ok(content.innerHTML.includes('data-focus="log-filter-' + filter + '" aria-pressed="true"'));
+      assert.deepEqual([...content.innerHTML.matchAll(/data-log-id="([^"]+)"/g)].map(m => m[1]), expected);
+    }
+    fixture.tail = { entries: [entries[1]], summary: { files: 1 } };
+    await advanceTime(3500);
+    assert.match(content.innerHTML, /aria-pressed="true">Issues \(0\)/);
+    assert.match(content.innerHTML, /No matching log entries/);
+    assert.match(content.innerHTML, /data-filter="all"\s+data-focus="log-clear-filter">Clear filter/);
+    click("filter-job-log", { filter: "all" });
+    assert.match(content.innerHTML, /aria-pressed="true">All \(1\)/);
+    assert.match(content.innerHTML, /data-log-id="file"/);
+  });
+
+  it("keeps disclosures, filter, focus and scroll anchor through a changed 3.5s poll and skips quiet redraws", async () => {
+    const command = id => ({ id, kind: "command", status: "ok", title: id, detail: "output" });
+    const tail = { entries: ["one", "two", "three"].map(command), text: "raw lines", summary: { commands: 3 } };
+    const { click, nodes, calls, advanceTime, fixture, content } = await mountJobLog(tail);
+    click("filter-job-log", { filter: "commands" });
+    const body = nodes.get(".dialog-body");
+    body.scrollTop = 73;
+    // The VM has no layout engine. Give the renderer a viewport with 100px
+    // rows. Replacing innerHTML detaches focus and resets the new viewport.
+    const { document } = fixture;
+    const makeLayout = (html) => {
+      const log = { scrollTop: 0, clientHeight: 100, getBoundingClientRect: () => ({ top: 10 }) };
+      const rows = [...html.matchAll(/data-log-id="([^"]+)"/g)].map(([_, id], i) => ({
+        dataset: { logId: id }, getBoundingClientRect: () => ({ top: 10 + i * 100 - log.scrollTop, bottom: 110 + i * 100 - log.scrollTop })
+      }));
+      log.scrollHeight = rows.length * 100;
+      log.querySelectorAll = () => rows;
+      log.querySelector = s => rows.find(row => s === '[data-log-id="' + row.dataset.logId + '"]');
+      const raw = { matches: s => s === ".log-raw", open: /class="doctor-raw log-raw" open/.test(html) };
+      const detail = { dataset: { entryId: "two" }, matches: s => s === ".log-entry-detail",
+        open: /data-entry-id="two" open/.test(html) };
+      const pre = key => ({ dataset: { focus: key }, scrollTop: 0, focus() { document.activeElement = this; } });
+      return { log, raw, detail, output: pre("log-output-two"), rawPre: pre("log-raw-pre") };
+    };
+    let html = content.innerHTML;
+    let layout = makeLayout(html);
+    let writes = 0;
+    Object.defineProperty(content, "innerHTML", { get: () => html, set(value) {
+      writes++;
+      html = value;
+      layout = makeLayout(html);
+      document.activeElement = document.body;
+      body.scrollTop = 0;
+    } });
+    content.contains = node => [layout.output, layout.rawPre].includes(node);
+    content.querySelectorAll = s => {
+      if (s === "details") return [layout.raw, layout.detail];
+      if (s === "details[open] .pre-box[data-focus]") return [
+        ...(layout.raw.open ? [layout.rawPre] : []), ...(layout.detail.open ? [layout.output] : [])
+      ];
+      return [];
+    };
+    content.querySelector = s => s === ".log-tail" ? layout.log :
+      [layout.output, layout.rawPre].find(pre => s === '[data-focus="' + pre.dataset.focus + '"]');
+    layout.raw.open = layout.detail.open = true;
+    layout.rawPre.scrollTop = 47;
+    layout.output.scrollTop = 28;
+    layout.log.scrollTop = 120; // "two" is 20px above the viewport.
+    layout.output.focus();
+    const tails = () => calls.filter(c => c.name === "app_tail_job_log").length;
+    await advanceTime(3499);
+    assert.equal(tails(), 1);
+    await advanceTime(1);
+    assert.equal(tails(), 2);
+    assert.equal(writes, 0);
+    fixture.tail = { ...tail, summary: { ...tail.summary, active_step: "A new live step" } };
+    await advanceTime(3500);
+    assert.equal(nodes.get(".live-log-status").textContent, "A new live step");
+    assert.equal(writes, 0);
+    fixture.tail = { ...tail, entries: [command("new"), ...tail.entries] };
+    await advanceTime(3500);
+    assert.equal(writes, 1);
+    assert.match(html, /aria-pressed="true">Commands \(4\)/);
+    assert.equal(layout.raw.open, true);
+    assert.equal(layout.detail.open, true);
+    assert.equal(layout.log.scrollTop, 220);
+    assert.equal(body.scrollTop, 73);
+    assert.equal(layout.rawPre.scrollTop, 47);
+    assert.equal(layout.output.scrollTop, 28);
+    assert.equal(document.activeElement, layout.output);
+    // Readers at the bottom follow new output.
+    layout.log.scrollTop = layout.log.scrollHeight - layout.log.clientHeight;
+    fixture.tail = { ...tail, entries: [...fixture.tail.entries, command("last")] };
+    await advanceTime(3500);
+    assert.ok(layout.log.scrollTop >= layout.log.scrollHeight - layout.log.clientHeight);
+  });
+
+  it("drops stale live indicators on completion and manually refreshes a finished job", async () => {
+    const entry = { id: "cmd", kind: "command", title: "Command", status: "running" };
+    const { click, advanceTime, fixture, content, calls, nodes } = await mountJobLog({
+      entries: [entry], text: "first", summary: { active_step: "Last live command" }
+    });
+    fixture.job = { ...fixture.job, status: "completed" };
+    await advanceTime(3500);
+    assert.equal(nodes.get(".live-log-title .live").hidden, true);
+    assert.equal(nodes.get(".live-log-status").textContent, "1 recent step");
+    assert.doesNotMatch(content.innerHTML, />LIVE</);
+    const count = () => calls.filter(c => c.name === "app_tail_job_log").length;
+    const before = count();
+    await advanceTime(10000);
+    assert.equal(count(), before);
+    const refresh = nodes.get('[data-action="refresh-job-log"]');
+    assert.match(fixture.root.innerHTML, /<button[^>]+data-action="refresh-job-log"[^>]*>Refresh<\/button>/);
+    assert.equal(refresh.disabled, false);
+    refresh.focus();
+    fixture.tail = { entries: [], text: "manual replacement" };
+    click("refresh-job-log");
+    assert.equal(refresh.disabled, true);
+    fixture.document.activeElement = fixture.document.body; // Native disabled buttons relinquish focus.
+    await new Promise(setImmediate);
+    assert.equal(refresh.disabled, false);
+    assert.equal(fixture.document.activeElement, refresh);
+    assert.equal(count(), before + 1);
+    assert.match(content.innerHTML, /manual replacement/);
+    assert.doesNotMatch(content.innerHTML, /data-log-id=/);
+  });
+
+  it("copies structured raw text and falls back to selecting a temporary field for a legacy tail", async () => {
+    const copied = [];
+    const raw = "<literal> & text\nnext";
+    const ui = await mountJobLog({ text: raw, entries: [] }, {
+      clipboard: { writeText: async value => copied.push(value) }
+    });
+    assert.match(ui.content.innerHTML, /data-action="copy-raw-log"/);
+    ui.click("copy-raw-log");
+    await new Promise(setImmediate);
+    assert.deepEqual(copied, [raw]);
+    assert.equal(ui.nodes.get(".toast").textContent, "Copied raw log");
+
+    let field;
+    let allowCopy = true;
+    const legacy = await mountJobLog({ text: raw }, {
+      status: "completed", clipboard: { writeText() { throw new Error("Permission denied"); } },
+      execCommand(cmd, selection) {
+        assert.equal(cmd, "copy");
+        assert.equal(selection.parentElement, legacy.nodes.get("dialog"));
+        assert.equal(selection.readOnly, true);
+        field = selection;
+        return allowCopy;
+      }
+    });
+    assert.match(legacy.content.innerHTML, /class="pre-box log-tail"[\s\S]*&lt;literal&gt; &amp; text\nnext/);
+    assert.doesNotMatch(legacy.content.innerHTML, /class="log-feed|<details|data-action="filter-job-log"/);
+    assert.equal(legacy.nodes.get(".live-log-status").textContent, "Showing the raw activity log.");
+    const focused = legacy.nodes.get('[data-action="refresh-job-log"]');
+    focused.focus();
+    for (allowCopy of [true, false]) {
+      legacy.click("copy-raw-log");
+      await new Promise(setImmediate);
+      assert.equal(field.value, raw);
+      assert.equal(field.parentElement, null);
+      assert.equal(legacy.fixture.document.activeElement, focused);
+      assert.equal(legacy.nodes.get(".toast").textContent, allowCopy ? "Copied raw log" : "Select the raw log text to copy it.");
+    }
+    legacy.fixture.tail = { lines: ["legacy first", "legacy last"] };
+    legacy.click("refresh-job-log");
+    await new Promise(setImmediate);
+    assert.match(legacy.content.innerHTML, /legacy first\nlegacy last<\/pre>/);
+  });
 
   it("polls a visible dashboard at the idle cadence and follows discovered active jobs across views", async () => {
     const idle = { view: "dashboard", active_job_count: 0, recent_jobs: [], recent_assets: [] };

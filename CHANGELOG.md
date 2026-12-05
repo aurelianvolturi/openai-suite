@@ -2,6 +2,15 @@
 
 All notable changes to **OpenAI & Codex Suite** are documented in this file.
 
+## [2.1.2] - 2026-12-05
+
+### Added
+- **Structured Live Log Tail parser** for both local Codex CLI rollouts (`~/.codex/sessions`) and MCP job logs (`PLUGIN_DATA/jobs`): `tailJobLog()` and `app_tail_job_log` now return structured `entries[]` and `summary` (`total`, `commands`, `files`, `tools`, `messages`, `errors`, `warnings`, `active_step`) alongside the bounded raw `text` tail, scanning up to 1 MiB / 400 lines while filtering bookkeeping noise (`world_state`, `token_count`, `token_usage_record`), unwrapping shell wrappers, upgrading live `item.started` → `item.completed` entries in place, and redacting credentials (including multiline PEM blocks in `stderr`).
+- **Redesigned Live Log Tail UI** inside **Codex job details** matching the Health Check card: live `● Live` pulsing status banner and active step readout, 6 clickable filter pills (`All`, `Commands`, `Files`, `Messages`, `Tools`, `Issues`), high-contrast activity rows (`LIVE`, `CMD`, `FILE`, `TOOL`, `MSG`, `DONE`, `WARN`, `ERR`) with expandable command/diff details, state preservation (open `<details>`, active filter, focus, and scroll anchor) across 3.5s live polls with zero-flicker quiet updates, and a collapsed `Raw log (JSONL / stderr)` drawer with **Copy raw log** and legacy fallback.
+
+### Changed
+- Expanded automated test suite from 83 to **101 passing tests** (+18 Live Log Tail backend, protocol, and UI tests).
+
 ## [2.1.1] - 2026-12-05
 
 ### Added

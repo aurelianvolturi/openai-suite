@@ -16,7 +16,9 @@ import {
   VALID_JOB_ID_RE
 } from "./constants.mjs";
 import { atomicWriteFileSync, ensurePrivateDir, ensurePrivateDirSync } from "./config.mjs";
-import { getLocalSessionUsageSummary, listLocalCodexSessions, readSessionTail } from "./codex-sessions.mjs";
+import {
+  clipRawTail, findLocalSessionLog, getLocalSessionUsageSummary, listLocalCodexSessions, parseJobLogEntries, readLogTailWindow
+} from "./codex-sessions.mjs";
 import { estimateTokenCostUsd } from "./pricing.mjs";
 
 const TOKEN_FIELDS = [
@@ -667,23 +669,34 @@ export async function summarizeUsage({
   return summary;
 }
 
+function jobTailResult(job_id, source, text, { entries, summary, truncated }) {
+  const tail = { ok: source !== null, job_id, source, text };
+  // Existing JS clients enumerate the four raw-tail fields. Expose activity
+  // directly on the object and include it whenever the tail travels over MCP.
+  return Object.defineProperties(tail, {
+    entries: { value: entries }, summary: { value: summary }, truncated: { value: truncated },
+    toJSON: { value() { return { ...this, truncated, entries, summary }; } }
+  });
+}
+
 export async function tailJobLog(jobId, { tailLines = 80, maxChars = 16000, codexHome } = {}) {
   const options = { tailLines: pageSize(tailLines), maxChars: pageSize(maxChars) };
-  const missing = { ok: false, job_id: jobId, source: null, text: "" };
-  if (typeof jobId !== "string") return missing;
-  if (readJobRecord(jobId)) {
-    const [jsonl, stderr] = await Promise.all([".jsonl", ".stderr.log"].map((suffix) =>
-      readSessionTail(path.join(JOBS_DIR, jobId + suffix), options)));
-    const text = options.tailLines && options.maxChars
-      ? [jsonl, stderr].filter(Boolean).join("\n").split("\n").slice(-options.tailLines)
-        .join("\n").slice(-options.maxChars) : "";
-    return { ok: true, job_id: jobId, source: "mcp", text };
-  }
-  const local = await listLocalCodexSessions({ limit: Infinity, codexHome });
-  const session = local.find((job) => job.job_id === jobId || job.thread_id === jobId);
-  if (!session) return missing;
-  const text = await readSessionTail(session.rollout_path, options);
-  return { ok: true, job_id: session.job_id, source: "codex-cli", text };
+  const job = readJobRecord(jobId);
+  const session = !job && typeof jobId === "string" && jobId ? await findLocalSessionLog(jobId, codexHome) : null;
+  if (!job && !session) return jobTailResult(jobId, null, "", parseJobLogEntries(""));
+  const source = job ? "mcp" : "codex-cli";
+  const file = job ? path.join(JOBS_DIR, jobId + ".jsonl") : session.file;
+  const [jsonl, stderr] = await Promise.all([
+    readLogTailWindow(file, options),
+    job && readLogTailWindow(path.join(JOBS_DIR, jobId + ".stderr.log"), options)
+  ]);
+  const raw = clipRawTail([jsonl.text, stderr?.text].filter(Boolean).join("\n"), options.tailLines, options.maxChars);
+  const activity = parseJobLogEntries(jsonl.records, {
+    source, maxEntries: options.tailLines, cwd: (job || session).cwd, hasCompletedItems: session?.hasCompletedItems,
+    offset: jsonl.offset, stderrText: stderr?.records, stderrOffset: stderr?.offset
+  });
+  activity.truncated ||= jsonl.truncated || !!stderr?.truncated || raw.truncated;
+  return jobTailResult(session?.job_id ?? jobId, source, raw.text, activity);
 }
 
 async function readAssetManifest() {
