@@ -520,6 +520,10 @@ ul { padding-inline-start: 20px; margin: 8px 0 0; overflow-wrap: anywhere; }
 .notice-info { background: var(--bg-2); }
 .notice pre { max-height: 240px; overflow: auto; }
 .verdict-title { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 15px; font-weight: 700; }
+.review-header > div { min-width: 0; }
+.review-toolbar { flex-wrap: nowrap; max-width: 100%; }
+.review-picker { width: 290px; min-width: 0; max-width: 100%; text-overflow: ellipsis; }
+.review-toolbar .btn { flex-shrink: 0; }
 .review-summary { margin-block: 4px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .review-meta { margin-bottom: 9px; }
 .pass-summary + .pass-summary { border-top: 1px solid var(--bd-2); margin-top: 7px; padding-top: 7px; }

@@ -847,6 +847,8 @@ async function executePreparedCommand({
     try { defaults = readCodexConfigSummary(childEnv.CODEX_HOME).defaults; } catch { /* optional config */ }
   }
 
+  // A continued thread can inherit a different model from the current CLI config.
+  const defaultModel = subcommand === "resume" || subcommand === "fork" ? null : defaults.model || "(codex config default)";
   const job = {
     job_id: jobId,
     subcommand,
@@ -855,7 +857,7 @@ async function executePreparedCommand({
     started_at: nowIso(),
     finished_at: null,
     cwd,
-    model: meta.model || defaults.model || "(codex config default)",
+    model: meta.model || defaultModel,
     effort: meta.effort || defaults.model_reasoning_effort || "(codex config default)",
     ...jobSpeedTier(meta.service_tier || defaults.service_tier),
     sandbox: meta.sandbox || null,

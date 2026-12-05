@@ -83,6 +83,10 @@ async function listRecentAssets() {
   return [...saved, ...unsaved].slice(0, 30);
 }
 
+function listRecentReviews() {
+  return jobsStore.listReviewManifest({ limit: 15 });
+}
+
 function jobStatus(job) {
   const liveJob = activeJobs.get(job.job_id)?.job;
   if (job.status === "cancelled" || liveJob?.status === "cancelled") {
@@ -121,26 +125,64 @@ function isSensitivePath(filename) {
   return isSensitiveRelativePath(filename) || filename.split(/[\\/]/).some((part) => part.toLowerCase() === ".git");
 }
 
-async function insideRoot(filename, root) {
-  if (typeof root !== "string" || !path.isAbsolute(root)) return false;
-  const resolvedRoot = await fsp.realpath(root).catch(() => null);
-  if (!resolvedRoot || resolvedRoot === path.parse(resolvedRoot).root) return false;
-  const rel = path.relative(resolvedRoot, filename);
+export function sameLocalPath(left, right, paths = path) {
+  return paths.relative(left, right) === "";
+}
+
+function isInsideRoot(filename, root) {
+  if (root === path.parse(root).root) return false;
+  const rel = path.relative(root, filename);
   return Boolean(rel) && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
 }
 
+function absolutePaths(paths) {
+  return [...new Set(paths)].filter((p) => typeof p === "string" && path.isAbsolute(p));
+}
+
+async function resolveRoots(roots) {
+  const resolved = await Promise.all(absolutePaths(roots).map(async (name) => {
+    const canonical = await fsp.realpath(name).catch(() => null);
+    return canonical && canonical !== path.parse(canonical).root ? { name, canonical } : null;
+  }));
+  return resolved.filter(Boolean);
+}
+
+async function matchesRecordedAsset(filename, entry, roots) {
+  const asset = entry.canonical_path ?? entry.path;
+  if (typeof asset !== "string" || !path.isAbsolute(asset)) return false;
+  if (sameLocalPath(asset, filename)) return true;
+  // A pinned parent is already canonical. Windows can still expand a short basename.
+  if (entry.canonical_path && !sameLocalPath(path.dirname(asset), path.dirname(filename))) return false;
+  if (process.platform !== "win32" && path.basename(asset) !== path.basename(filename)) return false;
+  const target = await fsp.realpath(asset).catch(() => null);
+  if (!target || !sameLocalPath(target, filename)) return false;
+  // A recorded name may share a system alias (e.g. /var) with a trusted root.
+  // A symlink substituted for the asset or its own directory must not grant access.
+  if (!(await fsp.lstat(asset).catch(() => null))?.isFile()) return false;
+  for (let dir = path.dirname(asset); dir !== path.dirname(dir); dir = path.dirname(dir)) {
+    if (roots.some(({ name }) => sameLocalPath(name, dir) || isInsideRoot(name, dir))) break;
+    // Older manifests can use the system temp alias even when all roots use /private.
+    if (process.platform === "darwin" && (dir === "/var" || dir === "/tmp") &&
+        await fsp.realpath(dir) === "/private" + dir) break;
+    if (!(await fsp.lstat(dir).catch(() => null))?.isDirectory()) return false;
+  }
+  return true;
+}
+
 async function canOpenPath(filename, allowedRoots, allowedAssetPaths) {
-  const roots = allowedRoots ?? [PLUGIN_DATA_DIR, path.join(os.homedir(), ".gemini", "antigravity"), process.cwd(), os.tmpdir()];
-  if ((await Promise.all([...roots].map((root) => insideRoot(filename, root)))).some(Boolean)) return true;
-  const assets = allowedAssetPaths ?? (await jobsStore.listAssetManifest(Infinity).catch(() => [])).map((asset) => asset.path);
-  // Match the canonical target to the recorded name. A retargeted asset symlink grants no access.
-  if ([...assets].some((asset) => typeof asset === "string" && path.isAbsolute(asset) && !path.relative(asset, filename))) {
-    return true;
+  const homes = absolutePaths([os.homedir(), process.env.HOME, process.env.USERPROFILE]);
+  const roots = await resolveRoots(allowedRoots ?? [path.resolve(PLUGIN_DATA_DIR), process.cwd(), os.tmpdir(),
+    ...homes.map((home) => path.join(home, ".gemini", "antigravity"))]);
+  if (roots.some(({ canonical }) => isInsideRoot(filename, canonical))) return true;
+  const assets = allowedAssetPaths === undefined ? await jobsStore.listAssetManifest(Infinity).catch(() => [])
+    : absolutePaths(allowedAssetPaths).map(asset => ({ path: asset }));
+  for (const asset of assets) {
+    if (await matchesRecordedAsset(filename, asset, roots)) return true;
   }
   if (allowedRoots !== undefined) return false;
   const [mcp, local] = await Promise.all([listJobRecords(100), listLocalCodexSessions({ limit: 100 })]);
   const directories = new Set([...mcp, ...local].map((job) => job.cwd));
-  return (await Promise.all([...directories].map((root) => insideRoot(filename, root)))).some(Boolean);
+  return (await resolveRoots(directories)).some(({ canonical }) => isInsideRoot(filename, canonical));
 }
 
 function launchDetached(command, args, options) {
@@ -194,7 +236,7 @@ export async function openLocalFileInOs(filePath, {
   }
   const finalStat = await fsp.lstat(resolved);
   if (finalStat.dev !== stat.dev || finalStat.ino !== stat.ino || finalStat.mode !== stat.mode ||
-      finalStat.ctimeMs !== stat.ctimeMs || await fsp.realpath(resolved) !== resolved) {
+      finalStat.ctimeMs !== stat.ctimeMs || !sameLocalPath(await fsp.realpath(resolved), resolved)) {
     throw new Error("The file path changed while opening.");
   }
   const options = { shell: false, detached: true, stdio: "ignore", windowsHide: true, env: withoutApiKeys() };
@@ -574,10 +616,12 @@ export function registerUiAppResourcesAndTools(server, { mode = "codex" } = {}) 
     period, diagnose, limit, offset, include_local_sessions: includeLocalSessions
   } = {}, extra) => {
     if (mode !== "codex") writeApiKeyStatusReport({ disabled: isApiServerDisabled() });
-    const snapshot = await buildDashboardSnapshot({
-      diagnose, period, limit, offset, includeLocalSessions, includeAssets: true, signal: extra?.signal
-    });
-    return { content: [{ type: "text", text: "ok" }], structuredContent: { ...snapshot, can_manage_jobs: canManageJobs } };
+    const [snapshot, recentReviews] = await Promise.all([
+      buildDashboardSnapshot({ diagnose, period, limit, offset, includeLocalSessions, includeAssets: true, signal: extra?.signal }),
+      listRecentReviews()
+    ]);
+    return { content: [{ type: "text", text: "ok" }],
+      structuredContent: { ...snapshot, can_manage_jobs: canManageJobs, recent_reviews: recentReviews } };
   };
   server.registerTool("app_refresh_dashboard", refreshConfig, refreshDashboard);
   if (canManageJobs) server.registerTool("app_get_dashboard_state", refreshConfig, refreshDashboard);
@@ -790,7 +834,9 @@ function registerDashboardEntrypoint(server) {
       }
     },
     async ({ period = "30d" } = {}, extra) => {
-      const snapshot = await buildDashboardSnapshot({ period, signal: extra?.signal });
+      const [snapshot, recentReviews] = await Promise.all([
+        buildDashboardSnapshot({ period, signal: extra?.signal }), listRecentReviews()
+      ]);
       const subPool = snapshot.usage_summary.pools.chatgpt_subscription;
       const apiPool = snapshot.usage_summary.pools.openai_platform_api;
       const summary = [
@@ -802,7 +848,9 @@ function registerDashboardEntrypoint(server) {
 
       return {
         content: [{ type: "text", text: summary }],
-        structuredContent: snapshot
+        structuredContent: snapshot,
+        // This launcher is also model-callable. Only the app receives result metadata.
+        _meta: { recent_reviews: recentReviews }
       };
     }
   );

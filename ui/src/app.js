@@ -7,7 +7,7 @@ import {
 import { z } from "zod";
 
 const root = document.getElementById("root");
-const app = new App({ name: "openai-suite-ui", version: "2.1.2" }, {});
+const app = new App({ name: "openai-suite-ui", version: "2.1.3" }, {});
 const views = { dashboard: "Dashboard", code_review: "Review", image_preview: "Images" };
 const periods = ["today", "7d", "30d", "all"];
 const PAGE_SIZE = 30;
@@ -33,6 +33,10 @@ const state = {
   doctorError: "",
   fileError: null,
   review: null,
+  recentReviews: [],
+  inlineReviews: new Map(),
+  selectedReviewId: null,
+  followLatestReview: true,
   severity: "ALL",
   pass: "ALL",
   search: "",
@@ -53,6 +57,7 @@ let fallbackTimer;
 let dashboardGeneration = 0;
 let dashboardRequest;
 let lastDashboardSyncAt = -Infinity;
+let lastReviewSyncAt = -Infinity;
 let pollTimer;
 let pollDelay;
 let polling = false;
@@ -405,8 +410,10 @@ function updateDashboard(snapshot) {
       invalidateImage(asset);
     }
   }
+  updateRecentReviews(snapshot.recent_reviews);
   state.dashboard = {
     ...snapshot,
+    recent_reviews: state.recentReviews,
     openai_api_key_configured: snapshot.openai_api_key_configured ?? dashboard?.openai_api_key_configured,
     openai_api_key_source: snapshot.openai_api_key_source ?? dashboard?.openai_api_key_source,
     openai_api_disabled: snapshot.openai_api_disabled ?? dashboard?.openai_api_disabled,
@@ -438,6 +445,9 @@ function dashboardFingerprint(dashboard) {
       asset?.path, asset?.asset_id, asset?.id, asset?.created_at, asset?.model, asset?.operation,
       asset?.bytes, asset?.prompt, asset?.source_image_path, asset?.source_asset_id
     ]),
+    list(dashboard.recent_reviews).map((review) => [
+      review.review_id, review.created_at, review.verdict, list(review.findings).length
+    ]),
     Boolean(dashboard.doctor), dashboard.doctor?.checked_at
   ], (_, value) => value && typeof value === "object" && !Array.isArray(value)
     ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]))
@@ -467,7 +477,7 @@ async function refreshDashboard({ diagnose = false, more = false, quiet = false 
   dashboardRequest = request;
   state.dashboardBusy = !quiet;
   if (!quiet) state.dashboardError = "";
-  if (state.view === "dashboard" && !quiet) render();
+  if ((state.view === "dashboard" && !quiet) || state.view === "code_review") render();
   try {
     const args = { period: state.period, include_local_sessions: state.includeLocalSessions, diagnose };
     const getPage = async (limit, offset, includeDiagnostics = false) => {
@@ -509,7 +519,9 @@ async function refreshDashboard({ diagnose = false, more = false, quiet = false 
     if (generation === dashboardGeneration) {
       state.dashboardBusy = false;
       dashboardRequest = null;
-      if (state.view === "dashboard" || state.view === "image_preview") {
+      if (state.view === "code_review") {
+        render();
+      } else if (state.view === "dashboard" || state.view === "image_preview") {
         const shouldRender = !quiet || previousBusy || state.dashboardUnavailable || previousError !== state.dashboardError ||
           (previous !== state.dashboard && dashboardFingerprint(previous) !== dashboardFingerprint(state.dashboard));
         if (shouldRender) render();
@@ -613,11 +625,19 @@ window.addEventListener("pageshow", () => {
   schedulePoll();
 });
 
+function refreshReviewsIfStale() {
+  if (canRefreshDashboard() && !dashboardRequest &&
+      Date.now() - lastReviewSyncAt >= DASHBOARD_TAB_REFRESH_COOLDOWN) {
+    void refreshDashboard({ quiet: true });
+  }
+}
+
 function selectView(view) {
-  if (!Object.hasOwn(views, view) || view === state.view) return;
-  if (view !== "dashboard") invalidateDashboard();
+  if (!Object.hasOwn(views, view) || (view === state.view && view !== "code_review")) return;
+  if (view === "image_preview") invalidateDashboard();
   state.view = view;
   if (state.job) closeJob();
+  if (view === "code_review") refreshReviewsIfStale();
   render();
   if (view === "dashboard") {
     refreshDashboardIfStale(DASHBOARD_TAB_REFRESH_COOLDOWN);
@@ -1214,6 +1234,7 @@ function findingPasses(finding) {
 
 function normalizeReview(review) {
   const sources = [...list(review.pass_summaries), ...list(review.jobs)].filter(Boolean);
+  const occurrences = new Map();
   const findings = list(review.findings)
     .filter((finding) => finding && typeof finding === "object" &&
       [finding.file, finding.title, finding.detail, finding.fix].some(string))
@@ -1221,14 +1242,82 @@ function normalizeReview(review) {
       const passes = findingPasses(finding);
       const passThread = passes.map((pass) => sources.find((source) => source.pass === pass && source.thread_id))
         .find(Boolean)?.thread_id;
+      const thread = string(finding.thread_id) || passThread || (passes.length ? "" : string(review.thread_id));
+      const identity = JSON.stringify([thread, string(finding.file), finding.line, string(finding.title) ||
+        string(finding.detail) || string(finding.fix)]);
+      const occurrence = occurrences.get(identity) ?? 0;
+      occurrences.set(identity, occurrence + 1);
       return {
-        index, passes, line: finding.line,
+        index, selectionKey: identity + occurrence, passes, line: finding.line,
         file: string(finding.file), title: string(finding.title), detail: string(finding.detail),
         fix: string(finding.fix), severity: string(finding.severity) || "P2",
-        thread_id: string(finding.thread_id) || passThread || (passes.length ? "" : string(review.thread_id))
+        thread_id: thread
       };
     });
   return { ...review, findings };
+}
+
+function mergeReviews(reviews) {
+  const byId = new Map();
+  for (const review of reviews) {
+    const id = string(review?.review_id);
+    if (id && !byId.has(id)) byId.set(id, review);
+  }
+  return [...byId.values()].sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+}
+
+function setActiveReview(review) {
+  const id = string(review?.review_id) || null;
+  if (!id || id !== state.selectedReviewId) {
+    state.severity = "ALL";
+    state.pass = "ALL";
+    state.search = "";
+    state.selectedFindings.clear();
+    if (state.fileError?.origin?.startsWith("review-")) state.fileError = null;
+  }
+  state.review = review ? normalizeReview(review) : null;
+  state.selectedReviewId = id;
+  if (state.selectedFindings.size) {
+    const keys = new Set(state.review.findings.map(finding => finding.selectionKey));
+    for (const key of state.selectedFindings) if (!keys.has(key)) state.selectedFindings.delete(key);
+  }
+}
+
+function updateRecentReviews(reviews) {
+  if (!Array.isArray(reviews)) return;
+  lastReviewSyncAt = Date.now();
+  const savedIds = new Set(reviews.map((review) => review?.review_id));
+  const newestSavedAt = Date.parse(reviews[0]?.created_at);
+  // Keep the full inline result for matching IDs and any newer inline results a snapshot missed.
+  for (const [id, review] of state.inlineReviews) {
+    if (!savedIds.has(id) && Date.parse(review.created_at) < newestSavedAt) state.inlineReviews.delete(id);
+  }
+  state.recentReviews = mergeReviews([...state.inlineReviews.values(), ...reviews]);
+  const active = state.followLatestReview ? state.recentReviews[0]
+    : state.recentReviews.find((review) => review.review_id === state.selectedReviewId);
+  if (active || (state.followLatestReview && state.selectedReviewId)) setActiveReview(active);
+}
+
+function availableReviews() {
+  const { recentReviews, review, selectedReviewId } = state;
+  // A selected older review can fall outside the server's recent history while it is open.
+  return selectedReviewId && !recentReviews.some((entry) => entry.review_id === selectedReviewId)
+    ? mergeReviews([...recentReviews, review]) : recentReviews;
+}
+
+function reviewVerdict(review) {
+  return ["APPROVE", "NEEDS_CHANGES", "BLOCK"].includes(review.verdict) ? review.verdict : "REVIEW";
+}
+
+function hasStructuredFindings(review) {
+  return review.structured ?? review.verdict !== null;
+}
+
+function reviewOptionLabel(review) {
+  const count = list(review.findings).length;
+  const folder = string(review.cwd).split(/[\\/]+/).filter(Boolean).at(-1);
+  return [reviewVerdict(review), hasStructuredFindings(review) && `${fmtNum(count)} ${count === 1 ? "finding" : "findings"}`,
+    folder, fmtTime(review.created_at)].filter(Boolean).join(" · ");
 }
 
 function findingLocation(finding) {
@@ -1247,7 +1336,42 @@ function findingText(finding) {
 
 function renderReview() {
   const review = state.review;
-  if (!review) return state.notices.has("code_review") ? "" : '<div class="empty">No review loaded.</div>';
+  const reviews = availableReviews();
+  const unsaved = review && !state.selectedReviewId;
+  const outputOrigin = review?.output_file ? `review-${state.selectedReviewId ?? ""}-output` : "";
+  const speed = formatSpeed(review?.output_tokens_per_sec);
+  const cost = fmtUsd(review?.est_api_usd);
+  const header = `
+    <div class="section-header review-header">
+      <div><h2>Codex Code Review</h2>${review?.cwd ? `<div class="sub mono">${esc(review.cwd)}</div>` : ""}</div>
+      <div class="toolbar review-toolbar">
+        ${reviews.length > 1 || (unsaved && reviews.length) ? `<select class="select review-picker" aria-label="Recent code reviews"
+          data-action="select-review" data-focus="select-review">
+          ${unsaved ? '<option value="" selected disabled>Current review</option>' : ""}
+          ${reviews.map((entry) => `<option value="${esc(entry.review_id)}"
+            ${entry.review_id === state.selectedReviewId ? "selected" : ""}>${esc(reviewOptionLabel(entry))}</option>`).join("")}
+        </select>` : ""}
+        ${canRefreshDashboard() ? `<button class="btn btn-sm" data-action="refresh-reviews" data-focus="refresh-reviews"
+          ${state.dashboardBusy ? "disabled" : ""}>Refresh</button>` : ""}
+      </div>
+    </div>
+    ${review ? `<div class="toolbar review-meta">
+      ${review.mode ? `<span class="pill">${esc(review.mode)}</span>` : ""}
+      ${review.scope ? `<span class="pill">${esc(review.scope)}</span>` : ""}
+      ${tierBadge(review)}
+      ${speed ? `<span class="job-speed">${esc(speed)}</span>` : ""}
+      ${cost !== "—" ? `<span class="pill" title="Estimated API-equivalent cost">${esc(cost)}</span>` : ""}
+      ${outputOrigin ? `<button class="btn btn-sm" data-action="open-file" data-file="${esc(review.output_file)}"
+        data-cwd="${esc(review.cwd)}" data-origin="${esc(outputOrigin)}" data-focus="review-output">Open output file</button>` : ""}
+    </div>` : ""}
+    ${outputOrigin ? renderFileError(outputOrigin) : ""}
+    ${state.dashboardError ? notice("Could not refresh reviews", state.dashboardError, "error") : ""}`;
+  if (!review) {
+    const empty = dashboardRequest ? '<div class="empty" role="status">Loading recent reviews…</div>'
+      : state.notices.has("code_review") || state.dashboardError ? ""
+      : '<div class="empty">No code reviews recorded yet. Run codex_review to inspect changes here.</div>';
+    return header + empty;
+  }
   const all = review.findings;
   const passes = [...new Set(all.flatMap((finding) => finding.passes))];
   const query = state.search.trim().toLowerCase();
@@ -1256,21 +1380,22 @@ function renderReview() {
     (state.pass === "ALL" || finding.passes.includes(state.pass)) &&
     (!query || findingText(finding).toLowerCase().includes(query))
   );
-  const verdict = ["APPROVE", "NEEDS_CHANGES", "BLOCK"].includes(review.verdict) ? review.verdict : "REVIEW";
+  const verdict = reviewVerdict(review);
+  const findingOrigin = `review-${state.selectedReviewId ?? ""}-finding`;
   const risks = list(review.risk_signals).map(string).filter(Boolean);
   const skipped = list(review.skipped_sensitive_files).map(string).filter(Boolean);
   const passSummaries = list(review.pass_summaries).filter((pass) => pass && typeof pass === "object");
   const warnings = list(review.warnings).map(string).filter(Boolean);
   const next = list(review.next_steps).map(string).filter(Boolean);
   const count = state.selectedFindings.size;
-  return `
-    <div class="section-header"><div><h2>Codex Code Review</h2><div class="sub mono">${esc(review.cwd)}</div></div></div>
+  const overview = `
+    ${header}
     ${review.partial ? notice("Partial review", [
       ...list(review.failed_passes).map((pass) => `Failed pass: ${pass}`), ...warnings
-    ].join("\n"), "warning") : ""}
+    ].join("\n"), "warning") : warnings.length ? notice("Warnings", warnings.join("\n"), "warning") : ""}
     <div class="verdict-banner verdict-${verdict}">
       <div class="verdict-title">${esc(verdict.replaceAll("_", " "))}
-        <span class="pill">${fmtNum(all.length)} findings</span>
+        ${hasStructuredFindings(review) ? `<span class="pill">${fmtNum(all.length)} findings</span>` : ""}
       </div>
       ${review.summary ? `<div class="review-summary">${esc(review.summary)}</div>` : ""}
       ${review.usage ? `<div class="sub">${fmtNum(tokenCount(review.usage))} tokens · ${fmtNum(review.usage.cached_input_tokens)} cached</div>` : ""}
@@ -1284,7 +1409,9 @@ function renderReview() {
         ${pass.summary ? `<div class="review-summary">${esc(pass.summary)}</div>` : ""}
       </div>`).join("")}</section>` : ""}
     ${skipped.length ? `<details class="card review-meta"><summary>Skipped sensitive files (${skipped.length})</summary>
-      <ul>${skipped.map((file) => `<li>${esc(file)}</li>`).join("")}</ul></details>` : ""}
+      <ul>${skipped.map((file) => `<li>${esc(file)}</li>`).join("")}</ul></details>` : ""}`;
+  if (!hasStructuredFindings(review)) return overview;
+  return `${overview}
     <div class="filter-bar">
       <label>Severity <select class="select" data-action="filter-sev" data-focus="severity">
         ${["ALL", "P0", "P1", "P2"].map((severity) => `<option value="${severity}"
@@ -1306,20 +1433,20 @@ function renderReview() {
             <div class="job-row-left">
               ${canAttachContext() ? `<input type="checkbox" aria-label="Select ${esc(finding.title || findingLocation(finding) || "finding")}"
                 data-action="select-finding" data-index="${finding.index}" data-focus="select-${finding.index}"
-                ${state.selectedFindings.has(finding.index) ? "checked" : ""}>` : ""}
+                ${state.selectedFindings.has(finding.selectionKey) ? "checked" : ""}>` : ""}
               <span class="pill ${finding.severity === "P0" ? "pill-err" : finding.severity === "P1" ? "pill-warn" : "pill-info"}">${esc(finding.severity)}</span>
               ${finding.passes.map((pass) => `<span class="pill">${esc(pass)}</span>`).join("")}
               ${finding.file ? `<button class="finding-loc" data-action="open-file" data-file="${esc(finding.file)}"
-                data-cwd="${esc(review.cwd)}" data-origin="file-${finding.index}"
+                data-cwd="${esc(review.cwd)}" data-origin="${esc(findingOrigin)}-${finding.index}"
                 data-focus="file-${finding.index}">${esc(findingLocation(finding))}</button>` : ""}
             </div>
           </div>
-          ${renderFileError(`file-${finding.index}`)}
+          ${renderFileError(`${findingOrigin}-${finding.index}`)}
           ${finding.title ? `<h3 class="finding-title">${esc(finding.title)}</h3>` : ""}
           ${finding.detail ? `<div class="review-summary">${esc(finding.detail)}</div>` : ""}
           ${finding.fix ? `<div class="finding-fix"><strong>Suggested fix</strong><div>${esc(finding.fix)}</div></div>` : ""}
           ${canSendMessage() ? `<div class="toolbar section-gap">
-            <button class="btn btn-sm" data-action="fix-finding" data-index="${finding.index}">Ask to Fix</button>
+            <button class="btn btn-sm" data-action="fix-finding" data-index="${finding.index}">Fix in Chat</button>
             <button class="btn btn-sm btn-primary" data-action="fix-background" data-index="${finding.index}">Fix in Background</button>
           </div>` : ""}
         </article>`).join("") : `<div class="empty">${all.length ? "No findings match the current filter." : "No findings in this review."}</div>`}
@@ -1580,6 +1707,9 @@ root.addEventListener("click", (event) => {
       void copyText(jobLogText(state.job?.tail), "Copied raw log", "Select the raw log text to copy it.");
       break;
     case "refresh": void refreshDashboard(); break;
+    case "refresh-reviews":
+      if (!state.dashboardBusy) void refreshDashboard();
+      break;
     case "doctor": void runDoctor(); break;
     case "dismiss-doctor":
       state.doctorDismissed = true;
@@ -1612,7 +1742,7 @@ root.addEventListener("click", (event) => {
       break;
     }
     case "attach-findings": {
-      const selected = state.review?.findings.filter((finding) => state.selectedFindings.has(finding.index)) || [];
+      const selected = state.review?.findings.filter((finding) => state.selectedFindings.has(finding.selectionKey)) || [];
       if (selected.length) void attachContext(
         [state.review.cwd, ...selected.map(findingText)].filter(Boolean).join("\n\n"), "Codex review findings"
       );
@@ -1640,12 +1770,23 @@ root.addEventListener("change", (event) => {
       state.jobsLoadedTarget = PAGE_SIZE;
       void refreshDashboard();
       break;
+    case "select-review": {
+      if (target.value === state.selectedReviewId) break;
+      const review = availableReviews().find((entry) => entry.review_id === target.value);
+      if (review) {
+        state.followLatestReview = review.review_id === state.recentReviews[0]?.review_id;
+        setActiveReview(review);
+        render();
+      }
+      break;
+    }
     case "filter-sev": state.severity = target.value; render(); break;
     case "filter-pass": state.pass = target.value; render(); break;
     case "select-finding": {
-      const id = Number(target.dataset.index);
-      if (target.checked) state.selectedFindings.add(id);
-      else state.selectedFindings.delete(id);
+      const finding = state.review?.findings[Number(target.dataset.index)];
+      if (!finding) break;
+      if (target.checked) state.selectedFindings.add(finding.selectionKey);
+      else state.selectedFindings.delete(finding.selectionKey);
       render();
       break;
     }
@@ -1717,18 +1858,19 @@ app.ontoolinput = trackToolInput;
 app.ontoolresult = (result) => {
   markToolEvent();
   const payload = result?.structuredContent;
+  const recentReviews = Array.isArray(payload?.recent_reviews) ? payload.recent_reviews : result?._meta?.recent_reviews;
   const view = Object.hasOwn(views, payload?.view) ? payload.view
     : payload?.codex_binary || Array.isArray(payload?.recent_jobs) ? "dashboard"
     : toolView || viewForTool(app.getHostContext()?.toolInfo);
   state.view = view;
   if (state.job) closeJob();
   if (payload?.view === "code_review") {
-    if (state.fileError?.origin?.startsWith("file-")) state.fileError = null;
-    state.review = normalizeReview(payload);
-    state.severity = "ALL";
-    state.pass = "ALL";
-    state.search = "";
-    state.selectedFindings.clear();
+    if (string(payload.review_id)) {
+      state.inlineReviews.set(payload.review_id, payload);
+      state.recentReviews = mergeReviews([payload, ...state.recentReviews]);
+    }
+    setActiveReview(payload);
+    state.followLatestReview = Boolean(state.selectedReviewId && state.selectedReviewId === state.recentReviews[0]?.review_id);
   } else if (payload?.view === "image_preview") {
     for (const asset of list(payload.saved_files)) {
       if (asset?.path) invalidateImage(asset);
@@ -1739,11 +1881,13 @@ app.ontoolresult = (result) => {
         (payload.operation === "edit" ? list(toolArguments?.image_paths)[0] : undefined)
     };
   } else if (payload?.view === "dashboard" || payload?.codex_binary || Array.isArray(payload?.recent_jobs)) {
-    updateDashboard(payload);
+    updateDashboard({ ...payload, recent_reviews: recentReviews });
     state.dashboardError = "";
     if (periods.includes(payload.usage_summary?.period)) state.period = payload.usage_summary.period;
     state.includeLocalSessions = payload.include_local_sessions !== false;
     state.jobsLoadedTarget = Math.max(PAGE_SIZE, list(payload.recent_jobs).length);
+  } else {
+    updateRecentReviews(recentReviews);
   }
   const readableText = resultText(result);
   const cancelled = payload?.status === "cancelled" || payload?.cancelled === true;
@@ -1800,6 +1944,8 @@ async function init() {
   if (!toolEventSeen) {
     if (context?.toolInfo?.tool?.name) {
       showPendingTool(context.toolInfo);
+    } else if (state.view === "code_review") {
+      refreshReviewsIfStale();
     } else {
       fallbackTimer = setTimeout(() => {
         if (!toolEventSeen && !app.getHostContext()?.toolInfo?.tool?.name && state.view === "dashboard") {

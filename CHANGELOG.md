@@ -2,6 +2,17 @@
 
 All notable changes to **OpenAI & Codex Suite** are documented in this file.
 
+## [2.1.3] - 2026-12-05
+
+### Added
+- **Durable Code Review history (`PLUGIN_DATA/reviews.json`):** `codex_review` now persists up to 30 completed reviews (`0600` atomic writes, covering single-pass, `two-pass`, and plain-text reviews while skipping empty no-change runs). History is delivered app-only via `app_refresh_dashboard` (`structuredContent.recent_reviews`) and `openai_suite_dashboard` (`_meta.recent_reviews`), and remains omitted from model-visible `codex_status`.
+- **Automatic Review tab population & history switcher in MCP App UI:** Opening the **Review** tab from the side pane or sidebar now automatically loads the latest saved review instead of showing `"No review loaded."`, includes a compact recent-review selector, Refresh button, metadata chips (`mode`, `scope`, speed tier, `tok/s`, est. USD), and an output-file shortcut while preserving filters and selections across quiet refreshes.
+
+### Fixed
+- **Fixed cross-platform `app_open_local_file` failures on macOS & Windows:** Canonicalized recorded `assets.json` paths alongside allowed roots (`realpath.native` / `realpath`) with Windows case folding so `/var` ↔ `/private/var` (macOS) and 8.3 short paths like `RUNNER~1` ↔ `runneradmin` (Windows) validate reliably while still blocking symlink escapes.
+- **Preserved original thread models in `codex_resume` & `codex_fork`:** Omitting `model` now omits `-m` so Codex CLI continues with the thread's recorded model without a model-mismatch warning, while still attributing reported model usage accurately.
+- Expanded automated test suite from 101 to **110 passing tests**.
+
 ## [2.1.2] - 2026-12-05
 
 ### Added

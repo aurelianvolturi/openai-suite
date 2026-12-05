@@ -25,7 +25,8 @@ await Promise.all([
   fsp.mkdir(TEST_CODEX_HOME),
   fsp.mkdir(path.join(TEST_ROOT, "git-template")),
   fsp.writeFile(CODEX_FIXTURE, `#!/usr/bin/env node
-import { existsSync, readFileSync, writeSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, writeSync } from "node:fs";
+import path from "node:path";
 
 const args = process.argv.slice(2);
 if (args.length === 0) {
@@ -51,7 +52,20 @@ if (args.length === 0) {
       await new Promise(resolve => setTimeout(resolve, 20));
     }
   }
-  const text = JSON.stringify({
+  if (process.env.FIXTURE_THREAD_MODEL) {
+    const original = args[args.indexOf("--") + 1];
+    const thread = args.includes("fork") ? original + "-fork" : original === "-" ? "fresh-thread" : original;
+    const model = args.includes("-m") ? args[args.indexOf("-m") + 1] : process.env.FIXTURE_THREAD_MODEL;
+    if (!args.includes("--ephemeral")) {
+      writeFileSync(path.join(process.env.FIXTURE_ROLLOUT_DIR, "rollout-" + thread + ".jsonl"), [
+        { type: "session_meta", payload: { id: thread } },
+        { type: "turn_context", payload: { model } }
+      ].map(row => JSON.stringify(row)).join("\\n"));
+    }
+    writeSync(1, JSON.stringify({ type: "thread.started", thread_id: thread }) + "\\n");
+    writeSync(1, JSON.stringify({ type: "turn.completed", usage: { input_tokens: 41, output_tokens: 7 } }) + "\\n");
+  }
+  const text = process.env.FIXTURE_REVIEW_OUTPUT ? readFileSync(process.env.FIXTURE_REVIEW_OUTPUT, "utf8") : JSON.stringify({
     args,
     cwd: process.cwd(),
     hasOpenAiApiKey: Boolean(process.env.OPENAI_API_KEY),
@@ -90,6 +104,7 @@ const {
   jobThroughput,
   PLUGIN_DATA_DIR,
   ASSETS_MANIFEST_PATH,
+  REVIEWS_MANIFEST_PATH,
   JOBS_DIR,
   JOBS_TMP_DIR,
   PRICING_CONFIG_PATH,
@@ -123,18 +138,20 @@ const {
   isValidJobId,
   listAssetManifest,
   listJobRecords,
+  listReviewManifest,
   listUnifiedCodexJobs,
   pruneJobArtifacts,
   readJobRecord,
   reconcileStaleJobs,
   saveAssetManifestEntry,
   saveJobRecord,
+  saveReviewManifestEntry,
   summarizeUsage,
   tailJobLog
 } = await import("../scripts/lib/jobs-store.mjs");
 const { estimateTokenCostUsd, formatUsd } = await import("../scripts/lib/pricing.mjs");
 const { listLocalCodexSessions, parseJobLogEntries } = await import("../scripts/lib/codex-sessions.mjs");
-const { buildFriendlyDoctorReport } = await import("../scripts/lib/ui-app.mjs");
+const { buildFriendlyDoctorReport, openLocalFileInOs, sameLocalPath } = await import("../scripts/lib/ui-app.mjs");
 const {
   cancelOpenAIResponse,
   compactOpenAIResponse,
@@ -1233,6 +1250,99 @@ describe("usage migration and durable artifacts", () => {
     assert.deepEqual(await listAssetManifest(), [updated, second]);
     assert.deepEqual(JSON.parse(await fsp.readFile(ASSETS_MANIFEST_PATH, "utf8")), [updated, second]);
   });
+
+  it("uses Windows path comparison rules only for Windows paths", () => {
+    assert.ok(sameLocalPath("C:/Users/RunnerAdmin/report.txt", "c:\\USERS\\RUNNERADMIN\\Report.TXT", path.win32));
+    assert.ok(!sameLocalPath("C:/Users/runner/report.txt", "D:/Users/runner/report.txt", path.win32));
+    assert.ok(!sameLocalPath("/users/runner/Report.txt", "/users/runner/report.txt", path.posix));
+  });
+
+  it("opens and reveals aliased roots and recorded assets while enforcing their canonical boundaries", async (t) => {
+    t.after(() => fsp.rm(ASSETS_MANIFEST_PATH, { force: true }));
+    const dir = await fsp.realpath(await makeTmpDir("file-alias-"));
+    const temp = path.join(dir, "Canonical Temp Directory");
+    const alias = path.join(dir, "temp-alias");
+    const root = path.join(temp, "allowed");
+    const outside = path.join(temp, "outside");
+    await Promise.all([root, outside].map(folder => fsp.mkdir(folder, { recursive: true })));
+    const directoryLink = process.platform === "win32" ? "junction" : "dir";
+    await fsp.symlink(temp, alias, directoryLink);
+    const file = path.join(root, "ordinary.txt");
+    const recorded = path.join(outside, "recorded asset.png");
+    const other = path.join(outside, "ordinary.txt");
+    await Promise.all([file, recorded, other].map(p => fsp.writeFile(p, "fixture")));
+    const recordedAlias = path.join(alias, "outside", path.basename(recorded));
+    // Legacy manifests only stored the name selected by the user.
+    const escape = path.join(root, "redirect");
+    const escapedFile = path.join(escape, path.basename(other));
+    await fsp.writeFile(ASSETS_MANIFEST_PATH, JSON.stringify([
+      { asset_id: "recorded", path: recordedAlias }, { asset_id: "stale", path: escapedFile }
+    ]));
+    const allowedRoots = [path.join(alias, "allowed")];
+    let launches = 0;
+    const options = { allowedRoots, launcher() { launches++; } };
+    await fsp.symlink(outside, escape, directoryLink);
+    for (const reveal of [false, true]) {
+      for (const [input, canonical] of [[file, file], [recordedAlias, recorded], [recorded, recorded]]) {
+        const result = await openLocalFileInOs(input, { ...options, reveal });
+        assert.deepEqual(result, { ok: true, opened: true, method: "os", path: await fsp.realpath(canonical), reveal });
+      }
+      await assert.rejects(openLocalFileInOs(escapedFile, { ...options, reveal }), /outside/);
+      await assert.rejects(openLocalFileInOs(other, { ...options, reveal }), /outside/);
+    }
+    assert.equal(launches, 6);
+
+    // New entries pin the original parent even when its alias is later retargeted.
+    const saved = await saveAssetManifestEntry({ asset_id: "recorded", path: recordedAlias });
+    assert.ok(sameLocalPath(saved.canonical_path, await fsp.realpath(recorded)));
+    await fsp.unlink(alias);
+    await fsp.symlink(dir, alias, directoryLink);
+    await fsp.mkdir(path.join(dir, "outside"));
+    await fsp.writeFile(recordedAlias, "different asset");
+    for (const reveal of [false, true]) {
+      await assert.rejects(openLocalFileInOs(recordedAlias, { ...options, allowedRoots: [], reveal }), /outside/);
+      assert.ok((await openLocalFileInOs(recorded, { ...options, allowedRoots: [], reveal })).ok);
+    }
+    if (process.platform === "win32") {
+      // %~sI returns the real 8.3 spelling on volumes where short names are enabled.
+      const { stdout } = await execFileAsync("cmd.exe", ["/d", "/c", 'for %I in ("%ASSET_DIR%") do @echo %~sI'], {
+        windowsVerbatimArguments: true, env: { ...process.env, ASSET_DIR: temp }
+      });
+      const shortDir = stdout.trim().toUpperCase();
+      assert.ok(path.isAbsolute(shortDir));
+      const shortAsset = path.join(shortDir, "OUTSIDE", "RECORDED ASSET.PNG");
+      await fsp.writeFile(ASSETS_MANIFEST_PATH, JSON.stringify([{ path: shortAsset }]));
+      for (const reveal of [false, true]) {
+        for (const input of [file, recorded, shortAsset]) {
+          const result = await openLocalFileInOs(input, { ...options, allowedRoots: [path.join(shortDir, "ALLOWED")], reveal });
+          assert.ok(sameLocalPath(result.path, await fsp.realpath(input)));
+        }
+      }
+    }
+  });
+
+  it("recovers a corrupt review manifest and retains the newest 30 distinct reviews privately", async (t) => {
+    t.after(() => fsp.rm(REVIEWS_MANIFEST_PATH, { force: true }));
+    await fsp.writeFile(REVIEWS_MANIFEST_PATH, "[broken");
+    assert.deepEqual(await listReviewManifest(), []);
+    const entries = Array.from({ length: 32 }, (_, i) => ({
+      review_id: "review-" + i, created_at: new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString(), summary: "original"
+    }));
+    for (const entry of [...entries].reverse()) await saveReviewManifestEntry(entry);
+    const [updated] = await Promise.all([
+      saveReviewManifestEntry({ review_id: "review-25", summary: "revised", private_input: "omit" }),
+      saveReviewManifestEntry({ ...entries[30], summary: "independent" })
+    ]);
+    assert.equal(updated.created_at, entries[25].created_at);
+    const rows = await listReviewManifest({ limit: 100 });
+    assert.deepEqual(rows.map(row => row.review_id), entries.slice(2).reverse().map(row => row.review_id));
+    assert.equal(rows[1].summary, "independent");
+    assert.equal(rows[6].summary, "revised");
+    assert.ok(!Object.hasOwn(rows[6], "private_input"));
+    assert.deepEqual(JSON.parse(await fsp.readFile(REVIEWS_MANIFEST_PATH, "utf8")), rows);
+    assert.deepEqual(await listReviewManifest({ limit: 2 }), rows.slice(0, 2));
+    if (process.platform !== "win32") assert.equal((await fsp.stat(REVIEWS_MANIFEST_PATH)).mode & 0o777, 0o600);
+  });
 });
 
 async function createReviewRepo(files) {
@@ -2260,6 +2370,111 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
     return { ...JSON.parse(await fsp.readFile(output_file, "utf8")), auth_mode };
   }
 
+  it("persists completed reviews across restarts and only delivers their history to the app", async (t) => {
+    const data = await makeTmpDir("history-protocol-");
+    const repo = await createReviewRepo({ "example.txt": "original\n" });
+    const output = path.join(data, "fixture-response.txt");
+    const manifest = path.join(data, "reviews.json");
+    const env = { PLUGIN_DATA: data, CODEX_HOME: path.join(data, "home"), FIXTURE_REVIEW_OUTPUT: output };
+    const client = await connectStdio(t, "mcp-codex-server.mjs", env);
+    async function review(args = {}) {
+      const result = await client.callTool({ name: "codex_review", arguments: { cwd: repo, ...args } });
+      assert.ok(!result.isError, result.content[0]?.text);
+      return result.structuredContent;
+    }
+    assert.match((await review()).summary, /No changes to review/);
+    await assert.rejects(fsp.stat(manifest), { code: "ENOENT" });
+    await fsp.writeFile(path.join(repo, "example.txt"), "changed\n");
+    const marker = "Other project review text";
+    const finding = { title: marker + " finding", file: "example.txt", line: 1, severity: "P1", detail: "details", fix: "fix" };
+    await fsp.writeFile(output, JSON.stringify({
+      verdict: "NEEDS_CHANGES", summary: marker, findings: [finding], next_steps: ["verify the change"]
+    }));
+    const single = await review();
+    const two = await review({ mode: "two-pass" });
+    const plainText = marker + "\nPlain-text finding";
+    await fsp.writeFile(output, plainText);
+    const plain = await review({ structured: false });
+    const plainTwo = await review({ mode: "two-pass", structured: false });
+    const raw = await fsp.readFile(manifest, "utf8");
+    const rows = JSON.parse(raw);
+    assert.deepEqual(rows.map(row => row.review_id), [plainTwo, plain, two, single].map(row => row.review_id));
+    assert.equal(new Set(rows.map(row => row.review_id)).size, 4);
+    const [savedPlainTwo, savedPlain, savedTwo, savedSingle] = rows;
+    assert.equal(savedSingle.review_id, single.job_id);
+    assert.equal(savedSingle.summary, marker);
+    assert.equal(savedSingle.verdict, "NEEDS_CHANGES");
+    assert.equal(savedSingle.findings[0].title, finding.title);
+    assert.equal(savedTwo.mode, "two-pass");
+    assert.deepEqual(savedTwo.jobs.map(j => j.pass), ["bugs", "design"]);
+    assert.deepEqual(savedTwo.pass_summaries.map(p => p.summary), [marker, marker]);
+    assert.equal(savedTwo.findings.length, 1);
+    assert.deepEqual(savedTwo.findings[0].passes, ["bugs", "design"]);
+    assert.equal(savedPlain.summary, plainText);
+    assert.deepEqual(savedPlainTwo.pass_summaries.map(p => p.summary), [plainText, plainText]);
+    for (const row of [savedPlain, savedPlainTwo]) {
+      assert.equal(row.structured, false);
+      assert.equal(row.verdict, null);
+      assert.deepEqual(row.findings, []);
+      assert.ok((await fsp.readFile(row.output_file, "utf8")).includes(plainText));
+    }
+    await runGit(repo, ["restore", "example.txt"]);
+    assert.match((await review()).summary, /No changes to review/);
+    assert.equal(await fsp.readFile(manifest, "utf8"), raw);
+
+    await client.close();
+    const reader = await connectStdio(t, "mcp-codex-server.mjs", env);
+    const call = (name, args = {}) => reader.callTool({ name, arguments: args });
+    const refresh = await call("app_refresh_dashboard");
+    assert.deepEqual(refresh.structuredContent.recent_reviews, rows);
+    const { _meta, ...modelResult } = await call("openai_suite_dashboard");
+    assert.deepEqual(_meta.recent_reviews, rows);
+    for (const result of [modelResult, await call("codex_status"), await call("codex_status", { include_jobs: false })]) {
+      assert.ok(!result.isError, result.content[0]?.text);
+      assert.doesNotMatch(JSON.stringify(result), /recent_reviews|Other project review text/);
+    }
+  });
+
+  it("inherits resume and fork models from rollouts, honors overrides, and defaults fresh runs to Sol", async (t) => {
+    const data = await makeTmpDir("thread-model-");
+    const home = path.join(data, "codex-home");
+    const inherited = "gpt-6.2-astra";
+    const defaultSol = "fixture-sol";
+    const rolloutDir = path.join(home, "sessions", "2026", "01", "01");
+    await fsp.mkdir(rolloutDir, { recursive: true });
+    await fsp.writeFile(path.join(home, "config.toml"), 'model = "unrelated-local-default"\n');
+    await fsp.writeFile(path.join(home, "models_cache.json"), JSON.stringify({ models: [{ slug: defaultSol }] }));
+    const client = await connectStdio(t, "mcp-codex-server.mjs", {
+      PLUGIN_DATA: data, CODEX_HOME: home, FIXTURE_THREAD_MODEL: inherited, FIXTURE_ROLLOUT_DIR: rolloutDir
+    });
+    for (const [name, model, expected, ephemeral] of [
+      ["codex_resume", undefined, inherited], ["codex_fork", undefined, inherited],
+      ["codex_resume", "gpt-override", "gpt-override"], ["codex_fork", "gpt-override", "gpt-override"],
+      ["codex_run", undefined, defaultSol],
+      ["codex_resume", undefined, null, true], ["codex_fork", undefined, null, true]
+    ]) {
+      const thread = ephemeral ? "unreported-thread" : model ? "overridden-thread" : "original-thread";
+      const args = { prompt: "Fixture", model, ephemeral, ...(name !== "codex_run" && { thread_id: thread }) };
+      const result = await client.callTool({ name, arguments: args });
+      assert.ok(!result.isError, result.content[0]?.text);
+      const job = result.structuredContent;
+      const { args: argv } = JSON.parse(await fsp.readFile(job.output_file, "utf8"));
+      assert.deepEqual(argv.flatMap((arg, i) => arg === "-m" || arg === "--model" ? [argv[i + 1]] : []),
+        model || name === "codex_run" ? [expected] : [], name);
+      const record = readJobRecord(job.job_id, path.join(data, "jobs"));
+      const ledger = (await fsp.readFile(path.join(data, "usage.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
+      const billed = ledger.filter(row => row.job_id === job.job_id);
+      assert.equal(billed.length, 1);
+      const expectedThread = name === "codex_run" ? "fresh-thread" : name === "codex_fork" ? thread + "-fork" : thread;
+      for (const row of [job, record, billed[0]]) {
+        assert.equal(row.model, expected, name);
+        assert.equal(row.thread_id, expectedThread);
+      }
+      assert.equal(billed[0].tool, name);
+      assert.equal(billed[0].output_tokens, 7);
+    }
+  });
+
   it("reads the API server's private, secret-free status after each restart", async (t) => {
     const data = await makeTmpDir("shared-api-status-");
     const statusPath = path.join(data, "api-status.json");
@@ -2453,7 +2668,7 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
       const client = await connectStdio(t, entry, { PLUGIN_DATA: data, CODEX_HOME: path.join(home, ".codex"),
         HOME: home, USERPROFILE: home, TMPDIR: tmp, TEMP: tmp, TMP: tmp, LAUNCH_LOG: launchLog,
         OPENAI_API_KEY: "fixture", CODEX_API_KEY: "fixture", OPENAI_SUITE_API_KEY: "fixture",
-        NODE_OPTIONS: "--require " + JSON.stringify(mock) });
+        NODE_OPTIONS: "--require " + JSON.stringify(mock.split(path.sep).join("/")) });
       const tool = (await client.listTools()).tools.find(item => item.name === "app_open_local_file");
       assert.deepEqual(tool?._meta?.ui?.visibility, ["app"]);
       const call = (filename, reveal = false) => client.callTool({
@@ -2463,6 +2678,7 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
       for (const [p, reveal] of [[icon, false], [audio, false], [tracked, false], [tracked, true]]) {
         const canonical = await fsp.realpath(p);
         const result = await call(p, reveal);
+        assert.ok(!result.isError, result.content[0]?.text);
         assert.deepEqual(result.structuredContent, { ok: true, opened: true, method: "os", path: canonical, reveal });
         const mac = process.platform === "darwin", win = process.platform === "win32";
         const cmd = mac ? "open" : win ? "explorer.exe" : "xdg-open";
@@ -2658,12 +2874,8 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
     }
   });
 
-  async function mountApp({ callServerTool, request, toolName = "codex_status", assetKey, setupDom }) {
-    const [{ runInNewContext }, { transform }, { z }, source] = await Promise.all([
-      import("node:vm"), import("esbuild"), import("zod"),
-      fsp.readFile(path.join(PLUGIN_ROOT, "ui", "src", "app.js"), "utf8")
-    ]);
-    const { code } = await transform(source, { format: "cjs" });
+  async function mountApp({ callServerTool, request, toolName = "codex_status", assetKey, setupDom, built = false }) {
+    const { runInNewContext } = await import("node:vm");
     const nodes = new Map();
     const handlers = new Map();
     const documentHandlers = new Map();
@@ -2711,9 +2923,12 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
     let now = Date.parse("2026-01-01T10:00:00Z");
     let nextTimerId = 0;
     const browserGlobals = setupDom?.({ document, root, nodes, element });
-    runInNewContext(code, {
-      require: name => name === "@modelcontextprotocol/ext-apps" ? { App: TestApp } : { z },
-      document, window: { addEventListener: (name, handler) => windowHandlers.set(name, handler) },
+    const window = {
+      addEventListener: (name, handler) => windowHandlers.set(name, handler),
+      removeEventListener: name => windowHandlers.delete(name)
+    };
+    const context = {
+      document, window,
       AbortController, URL, HTMLInputElement: class {}, ...browserGlobals,
       Date: class extends Date { static now() { return now; } },
       clearTimeout: id => timers.delete(id),
@@ -2722,11 +2937,45 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
         timers.set(id, { callback, dueAt: now + delay });
         return id;
       }
-    });
+    };
+    if (built) {
+      const html = await fsp.readFile(path.join(PLUGIN_ROOT, "ui/dist/app.html"), "utf8");
+      const send = message => windowHandlers.get("message")({
+        source: window.parent, data: { jsonrpc: "2.0", ...message }
+      });
+      window.parent = {
+        postMessage({ id, method, params }) {
+          if (method === "ui/notifications/initialized" || method === "ui/notifications/size-changed") return;
+          let result;
+          if (method === "ui/initialize") {
+            result = { protocolVersion: params.protocolVersion, hostInfo: { name: "test-host", version: "1" },
+              hostCapabilities: { serverTools: {}, updateModelContext: { text: {} } },
+              hostContext: { toolInfo: { tool: { name: toolName, inputSchema: { type: "object" } } } } };
+          } else {
+            assert.equal(method, "tools/call");
+            result = { content: [], ...callServerTool(params) };
+          }
+          queueMicrotask(() => send({ id, result }));
+        }
+      };
+      bridge = { ontoolresult: result => send({ method: "ui/notifications/tool-result", params: { content: [], ...result } }) };
+      runInNewContext(html.match(/<script>([\s\S]+?)<\/script>/)[1], {
+        ...context, TextEncoder, TextDecoder, URLSearchParams, structuredClone, queueMicrotask,
+        requestAnimationFrame() {}, ResizeObserver: class { observe() {} }
+      });
+    } else {
+      const [{ transform }, { z }, source] = await Promise.all([
+        import("esbuild"), import("zod"), fsp.readFile(path.join(PLUGIN_ROOT, "ui/src/app.js"), "utf8")
+      ]);
+      const { code } = await transform(source, { format: "cjs" });
+      runInNewContext(code, { ...context, require: name => name === "@modelcontextprotocol/ext-apps" ? { App: TestApp } : { z } });
+    }
     await new Promise(setImmediate);
     const click = (action, data = {}) => handlers.get("click")({
       target: { closest: () => ({ dataset: { action, ...data } }) }
     });
+    const change = (action, value, props) => handlers.get("change")({ target: { dataset: { action }, value, ...props } });
+    const input = (action, value) => handlers.get("input")({ target: { dataset: { action }, value, closest: () => null } });
     const setHidden = (hidden) => {
       document.hidden = hidden;
       documentHandlers.get("visibilitychange")();
@@ -2745,7 +2994,7 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
       }
       now = end;
     };
-    return { bridge, click, nodes, setHidden, windowEvent, advanceTime, renderCount: () => renderCount };
+    return { bridge, click, change, input, nodes, setHidden, windowEvent, advanceTime, renderCount: () => renderCount };
   }
 
   async function mountJobLog(tail, { status = "running", clipboard, execCommand } = {}) {
@@ -2994,7 +3243,7 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
   });
 
   it("polls a visible dashboard at the idle cadence and follows discovered active jobs across views", async () => {
-    const idle = { view: "dashboard", active_job_count: 0, recent_jobs: [], recent_assets: [] };
+    const idle = { view: "dashboard", active_job_count: 0, recent_jobs: [], recent_assets: [], recent_reviews: [] };
     let snapshot = idle;
     let calls = 0;
     const ui = await mountApp({
@@ -3042,6 +3291,152 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
     ui.setHidden(true);
     await ui.advanceTime(20000);
     assert.equal(calls, 4);
+  });
+
+  it("loads missing Review history and observes the cooldown for an empty response in the shipped app", async () => {
+    const snapshot = { view: "dashboard", recent_jobs: [], recent_assets: [] };
+    let response = snapshot;
+    let calls = 0;
+    const ui = await mountApp({ built: true, callServerTool({ name }) {
+      assert.equal(name, "app_refresh_dashboard");
+      calls++;
+      return { structuredContent: response };
+    } });
+    const tab = view => ui.click("switch-view", { view });
+    ui.bridge.ontoolresult({ structuredContent: { view: "dashboard", recent_jobs: [] } });
+    await new Promise(setImmediate);
+    assert.equal(calls, 1); // The status view fetched assets, but its response lacked reviews.
+    response = { ...snapshot, recent_reviews: [] };
+    tab("code_review");
+    await new Promise(setImmediate);
+    assert.equal(calls, 2);
+    assert.match(ui.nodes.get("#panel-code_review").innerHTML, /No code reviews recorded yet/);
+    tab("dashboard");
+    await ui.advanceTime(2999);
+    tab("code_review");
+    assert.equal(calls, 2);
+    tab("dashboard");
+    ui.bridge.ontoolresult({ structuredContent: snapshot });
+    await new Promise(setImmediate); // A partial snapshot must not reset review freshness.
+    await ui.advanceTime(1);
+    response = { ...snapshot, recent_reviews: [{ review_id: "fresh", created_at: "2026-01-01", summary: "First saved review" }] };
+    tab("code_review");
+    await new Promise(setImmediate);
+    assert.equal(calls, 3);
+    assert.match(ui.nodes.get("#panel-code_review").innerHTML, /First saved review/);
+    assert.doesNotMatch(ui.nodes.get("#panel-code_review").innerHTML, /No review loaded|No code reviews recorded/);
+  });
+
+  it("keeps Review filters on a quiet poll, follows the latest review, and honors the picker in the shipped app", async () => {
+    function saved(id, day) {
+      return { review_id: id, created_at: `2026-01-0${day}T12:00:00Z`, verdict: "NEEDS_CHANGES", summary: id + " summary",
+        findings: [
+          { title: id + " first", severity: "P1", pass: "bugs" },
+          { title: id + " second", severity: "P2", pass: "design" }
+        ] };
+    }
+    const [older, latest, newer, newest] = ["older", "latest", "newer", "newest"].map((id, i) => saved(id, i + 1));
+    const snapshot = { view: "dashboard", recent_jobs: [], active_job_count: 1, recent_assets: [] };
+    let response = snapshot;
+    let calls = 0;
+    const ui = await mountApp({ built: true, toolName: "openai_suite_dashboard", callServerTool({ name }) {
+      assert.equal(name, "app_refresh_dashboard");
+      calls++;
+      return { structuredContent: response };
+    } });
+    // The launcher sends history out of band. Its automatic asset refresh is partial.
+    ui.bridge.ontoolresult({ structuredContent: { view: "dashboard", recent_jobs: [] }, _meta: { recent_reviews: [latest, older] } });
+    await new Promise(setImmediate);
+    assert.equal(calls, 1);
+    ui.click("switch-view", { view: "code_review" });
+    const html = () => ui.nodes.get("#panel-code_review").innerHTML;
+    assert.match(html(), /latest summary/);
+    assert.doesNotMatch(html(), /No review loaded|No code reviews recorded|older summary/);
+    const filter = () => {
+      ui.change("filter-sev", "P1");
+      ui.change("filter-pass", "bugs");
+      ui.input("search-findings", "first");
+      ui.change("select-finding", "", { checked: true, dataset: { action: "select-finding", index: "0" } });
+    };
+    const assertFiltered = () => {
+      assert.match(html(), /value="P1"\s+selected/);
+      assert.match(html(), /value="bugs"\s+selected/);
+      assert.match(html(), /value="first" data-action="search-findings"/);
+      assert.match(html(), /aria-label="Select latest first"\s+data-action="select-finding"[^>]+\schecked>/);
+      assert.match(html(), /latest first/);
+      assert.doesNotMatch(html(), /latest second/);
+    };
+    const assertReset = id => {
+      assert.ok(html().includes(id + " first") && html().includes(id + " second"));
+      assert.equal((html().match(/value="ALL"\s+selected/g) || []).length, 2);
+      assert.match(html(), /value="" data-action="search-findings"/);
+      assert.doesNotMatch(html(), /data-focus="select-\d+"\s+checked/);
+    };
+    filter();
+    response = { ...snapshot, recent_reviews: [{ ...latest, summary: "updated in place", findings: [...latest.findings].reverse() }, older] };
+    await ui.advanceTime(3500);
+    assert.match(html(), /updated in place/);
+    assertFiltered();
+    response = { ...snapshot, recent_reviews: [{ ...latest, findings: [latest.findings[1]] }, older] };
+    await ui.advanceTime(3500);
+    assert.match(html(), /No findings match the current filter/);
+    assert.doesNotMatch(html(), /Attach to Context \(1\)/);
+    response = { ...snapshot, recent_reviews: [newer, latest, older] };
+    await ui.advanceTime(3500);
+    assertReset("newer");
+    assert.doesNotMatch(html(), /latest first/);
+    filter();
+    ui.change("select-review", "older");
+    assertReset("older");
+    assert.doesNotMatch(html(), /newer first/);
+    response = { ...snapshot, recent_reviews: [older] };
+    await ui.advanceTime(3500);
+    response = { ...snapshot, recent_reviews: [newest, newer] };
+    await ui.advanceTime(3500);
+    assert.match(html(), /value="older"\s+selected/);
+    assertReset("older");
+    ui.change("select-review", "newest");
+    assertReset("newest");
+    assert.doesNotMatch(html(), /older first/);
+  });
+
+  it("renders plain-text Review history and escapes picker, metadata, summary and file attributes in the shipped app", async () => {
+    const special = `"'<tag>&`;
+    const escaped = "&quot;&#39;&lt;tag&gt;&amp;";
+    const plain = { review_id: "id" + special, created_at: "2026-01-02", structured: false,
+      verdict: "verdict" + special, cwd: "/project/folder" + special, summary: "Line 1\nLine 2" + special,
+      mode: "mode" + special, scope: "scope" + special, output_file: "/out" + special, findings: [],
+      service_tier: special, speed_tier_label: special, risk_signals: ["risk" + special] };
+    const older = { review_id: "older", created_at: "2026-01-01", verdict: "APPROVE" };
+    const ui = await mountApp({ built: true, callServerTool: () => assert.fail("Unexpected refresh") });
+    ui.bridge.ontoolresult({ structuredContent: { view: "dashboard", recent_jobs: [], recent_assets: [] },
+      _meta: { recent_reviews: [plain, older] } });
+    await new Promise(setImmediate);
+    ui.click("switch-view", { view: "code_review" });
+    const html = ui.nodes.get("#panel-code_review").innerHTML;
+    for (const fragment of ['value="id' + escaped + '"', "selected>REVIEW · folder" + escaped, ">mode" + escaped,
+      ">scope" + escaped, ">risk" + escaped, 'data-file="/out' + escaped + '"', 'data-cwd="/project/folder' + escaped + '"',
+      'data-origin="review-id' + escaped + '-output"', "Line 1\nLine 2" + escaped]) {
+      assert.ok(html.includes(fragment), fragment);
+    }
+    assert.match(html, /verdict-banner verdict-REVIEW/);
+    assert.doesNotMatch(html, /<tag>|verdict&quot;|No review loaded|No findings in this review|filter-sev|tier-badge/);
+  });
+
+  it("keeps an inline no-change review visible during polling and still offers the saved review", async () => {
+    const saved = { review_id: "saved", created_at: "2026-01-01", verdict: "BLOCK", summary: "Earlier review" };
+    const snapshot = { view: "dashboard", recent_jobs: [], active_job_count: 1, recent_assets: [], recent_reviews: [saved] };
+    const ui = await mountApp({ built: true, callServerTool: () => ({ structuredContent: snapshot }) });
+    ui.bridge.ontoolresult({ structuredContent: snapshot });
+    await new Promise(setImmediate);
+    ui.bridge.ontoolresult({ structuredContent: { view: "code_review", verdict: "APPROVE", summary: "No changes to review." } });
+    await new Promise(setImmediate);
+    await ui.advanceTime(3500);
+    const panel = ui.nodes.get("#panel-code_review");
+    assert.match(panel.innerHTML, /No changes to review\./);
+    assert.match(panel.innerHTML, /<option value="" selected disabled>Current review/);
+    ui.change("select-review", "saved");
+    assert.match(panel.innerHTML, /Earlier review/);
   });
 
   it("quietly refreshes immediately on visibility and focus return after the cooldown", async () => {

@@ -12,6 +12,8 @@ import {
   jobSpeedTier,
   jobThroughput,
   MAX_JOBS_RETAINED,
+  MAX_REVIEWS_RETAINED,
+  REVIEWS_MANIFEST_PATH,
   USAGE_LEDGER_PATH,
   VALID_JOB_ID_RE
 } from "./constants.mjs";
@@ -719,7 +721,14 @@ export async function saveAssetManifestEntry(entry) {
     const entries = await readAssetManifest();
     const previous = entries.find((item) => item.asset_id === assetId);
     const saved = { created_at: nowIso(), ...previous, ...entry, asset_id: assetId };
-    if (resolvedPath) saved.path = resolvedPath;
+    if (resolvedPath) {
+      saved.path = resolvedPath;
+      // Pin the parent at registration so a user-selected directory alias can safely move later.
+      const parent = await fsp.realpath(path.dirname(resolvedPath)).catch(() => null);
+      const canonical = parent && path.join(parent, path.basename(resolvedPath));
+      if (canonical) saved.canonical_path = canonical;
+      else delete saved.canonical_path;
+    }
     atomicWriteFileSync(ASSETS_MANIFEST_PATH, JSON.stringify([saved,
       ...entries.filter((item) => item.asset_id !== assetId)], null, 2));
     return saved;
@@ -732,4 +741,87 @@ export async function getAssetManifestEntry(assetId) {
 
 export async function listAssetManifest(limit = 30) {
   return (await readAssetManifest()).slice(0, pageSize(limit));
+}
+
+function reviewText(value, max) {
+  if (typeof value !== "string") return null;
+  return value.length > max ? value.slice(0, max - 1) + "…" : value;
+}
+
+function reviewStrings(values, limit, maxLength) {
+  return Array.isArray(values) ? values.slice(0, limit).map((s) => reviewText(s, maxLength)).filter(Boolean) : [];
+}
+
+function reviewFields(record, limits) {
+  return Object.fromEntries(Object.entries(limits).filter(([key]) => Object.hasOwn(record, key))
+    .map(([key, max]) => [key, reviewText(record[key], max)]));
+}
+
+// Keep only review fields in the dashboard history. Full output stays in the job artifacts.
+function compactReview(entry) {
+  const passFields = { pass: 32, status: 32, model: 256, job_id: 128, thread_id: 128 };
+  const rows = (items, max) => Array.isArray(items) ? items.slice(0, max).filter(isRecord) : [];
+  return {
+    view: "code_review",
+    ...(typeof entry.structured === "boolean" && { structured: entry.structured }),
+    ...reviewFields(entry, {
+      mode: 32, scope: 32, cwd: 4096, status: 32, verdict: 32, summary: 4096, model: 256,
+      job_id: 128, thread_id: 128, service_tier: 32, speed_tier_label: 32, output_file: 4096
+    }),
+    findings: rows(entry.findings, 100).map((f) => {
+      const line = typeof f.line === "string" ? Number(f.line) : f.line;
+      return {
+        ...reviewFields(f, { severity: 8, file: 1024, title: 256, detail: 1024, fix: 1024, pass: 64, thread_id: 128 }),
+        line: Number.isSafeInteger(line) && line > 0 ? line : null,
+        ...(Array.isArray(f.passes) && { passes: reviewStrings(f.passes, 2, 32) })
+      };
+    }),
+    jobs: rows(entry.jobs, 2).map((job) => reviewFields(job, passFields)),
+    pass_summaries: rows(entry.pass_summaries, 2).map((pass) => reviewFields(pass, { ...passFields, summary: 2048 })),
+    risk_signals: reviewStrings(entry.risk_signals, 20, 128),
+    skipped_sensitive_files: reviewStrings(entry.skipped_sensitive_files, 100, 1024),
+    warnings: reviewStrings(entry.warnings, 20, 512),
+    next_steps: reviewStrings(entry.next_steps, 30, 512),
+    output_files: reviewStrings(entry.output_files, 2, 4096),
+    ...(typeof entry.partial === "boolean" && { partial: entry.partial, failed_passes: reviewStrings(entry.failed_passes, 2, 32) }),
+    est_api_usd: Number.isFinite(entry.est_api_usd) ? entry.est_api_usd : null,
+    duration_ms: Number.isFinite(entry.duration_ms) ? entry.duration_ms : null,
+    output_tokens_per_sec: Number.isFinite(entry.output_tokens_per_sec) ? entry.output_tokens_per_sec : null,
+    usage: isRecord(entry.usage) ? Object.fromEntries([...TOKEN_FIELDS, "total_tokens"]
+      .filter((key) => key in entry.usage).map((key) => [key, quantity(entry.usage[key])])) : null
+  };
+}
+
+async function readReviewManifest() {
+  await ensurePrivateDir(path.dirname(REVIEWS_MANIFEST_PATH));
+  const raw = await readOptional(REVIEWS_MANIFEST_PATH);
+  if (!raw) return [];
+  try {
+    const entries = JSON.parse(raw);
+    return Array.isArray(entries) ? entries.filter((row) => isRecord(row) && typeof row.review_id === "string" &&
+      Number.isFinite(timestamp(row.created_at))) : [];
+  } catch {
+    return [];
+  }
+}
+
+export async function saveReviewManifestEntry(entry) {
+  if (!isRecord(entry)) throw new TypeError("Expected a review manifest entry");
+  const reviewId = entry.review_id ?? entry.job_id ?? crypto.randomUUID();
+  if (typeof reviewId !== "string" || !reviewId.trim() || reviewId.length > 128) throw new TypeError("Invalid review_id");
+  return withStoreLock(REVIEWS_MANIFEST_PATH, async () => {
+    const entries = await readReviewManifest();
+    const previous = entries.find((row) => row.review_id === reviewId);
+    const created = timestamp(entry.created_at ?? previous?.created_at);
+    const saved = { ...compactReview(entry), review_id: reviewId,
+      created_at: Number.isFinite(created) ? new Date(created).toISOString() : nowIso() };
+    const newest = [saved, ...entries.filter((row) => row.review_id !== reviewId)]
+      .sort((a, b) => timestamp(b.created_at) - timestamp(a.created_at)).slice(0, MAX_REVIEWS_RETAINED);
+    atomicWriteFileSync(REVIEWS_MANIFEST_PATH, JSON.stringify(newest));
+    return saved;
+  });
+}
+
+export async function listReviewManifest({ limit = 20 } = {}) {
+  return (await readReviewManifest().catch(() => [])).slice(0, Math.min(MAX_REVIEWS_RETAINED, pageSize(limit)));
 }

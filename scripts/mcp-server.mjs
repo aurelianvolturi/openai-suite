@@ -24,6 +24,8 @@ import {
   IMAGE_QUALITY_ENUM,
   JOBS_DIR,
   JOBS_TMP_DIR,
+  jobSpeedTier,
+  jobThroughput,
   MAX_TIMEOUT_SEC,
   REVIEW_OUTPUT_SCHEMA,
   SANDBOX_ENUM,
@@ -43,6 +45,7 @@ import {
   writeApiKeyStatusReport
 } from "./lib/config.mjs";
 import {
+  accumulateUsage,
   activeJobs,
   cleanupActiveJobs,
   clipOutputText,
@@ -67,6 +70,7 @@ import {
   reconcileStaleJobs,
   saveJobRecord,
   saveOutputArtifact,
+  saveReviewManifestEntry,
   summarizeUsage
 } from "./lib/jobs-store.mjs";
 import {
@@ -134,6 +138,16 @@ function statusText(snapshot, includeJobs) {
   return lines.join("\n");
 }
 
+async function finishReview(snapshot) {
+  const review = { ...snapshot, review_id: snapshot.job_id ?? crypto.randomUUID(), created_at: nowIso() };
+  try {
+    await saveReviewManifestEntry(review);
+  } catch {
+    review.warnings = [...review.warnings, "Could not save this review to dashboard history."];
+  }
+  return review;
+}
+
 async function launchCodex(subcommand, params, extra, reviewMeta = {}) {
   const resume = subcommand === "resume";
   const fork = subcommand === "fork";
@@ -158,7 +172,8 @@ async function launchCodex(subcommand, params, extra, reviewMeta = {}) {
   }
 
   const env = params.use_api_key ? await ensureApiCodexEnv(await resolveCodexBinary()) : process.env;
-  const model = normalizeModel(params.model);
+  // An absent model on resume/fork lets the CLI inherit it and the runner read the rollout for billing.
+  const model = normalizeModel(params.model) ?? (subcommand === "exec" ? resolveCodexFamilyModel("sol") : undefined);
   const sandbox = params.sandbox ?? (resume || fork ? null : "read-only");
   const addDirs = (params.add_dirs || []).map((dir) => resolvePathFrom(cwd, dir));
   ensureJobsDirSync(JOBS_TMP_DIR);
@@ -407,6 +422,7 @@ function registerCodexTools(server) {
       if (!gitCtx.ok) return toolError(gitCtx.error);
 
       const mode = params.mode ?? "standard";
+      const structured = params.structured ?? true;
       const reviewContext = {
         view: "code_review",
         mode,
@@ -433,7 +449,6 @@ function registerCodexTools(server) {
         base: `branch changes against '${params.base}'`,
         uncommitted: "uncommitted staged, unstaged, and untracked changes"
       }[gitCtx.scope];
-      const structured = params.structured ?? true;
       const effort = params.effort ?? "high";
       const serviceTier = params.service_tier ?? "fast";
       const maxOutputChars = params.max_output_chars ?? 6000;
@@ -478,6 +493,7 @@ function registerCodexTools(server) {
           { label: pass1Label, mode: pass1Mode, model: pass1Model },
           { label: "design", mode: "design", model: pass2Model }
         ];
+        const startedAt = Date.now();
         const results = await Promise.all(passes.map(async (pass) => {
           try {
             return await launchReviewPass(pass.mode, pass.model, `review:two-pass:${pass.label}`);
@@ -486,6 +502,7 @@ function registerCodexTools(server) {
             return { job: { status: "failed", model: pass.model, errors: [String(error.message ?? error)] } };
           }
         }));
+        const durationMs = Math.max(0, Date.now() - startedAt);
         const merged = mergeTwoPassReviews({
           j1: results[0].job,
           j2: results[1].job,
@@ -504,16 +521,41 @@ function registerCodexTools(server) {
         let text = clipOutputText(merged.text, maxOutputChars);
         if (mergedFile) text += `\nFull review: ${mergedFile}`;
         if (outputFiles.length) text += `\nFull pass outputs: ${outputFiles.join(", ")}`;
+        const details = merged.structuredContent;
+        const jobs = details?.jobs ?? results.map(({ job }, index) => ({
+          pass: passes[index].label, job_id: job.job_id ?? null, thread_id: job.thread_id ?? null,
+          model: job.model, status: job.status
+        }));
+        const passSummaries = structured ? details.pass_summaries : jobs.map((job, i) => ({
+          ...job, summary: job.status === "completed" ? clipOutputText(results[i].job.final_message?.trim(), 2048) : ""
+        }));
+        const summary = structured ? details.summary : [details?.summary,
+          ...passSummaries.filter((p) => p.summary).map((p) => `${p.pass}: ${p.summary}`)].filter(Boolean).join("\n");
+        const usage = details?.usage ?? accumulateUsage(results[0].job.usage, results[1].job.usage);
+        const snapshot = {
+          ...reviewContext,
+          ...details,
+          structured,
+          verdict: details?.verdict ?? null,
+          summary,
+          findings: details?.findings ?? [],
+          next_steps: details?.next_steps ?? [],
+          warnings: [...(details?.warnings ?? []), ...results.flatMap(({ job }) => job.warnings ?? [])],
+          pass_summaries: passSummaries,
+          jobs,
+          job_id: null, thread_id: null, model: jobs[0].model === jobs[1].model ? jobs[0].model : null,
+          ...jobSpeedTier(serviceTier),
+          ...jobThroughput(usage, durationMs),
+          usage,
+          output_file: mergedFile,
+          output_files: outputFiles,
+          est_api_usd: results.some(pass => pass.job.job_id && pass.est_api_usd == null)
+            ? null : results.reduce((sum, pass) => sum + (pass.est_api_usd ?? 0), 0)
+        };
         return {
           isError: merged.isError,
           content: [{ type: "text", text }],
-          structuredContent: {
-            ...(merged.structuredContent && { ...reviewContext, ...merged.structuredContent }),
-            output_file: mergedFile,
-            output_files: outputFiles,
-            est_api_usd: results.some(pass => pass.job.job_id && pass.est_api_usd == null)
-              ? null : results.reduce((sum, pass) => sum + (pass.est_api_usd ?? 0), 0)
-          }
+          structuredContent: merged.isError ? snapshot : await finishReview(snapshot)
         };
       }
 
@@ -548,13 +590,19 @@ function registerCodexTools(server) {
       const text = formatCodexSummary(job, maxOutputChars, formatStructuredReview);
       return {
         content: [{ type: "text", text: job.output_file && !text.includes(job.output_file) ? text + outputPath : text }],
-        structuredContent: parsed ? {
+        structuredContent: await finishReview({
           ...reviewContext,
           ...metadata,
-          ...parsed,
-          findings: parsed.findings.map((finding) => ({ ...finding, thread_id: job.thread_id })),
+          structured,
+          verdict: parsed?.verdict ?? null,
+          summary: parsed?.summary ?? clipOutputText(job.final_message.trim(), 4096),
+          findings: (parsed?.findings ?? []).map((finding) => ({ ...finding, thread_id: job.thread_id })),
+          next_steps: parsed?.next_steps ?? [],
+          warnings: job.warnings,
+          pass_summaries: [],
+          output_files: job.output_file ? [job.output_file] : [],
           jobs: [{ pass: mode, job_id: job.job_id, thread_id: job.thread_id, model: job.model, status: job.status }]
-        } : metadata
+        })
       };
     }
   );

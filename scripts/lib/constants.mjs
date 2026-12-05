@@ -4,7 +4,7 @@ import process from "node:process";
 import { z } from "zod";
 
 export const SERVER_NAME = "openai-suite";
-export const SERVER_VERSION = "2.1.2";
+export const SERVER_VERSION = "2.1.3";
 
 export const UI_APP_URI = "ui://openai-suite/app.html";
 export const UI_MIME_TYPE = "text/html;profile=mcp-app";
@@ -15,6 +15,8 @@ export const PLUGIN_DATA_DIR =
 export const JOBS_DIR = path.join(PLUGIN_DATA_DIR, "jobs");
 export const JOBS_TMP_DIR = path.join(JOBS_DIR, ".tmp");
 export const ASSETS_MANIFEST_PATH = path.join(PLUGIN_DATA_DIR, "assets.json");
+export const REVIEWS_MANIFEST_PATH = path.join(PLUGIN_DATA_DIR, "reviews.json");
+export const MAX_REVIEWS_RETAINED = 30;
 export const GUARDRAILS_CONFIG_PATH = path.join(PLUGIN_DATA_DIR, "guardrails.json");
 export const PRICING_CONFIG_PATH = path.join(PLUGIN_DATA_DIR, "pricing.json");
 export const API_CONFIG_PATH = path.join(PLUGIN_DATA_DIR, "api-config.json");
