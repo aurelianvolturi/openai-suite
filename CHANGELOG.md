@@ -2,6 +2,28 @@
 
 All notable changes to **OpenAI & Codex Suite** are documented in this file.
 
+## [2.1.4] - 2026-12-05
+
+### Security & API Key Hardening
+- **Strict Option A split-server isolation for `use_api_key: true`:** Clarified and enforced that `openai-suite_codex` remains isolated from the `api` server's Plugin Settings key (`customization://openai-suite`). `codex_*(use_api_key: true)` explicitly uses shell-exported `OPENAI_API_KEY` or `PLUGIN_DATA/api-config.json`, with accurate schema descriptions, documentation, and error messages.
+- **Fixed `'skip'` and `'env'` setup sentinels:** Entering `skip` (or `none`) in Antigravity Plugin Settings now strictly suppresses fallback to shell `OPENAI_API_KEY` and `PLUGIN_DATA/api-config.json`; entering `env` reads only shell `OPENAI_API_KEY` without silently falling back to stale `api-config.json`.
+- **Secret redaction in HTTP & login errors:** Added `redactApiSecrets()` and applied it to OpenAI Platform API HTTP error payloads (`apiRequest` / `withOpenAI`) and `codex login --with-api-key` stderr diagnostics so echoed `sk-...` keys and `Bearer` tokens never leak into MCP tool errors or model context.
+- **Hardened local credential handling & subprocess defaults:**
+  - `runQuickCommand()` now strips API key environment variables by default (`withoutApiKeys()`).
+  - `readPluginConfig()` opens files with `O_NOFOLLOW`, validates ownership and safe POSIX permissions on the file descriptor (eliminating symlink/TOCTOU risks), and `getOpenAiApiKeyStatus({ mode: "codex" })` never reads plaintext `api-config.json` on status queries when `api-status.json` is absent.
+  - `ensureApiCodexEnv()` isolates API-key Codex profiles per key hash (`PLUGIN_DATA/codex-api-home/<hash16>`), validates cached `auth.json` contents before reuse, and writes `.api-key.sha256` atomically (`0600`).
+
+### Fixed & Improved
+- **Real thread model preservation on `codex_resume` & `codex_fork`:** When `model` is omitted on `resume` or `fork`, the server now looks up the thread's recorded model from local Codex rollouts and passes `-m <recorded_model>` so Codex CLI 0.174.0 does not override the thread with `config.toml`'s default model.
+- **MCP App UI — Images & Review polish:**
+  - Uniform `1:1` image stage height (`max-height: 360px`) and bottom-aligned card footers across the gallery grid.
+  - Replaced inline expanding `<details>Prompt</details>` with a frosted scrollable `.prompt-overlay` (`Copy`, `Close`, `Escape`) anchored above the Before/After slider so comparison controls stay visible and operable while viewing prompts.
+  - Compact single-row image action toolbar (`Open`, `Folder`, `Copy`, `Prompt ⌄`) with horizontal overflow scrolling on narrow cards.
+  - Fixed transparent-pixel bleed in Before/After comparison by applying complementary `clip-path` to both `.compare-before` and `.compare-after`, and aligned the range thumb travel bounds 1:1 with the comparison divider (`0%`–`100%`).
+  - Separated `.review-cwd` below `.review-header-bar` so the Review project switcher and `Refresh` button remain pinned at identical coordinates across short and long project paths, with wider auto-sized `.review-picker` and matched `28px` control height.
+- **Upgraded `openai_audio_transcribe` default model** from `gpt-4o-transcribe` (sunsetting `2027-02-26`) to `gpt-transcribe`.
+- Expanded automated test suite from 110 to **113 passing tests**.
+
 ## [2.1.3] - 2026-12-05
 
 ### Added

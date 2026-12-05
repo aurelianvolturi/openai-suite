@@ -320,7 +320,7 @@ export async function readUiAppHtml() {
   }
 }
 
-export async function readCodexHealth({ diagnose = false, signal } = {}) {
+export async function readCodexHealth({ diagnose = false, mode = "all", signal } = {}) {
   const codexBin = await resolveCodexBinary();
   const env = withoutApiKeys();
   const cmdTasks = [
@@ -352,7 +352,7 @@ export async function readCodexHealth({ diagnose = false, signal } = {}) {
   return {
     codexBin, codexInstalled: ver.ok, codexVersion: (ver.stdout || ver.stderr || "").trim(),
     codexAuthenticated: auth.ok, authStatusText: (auth.stdout || auth.stderr || "").trim(),
-    apiStatus: getOpenAiApiKeyStatus(), guardrails: loadGuardrailsConfig(), rawDoctor, doctorExecError
+    apiStatus: getOpenAiApiKeyStatus({ mode }), guardrails: loadGuardrailsConfig(), rawDoctor, doctorExecError
   };
 }
 
@@ -483,10 +483,10 @@ export function buildFriendlyDoctorReport({
 
 export async function buildDashboardSnapshot({
   includeJobs = true, includeAssets = false, diagnose = false, period = "30d",
-  limit = 30, offset = 0, includeLocalSessions = true, signal
+  limit = 30, offset = 0, includeLocalSessions = true, mode = "all", signal
 } = {}) {
   const [health, jobPage, usage, assets] = await Promise.all([
-    readCodexHealth({ diagnose, signal }),
+    readCodexHealth({ diagnose, mode, signal }),
     includeJobs
       ? getJobsPage({ limit, offset, includeLocalSessions })
       : { jobs: [], total_count: 0, running_count: listActiveJobIds().size, mcp_count: 0, local_cli_count: 0 },
@@ -597,7 +597,7 @@ export function registerUiAppResourcesAndTools(server, { mode = "codex" } = {}) 
     }
   );
 
-  if (canManageJobs) registerDashboardEntrypoint(server);
+  if (canManageJobs) registerDashboardEntrypoint(server, { mode });
 
   const refreshConfig = {
     title: "App: Refresh Dashboard",
@@ -617,7 +617,7 @@ export function registerUiAppResourcesAndTools(server, { mode = "codex" } = {}) 
   } = {}, extra) => {
     if (mode !== "codex") writeApiKeyStatusReport({ disabled: isApiServerDisabled() });
     const [snapshot, recentReviews] = await Promise.all([
-      buildDashboardSnapshot({ diagnose, period, limit, offset, includeLocalSessions, includeAssets: true, signal: extra?.signal }),
+      buildDashboardSnapshot({ diagnose, period, limit, offset, includeLocalSessions, includeAssets: true, mode, signal: extra?.signal }),
       listRecentReviews()
     ]);
     return { content: [{ type: "text", text: "ok" }],
@@ -804,7 +804,7 @@ function registerJobManagementTools(server) {
 
 }
 
-function registerDashboardEntrypoint(server) {
+function registerDashboardEntrypoint(server, { mode = "all" } = {}) {
   // Entrypoint for Antigravity aux_pane ("+" menu) and global sidebar
   server.registerTool(
     "openai_suite_dashboard",
@@ -835,7 +835,7 @@ function registerDashboardEntrypoint(server) {
     },
     async ({ period = "30d" } = {}, extra) => {
       const [snapshot, recentReviews] = await Promise.all([
-        buildDashboardSnapshot({ period, signal: extra?.signal }), listRecentReviews()
+        buildDashboardSnapshot({ period, mode, signal: extra?.signal }), listRecentReviews()
       ]);
       const subPool = snapshot.usage_summary.pools.chatgpt_subscription;
       const apiPool = snapshot.usage_summary.pools.openai_platform_api;

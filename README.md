@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" alt="OpenAI & Codex Suite" width="96" height="96" />
   <h1>OpenAI &amp; Codex Suite for Antigravity</h1>
   <p>Codex CLI and OpenAI Platform API tools, a low-quota worker, and an interactive dashboard.</p>
-  <img src="https://img.shields.io/badge/version-2.1.3-10A37F" alt="Version 2.1.3" />
+  <img src="https://img.shields.io/badge/version-2.1.4-10A37F" alt="Version 2.1.4" />
   <img src="https://img.shields.io/badge/node-%3E%3D20.3-2563EB" alt="Node >= 20.3" />
 </div>
 
@@ -50,11 +50,11 @@ The guardrail normally asks before `service_tier: "ultrafast"`. Opt out with `OP
 
 ## OpenAI API
 
-The `api` server declares the native `OPENAI_API_KEY` setup variable. Antigravity substitutes the form value into `OPENAI_SUITE_API_KEY`, preserving any shell-exported `OPENAI_API_KEY`. The API server uses the first usable key from `OPENAI_SUITE_API_KEY`, the inherited `OPENAI_API_KEY`, or `openai_api_key` in `PLUGIN_DATA/api-config.json`. Set `OPENAI_SUITE_DISABLE_API=1` to disable API functionality. OpenAI Platform API calls are billed separately from ChatGPT subscriptions.
+The `api` server declares the native `OPENAI_API_KEY` setup variable. Antigravity substitutes the form value into `OPENAI_SUITE_API_KEY`, preserving any shell-exported `OPENAI_API_KEY`. Setting `skip` (or `none`) opts out of API key usage even if a shell or file key exists; setting `env` uses only the shell-exported `OPENAI_API_KEY`; leaving the field unset falls back from `OPENAI_API_KEY` to `openai_api_key` in `PLUGIN_DATA/api-config.json`. Set `OPENAI_SUITE_DISABLE_API=1` to disable API functionality. The `codex` server is intentionally isolated from the `api` server's Plugin Settings key: `codex_*(use_api_key: true)` reads only a shell-exported `OPENAI_API_KEY` or `PLUGIN_DATA/api-config.json`. OpenAI Platform API calls are billed separately from ChatGPT subscriptions.
 
 `openai_responses` supports SSE streaming, reasoning, structured output and continuation with `previous_response_id`; `openai_responses_get`, `openai_responses_cancel` and `openai_responses_compact` manage response lifecycles. Set `store: false` for privacy when storage is not needed; retrieval, continuation and background operation can depend on stored responses.
 
-Use `openai_image_generate` and `openai_image_edit` with `gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, or `gpt-image-1` where available. Supply an output path and the appropriate format and transparency options. Use `openai_audio_transcribe` for speech to text and `openai_audio_speech` for speech output. Plan for the announced January–February 2027 sunsets of `tts-1`, `whisper-1` and `gpt-4o-transcribe*`: migrate transcription to `gpt-transcribe` where available and select a supported TTS model. `openai_list_models` shows models available to your API account.
+Use `openai_image_generate` and `openai_image_edit` with `gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, or `gpt-image-1` where available. Supply an output path and the appropriate format and transparency options. Use `openai_audio_transcribe` (defaults to `gpt-transcribe`) for speech to text and `openai_audio_speech` for speech output. Plan for the announced January–February 2027 sunsets of `tts-1`, `whisper-1` and `gpt-4o-transcribe*`. `openai_list_models` shows models available to your API account.
 
 ## Dashboard
 

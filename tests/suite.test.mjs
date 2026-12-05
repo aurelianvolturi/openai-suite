@@ -21,7 +21,7 @@ const CODEX_FIXTURE = path.join(TEST_ROOT, "codex-fixture.mjs");
 const CODEX_BIN = process.platform === "win32" ? path.join(TEST_ROOT, "codex.cmd") : CODEX_FIXTURE;
 
 await Promise.all([
-  fsp.mkdir(TEST_PLUGIN_DATA),
+  fsp.mkdir(TEST_PLUGIN_DATA, { mode: 0o700 }),
   fsp.mkdir(TEST_CODEX_HOME),
   fsp.mkdir(path.join(TEST_ROOT, "git-template")),
   fsp.writeFile(CODEX_FIXTURE, `#!/usr/bin/env node
@@ -113,9 +113,14 @@ const {
 } = await import("../scripts/lib/constants.mjs");
 const {
   buildConfigArgs,
+  ensureApiCodexEnv,
+  getLocalOpenAiApiKeyInfo,
   getOpenAiApiKey,
+  getOpenAiApiKeyStatus,
   parseConfiguredMcpServerNames,
-  resolvePathFrom
+  redactApiSecrets,
+  resolvePathFrom,
+  runQuickCommand
 } = await import("../scripts/lib/config.mjs");
 const {
   buildResumeArgsForRetry,
@@ -159,7 +164,9 @@ const {
   fetchWithRetry,
   getOpenAIResponse,
   handleOpenAiAudioSpeech,
+  handleOpenAiAudioTranscribe,
   handleOpenAiImageGenerate,
+  handleOpenAiListModels,
   resolveImageFormatAndPaths,
   runOpenAIResponses
 } = await import("../scripts/lib/openai-api.mjs");
@@ -238,26 +245,131 @@ describe("config & CLI argument builder", () => {
     assert.deepEqual(api.variables.map(({ name }) => name), ["OPENAI_API_KEY"]);
   });
 
-  it("prefers the setup key, then the shell key, then the config file", async (t) => {
+  it("prefers setup > shell > file, enforces skip/env sentinels, and rejects unsafe config files", async (t) => {
     const configPath = path.join(TEST_PLUGIN_DATA, "api-config.json");
     t.after(async () => {
       delete process.env.OPENAI_SUITE_API_KEY;
       delete process.env.OPENAI_API_KEY;
       await fsp.rm(configPath, { force: true });
+      if (process.platform !== "win32") await fsp.chmod(TEST_PLUGIN_DATA, 0o700).catch(() => {});
     });
 
-    await fsp.writeFile(configPath, JSON.stringify({ openai_api_key: "fixture-file-key" }));
+    await fsp.writeFile(configPath, JSON.stringify({ openai_api_key: "fixture-file-key" }), { mode: 0o600 });
     process.env.OPENAI_API_KEY = "fixture-shell-key";
     process.env.OPENAI_SUITE_API_KEY = "fixture-setup-key";
-    assert.equal(getOpenAiApiKey(), "fixture-setup-key");
+    assert.deepEqual(getLocalOpenAiApiKeyInfo(), { key: "fixture-setup-key", configured: true, source: "setup" });
 
-    for (const ignored of ["", "skip", "env", "${OPENAI_API_KEY}", "${OPENAI_SUITE_API_KEY}"]) {
-      process.env.OPENAI_SUITE_API_KEY = ignored;
+    // Unset or unresolved placeholders fall back: shell > file > none.
+    for (const unset of ["", "${OPENAI_API_KEY}", "${OPENAI_SUITE_API_KEY}"]) {
+      process.env.OPENAI_SUITE_API_KEY = unset;
       process.env.OPENAI_API_KEY = "fixture-shell-key";
-      assert.equal(getOpenAiApiKey(), "fixture-shell-key", JSON.stringify(ignored));
-      process.env.OPENAI_API_KEY = ignored;
-      assert.equal(getOpenAiApiKey(), "fixture-file-key", JSON.stringify(ignored));
+      assert.deepEqual(getLocalOpenAiApiKeyInfo(), { key: "fixture-shell-key", configured: true, source: "env" }, unset);
+      process.env.OPENAI_API_KEY = unset;
+      assert.deepEqual(getLocalOpenAiApiKeyInfo(), { key: "fixture-file-key", configured: true, source: "file" }, unset);
     }
+
+    // Explicit 'skip' / 'none' suppresses both shell and file fallback.
+    for (const optOut of ["skip", "SKIP", "none"]) {
+      process.env.OPENAI_SUITE_API_KEY = optOut;
+      process.env.OPENAI_API_KEY = "fixture-shell-key";
+      assert.deepEqual(getLocalOpenAiApiKeyInfo(), { key: null, configured: false, source: "none" }, optOut);
+    }
+
+    // Explicit 'env' inherits only shell OPENAI_API_KEY and never silently falls back to api-config.json.
+    process.env.OPENAI_SUITE_API_KEY = "env";
+    process.env.OPENAI_API_KEY = "fixture-shell-key";
+    assert.deepEqual(getLocalOpenAiApiKeyInfo(), { key: "fixture-shell-key", configured: true, source: "env" });
+    delete process.env.OPENAI_API_KEY;
+    assert.deepEqual(getLocalOpenAiApiKeyInfo(), { key: null, configured: false, source: "none" });
+
+    // In split codex-only mode, status queries never read plaintext api-config.json when api-status.json is absent.
+    delete process.env.OPENAI_SUITE_API_KEY;
+    assert.equal(getOpenAiApiKey(), "fixture-file-key");
+    assert.deepEqual(getOpenAiApiKeyStatus({ mode: "codex" }), {
+      configured: false, source: "none", disabled: false, reported_by_api_server: false
+    });
+
+    if (process.platform !== "win32") {
+      await fsp.chmod(configPath, 0o666);
+      assert.equal(getOpenAiApiKey(), null, "World-writable api-config.json must be rejected");
+      await fsp.chmod(configPath, 0o600);
+      assert.equal(getOpenAiApiKey(), "fixture-file-key");
+
+      const symTarget = path.join(TEST_ROOT, "symlinked-api-config.json");
+      await fsp.writeFile(symTarget, JSON.stringify({ openai_api_key: "fixture-symlink-key" }), { mode: 0o600 });
+      await fsp.rm(configPath);
+      await fsp.symlink(symTarget, configPath);
+      assert.equal(getOpenAiApiKey(), null, "Symlinked api-config.json must be rejected");
+    }
+  });
+
+  it("strips API keys from runQuickCommand by default and redacts secrets in HTTP and login errors", async (t) => {
+    const fakeKey = "sk-proj-TestRedactionSecret1234567890";
+    t.after(() => {
+      delete process.env.OPENAI_API_KEY;
+      delete process.env.OPENAI_SUITE_API_KEY;
+      delete process.env.CODEX_API_KEY;
+    });
+
+    process.env.OPENAI_API_KEY = fakeKey;
+    process.env.OPENAI_SUITE_API_KEY = fakeKey;
+    process.env.CODEX_API_KEY = fakeKey;
+    const probe = await runQuickCommand(process.execPath, [
+      "-e",
+      "console.log(JSON.stringify([Boolean(process.env.OPENAI_API_KEY), Boolean(process.env.OPENAI_SUITE_API_KEY), Boolean(process.env.CODEX_API_KEY)]))"
+    ]);
+    assert.equal(probe.ok, true, probe.stderr);
+    assert.deepEqual(JSON.parse(probe.stdout.trim()), [false, false, false]);
+
+    assert.equal(redactApiSecrets(`Incorrect API key provided: ${fakeKey} / Bearer ${fakeKey}`, fakeKey),
+      "Incorrect API key provided: [REDACTED_API_KEY] / Bearer [REDACTED]");
+
+    // Option A: missing key reports shell / api-config.json isolation accurately.
+    delete process.env.OPENAI_API_KEY;
+    delete process.env.OPENAI_SUITE_API_KEY;
+    await assert.rejects(
+      () => ensureApiCodexEnv(CODEX_BIN),
+      /OPENAI_API_KEY in your shell environment or openai_api_key in PLUGIN_DATA\/api-config\.json.*isolated/
+    );
+
+    // Per-key isolated profile, auth.json validation on reuse, and stderr redaction on login failure.
+    const tmp = await makeTmpDir("codex-api-profile-");
+    const mockLogin = path.join(tmp, "mock-login.mjs");
+    const loginLog = path.join(tmp, "logins.jsonl");
+    await fsp.writeFile(mockLogin, `#!/usr/bin/env node
+import fs from "node:fs";
+import path from "node:path";
+const key = fs.readFileSync(0, "utf8").trim();
+fs.appendFileSync(${JSON.stringify(loginLog)}, JSON.stringify({ keyLen: key.length, home: process.env.CODEX_HOME }) + "\\n");
+if (key.includes("fail")) {
+  process.stderr.write("login rejected key " + key + "\\n");
+  process.exit(1);
+}
+fs.writeFileSync(path.join(process.env.CODEX_HOME, "auth.json"), JSON.stringify({ OPENAI_API_KEY: key }), { mode: 0o600 });
+`, { mode: 0o755 });
+    const mockBin = process.platform === "win32" ? path.join(tmp, "mock-login.cmd") : mockLogin;
+    if (process.platform === "win32") {
+      await fsp.writeFile(mockBin, '@echo off\r\n"%~dp0\\mock-login.mjs" %*\r\n');
+    }
+
+    process.env.OPENAI_API_KEY = "sk-proj-GoodProfileKey1111111111";
+    const env1 = await ensureApiCodexEnv(mockBin);
+    const env2 = await ensureApiCodexEnv(mockBin);
+    assert.equal(env1.CODEX_HOME, env2.CODEX_HOME);
+    assert.equal((await fsp.readFile(loginLog, "utf8")).trim().split("\n").length, 1);
+
+    // Corrupting auth.json invalidates the cached profile even when .api-key.sha256 still matches.
+    await fsp.writeFile(path.join(env1.CODEX_HOME, "auth.json"), "{}", { mode: 0o600 });
+    await ensureApiCodexEnv(mockBin);
+    assert.equal((await fsp.readFile(loginLog, "utf8")).trim().split("\n").length, 2);
+
+    // Rotating to a failing key uses a distinct profile dir and redacts the secret from stderr.
+    const failingKey = "sk-proj-fail-SecretShouldNotLeak999";
+    process.env.OPENAI_API_KEY = failingKey;
+    await assert.rejects(
+      () => ensureApiCodexEnv(mockBin),
+      (err) => err.message.includes("[REDACTED_API_KEY]") && !err.message.includes(failingKey)
+    );
   });
 
   it("parses table, dotted, quoted, and inline MCP server names from TOML", () => {
@@ -1924,6 +2036,41 @@ describe("openai-api helpers", () => {
     assert.equal(requests[0].body.stream, true);
   });
 
+  it("redacts echoed API keys in HTTP errors and defaults transcription to gpt-transcribe", async (t) => {
+    const secret = "sk-proj-Http401EchoCheck1234567890";
+    const previous = process.env.OPENAI_API_KEY;
+    const prevBase = process.env.OPENAI_BASE_URL;
+    process.env.OPENAI_API_KEY = secret;
+    process.env.OPENAI_BASE_URL = "https://openai-suite.test/v1";
+    t.after(() => {
+      if (previous === undefined) delete process.env.OPENAI_API_KEY;
+      else process.env.OPENAI_API_KEY = previous;
+      if (prevBase === undefined) delete process.env.OPENAI_BASE_URL;
+      else process.env.OPENAI_BASE_URL = prevBase;
+    });
+
+    let capturedModel = null;
+    t.mock.method(globalThis, "fetch", async (url, init) => {
+      if (String(url).endsWith("/models")) {
+        return new Response(JSON.stringify({ error: { message: `Incorrect API key provided: ${secret}.` } }), { status: 401 });
+      }
+      capturedModel = init.body.get("model");
+      return Response.json({ text: "transcribed ok" });
+    });
+
+    const errRes = await handleOpenAiListModels({});
+    assert.equal(errRes.isError, true);
+    assert.match(errRes.content[0].text, /HTTP 401/);
+    assert.match(errRes.content[0].text, /\[REDACTED_API_KEY\]/);
+    assert.ok(!errRes.content[0].text.includes(secret));
+
+    const audioFile = path.join(TEST_ROOT, "sample.mp3");
+    await fsp.writeFile(audioFile, Buffer.from("ID3"));
+    const tr = await handleOpenAiAudioTranscribe({ audio_path: audioFile });
+    assert.equal(tr.isError, undefined, tr.content[0]?.text);
+    assert.equal(capturedModel, "gpt-transcribe");
+  });
+
   it("retrieves, cancels, and compacts responses at their lifecycle endpoints", async (t) => {
     const responseId = "resp_example/part";
     const toolCall = { type: "function_call", name: "test", call_id: "call_1", arguments: "{}" };
@@ -2444,23 +2591,34 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
     await fsp.mkdir(rolloutDir, { recursive: true });
     await fsp.writeFile(path.join(home, "config.toml"), 'model = "unrelated-local-default"\n');
     await fsp.writeFile(path.join(home, "models_cache.json"), JSON.stringify({ models: [{ slug: defaultSol }] }));
+    const recordedThread = "recorded-rollout-thread";
+    await fsp.writeFile(path.join(rolloutDir, `rollout-${recordedThread}.jsonl`), [
+      { type: "session_meta", payload: { id: recordedThread } },
+      { type: "turn_context", payload: { model: "gpt-6-luna" } }
+    ].map(row => JSON.stringify(row)).join("\n"));
+
     const client = await connectStdio(t, "mcp-codex-server.mjs", {
       PLUGIN_DATA: data, CODEX_HOME: home, FIXTURE_THREAD_MODEL: inherited, FIXTURE_ROLLOUT_DIR: rolloutDir
     });
-    for (const [name, model, expected, ephemeral] of [
-      ["codex_resume", undefined, inherited], ["codex_fork", undefined, inherited],
-      ["codex_resume", "gpt-override", "gpt-override"], ["codex_fork", "gpt-override", "gpt-override"],
-      ["codex_run", undefined, defaultSol],
-      ["codex_resume", undefined, null, true], ["codex_fork", undefined, null, true]
+    for (const [name, model, expected, ephemeral, threadOverride, expectFlag] of [
+      ["codex_resume", undefined, "gpt-6-luna", false, recordedThread, true],
+      ["codex_fork", undefined, "gpt-6-luna", false, recordedThread, true],
+      ["codex_resume", undefined, inherited, false, "unindexed-resume-thread", false],
+      ["codex_fork", undefined, inherited, false, "unindexed-fork-thread", false],
+      ["codex_resume", "gpt-override", "gpt-override", false, "overridden-thread", true],
+      ["codex_fork", "gpt-override", "gpt-override", false, "overridden-thread", true],
+      ["codex_run", undefined, defaultSol, false, undefined, true],
+      ["codex_resume", undefined, null, true, "unreported-thread", false],
+      ["codex_fork", undefined, null, true, "unreported-thread", false]
     ]) {
-      const thread = ephemeral ? "unreported-thread" : model ? "overridden-thread" : "original-thread";
+      const thread = threadOverride;
       const args = { prompt: "Fixture", model, ephemeral, ...(name !== "codex_run" && { thread_id: thread }) };
       const result = await client.callTool({ name, arguments: args });
       assert.ok(!result.isError, result.content[0]?.text);
       const job = result.structuredContent;
       const { args: argv } = JSON.parse(await fsp.readFile(job.output_file, "utf8"));
       assert.deepEqual(argv.flatMap((arg, i) => arg === "-m" || arg === "--model" ? [argv[i + 1]] : []),
-        model || name === "codex_run" ? [expected] : [], name);
+        expectFlag ? [expected] : [], `${name}:${thread}`);
       const record = readJobRecord(job.job_id, path.join(data, "jobs"));
       const ledger = (await fsp.readFile(path.join(data, "usage.jsonl"), "utf8")).trim().split("\n").map(line => JSON.parse(line));
       const billed = ledger.filter(row => row.job_id === job.job_id);
@@ -2976,6 +3134,7 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
     });
     const change = (action, value, props) => handlers.get("change")({ target: { dataset: { action }, value, ...props } });
     const input = (action, value) => handlers.get("input")({ target: { dataset: { action }, value, closest: () => null } });
+    const keydown = (key, target) => documentHandlers.get("keydown")({ key, target, preventDefault() {} });
     const setHidden = (hidden) => {
       document.hidden = hidden;
       documentHandlers.get("visibilitychange")();
@@ -2994,7 +3153,7 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
       }
       now = end;
     };
-    return { bridge, click, change, input, nodes, setHidden, windowEvent, advanceTime, renderCount: () => renderCount };
+    return { bridge, click, change, input, keydown, nodes, setHidden, windowEvent, advanceTime, renderCount: () => renderCount };
   }
 
   async function mountJobLog(tail, { status = "running", clipboard, execCommand } = {}) {
@@ -3416,9 +3575,11 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
     const html = ui.nodes.get("#panel-code_review").innerHTML;
     for (const fragment of ['value="id' + escaped + '"', "selected>REVIEW · folder" + escaped, ">mode" + escaped,
       ">scope" + escaped, ">risk" + escaped, 'data-file="/out' + escaped + '"', 'data-cwd="/project/folder' + escaped + '"',
-      'data-origin="review-id' + escaped + '-output"', "Line 1\nLine 2" + escaped]) {
+      'data-origin="review-id' + escaped + '-output"', "Line 1\nLine 2" + escaped,
+      'class="sub mono review-cwd">/project/folder' + escaped + '</div>']) {
       assert.ok(html.includes(fragment), fragment);
     }
+    assert.match(html, /class="section-header review-header-bar"[\s\S]*class="toolbar review-toolbar"[\s\S]*<\/div>\s*<div class="sub mono review-cwd">/);
     assert.match(html, /verdict-banner verdict-REVIEW/);
     assert.doesNotMatch(html, /<tag>|verdict&quot;|No review loaded|No findings in this review|filter-sev|tier-badge/);
   });
@@ -3616,7 +3777,7 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
     await new Promise(setImmediate);
     const html = () => nodes.get("#panel-image_preview").innerHTML;
     assert.match(html(), /data-action="open-file"[^>]*data-prefer-os="true"/);
-    assert.match(html(), /data-action="reveal-file"[^>]*>Show in Folder/);
+    assert.match(html(), /data-action="reveal-file"[^>]*aria-label="Show in Folder"[^>]*>Folder/);
     for (const action of ["open-file", "reveal-file"]) {
       click(action, { file, origin });
       await new Promise(setImmediate);
@@ -3635,6 +3796,107 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
       if (pane !== "ok") expected.push(["app_open_local_file", "/repo/src/file name.rs", false]);
       assert.deepEqual(calls.splice(0), expected);
     }
+  });
+
+  it("opens an escaped image prompt in the preview, copies it verbatim, and dismisses it without reloading the image", async () => {
+    const prompt = "  <img src=x onerror='bad()'> & \"keep quotes\"\n second line  ";
+    const assetKey = "asset:prompt-fixture";
+    const dataUrl = "data:image/png;base64,ZWQ=";
+    const copied = [];
+    let previewRequests = 0;
+    let observerResets = 0;
+    let intersect;
+    let overlayHtml = "";
+    let expanded;
+    let document;
+    const overlay = { dataset: { promptKey: assetKey }, remove() { overlayHtml = ""; } };
+    const stage = {
+      dataset: { assetKey },
+      querySelector: (selector) => selector === ".prompt-overlay" && overlayHtml ? overlay : null,
+      insertAdjacentHTML(position, html) {
+        assert.equal(position, "beforeend");
+        overlayHtml = html;
+      }
+    };
+    const image = { dataset: { imageKey: assetKey }, getAttribute: () => image.src };
+    const toggle = {
+      setAttribute(name, value) {
+        assert.equal(name, "aria-expanded");
+        expanded = value;
+      },
+      focus() { document.activeElement = this; }
+    };
+    const ui = await mountApp({
+      toolName: "openai_image_generate",
+      callServerTool({ name }) {
+        if (name === "app_refresh_dashboard") return { structuredContent: { recent_jobs: [], recent_assets: [] } };
+        assert.equal(name, "app_get_image_asset");
+        previewRequests++;
+        return { structuredContent: { data_url: dataUrl } };
+      },
+      setupDom(dom) {
+        document = dom.document;
+        const panel = dom.root.querySelector("#panel-image_preview");
+        panel.querySelector = (selector) => panel.innerHTML.includes(selector.slice(1, -1))
+          ? { '[data-focus="prompt-asset:prompt-fixture"]': toggle, '[data-asset-key="asset:prompt-fixture"]': stage }[selector]
+          : null;
+        panel.querySelectorAll = (selector) => {
+          if (selector === "[data-asset-key]" && panel.innerHTML.includes('data-asset-key="' + assetKey + '"')) return [stage];
+          if (selector === "[data-image-key]" && panel.innerHTML.includes('data-image-key="' + assetKey + '"')) return [image];
+          return [];
+        };
+        return {
+          navigator: { clipboard: { writeText: async value => copied.push(value) } },
+          CSS: { escape: s => s },
+          IntersectionObserver: class {
+            constructor(callback) { intersect = () => callback([{ target: stage, isIntersecting: true }]); }
+            observe() {}
+            unobserve() {}
+            disconnect() { observerResets++; }
+          }
+        };
+      }
+    });
+    ui.bridge.ontoolresult({ structuredContent: {
+      view: "image_preview", model: "image-model", operation: "edit", prompt,
+      saved_files: [{ path: "/images/result.png", asset_id: "prompt-fixture", bytes: 42 }]
+    } });
+    intersect();
+    await new Promise(setImmediate);
+    const panel = ui.nodes.get("#panel-image_preview");
+    const footer = panel.innerHTML.split('<div class="image-footer">')[1];
+    assert.match(footer, /image-model · Edited · 42 B[\s\S]*data-action="toggle-prompt"[\s\S]*aria-expanded="false"\s+aria-controls="prompt-overlay-asset:prompt-fixture"/);
+    assert.doesNotMatch(footer, /<details|prompt-overlay-body/);
+    assert.equal(image.src, dataUrl);
+    const resets = observerResets;
+    const click = action => ui.click(action, { promptKey: assetKey });
+
+    click("toggle-prompt");
+    assert.equal(expanded, "true");
+    assert.match(overlayHtml, /class="prompt-overlay" id="prompt-overlay-asset:prompt-fixture"\s+role="region" aria-label="Image prompt"/);
+    assert.ok(overlayHtml.includes("  &lt;img src=x onerror=&#39;bad()&#39;&gt; &amp; &quot;keep quotes&quot;\n second line  "));
+    assert.doesNotMatch(overlayHtml, /<img/);
+    click("copy-prompt");
+    await new Promise(setImmediate);
+    assert.deepEqual(copied, [prompt]);
+    assert.equal(ui.nodes.get(".toast").textContent, "Prompt copied");
+
+    const assertClosed = () => {
+      assert.equal(overlayHtml, "");
+      assert.equal(expanded, "false");
+    };
+    click("close-prompt");
+    assertClosed();
+    assert.equal(document.activeElement, toggle);
+    click("toggle-prompt");
+    click("toggle-prompt");
+    assertClosed();
+    click("toggle-prompt");
+    ui.keydown("Escape", { closest: () => overlay });
+    assertClosed();
+    assert.equal(observerResets, resets);
+    assert.equal(previewRequests, 1);
+    assert.equal(image.src, dataUrl);
   });
 
   it("keeps image previews usable when an older host lacks the dashboard refresh tool", async () => {
@@ -3767,7 +4029,7 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
       assert.match(uiContent.text, /app_tail_job_log/);
       assert.match(uiContent.text, /Include local CLI sessions/);
       for (const marker of ["tok/s", "tier-fast", "tier-ultrafast", "app_open_local_file", "Health Check",
-        "System Health", "API key ready", "Show in Folder"]) {
+        "System Health", "API key ready", "Show in Folder", "compare-after", "review-header-bar", "review-cwd"]) {
         assert.ok(uiContent.text.includes(marker), "Missing UI bundle marker " + marker);
       }
 

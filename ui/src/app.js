@@ -7,7 +7,7 @@ import {
 import { z } from "zod";
 
 const root = document.getElementById("root");
-const app = new App({ name: "openai-suite-ui", version: "2.1.3" }, {});
+const app = new App({ name: "openai-suite-ui", version: "2.1.4" }, {});
 const views = { dashboard: "Dashboard", code_review: "Review", image_preview: "Images" };
 const periods = ["today", "7d", "30d", "all"];
 const PAGE_SIZE = 30;
@@ -44,6 +44,7 @@ const state = {
   imagePreview: null,
   imageUrls: new Map(),
   imageBackdrop: "checker",
+  openPrompts: new Set(),
   drafts: new Map(),
   comparisons: new Map(),
   notices: new Map(),
@@ -107,6 +108,7 @@ root.innerHTML = `
   <div class="toast" role="status" hidden></div>`;
 
 const dialog = root.querySelector("dialog");
+const imagePanel = root.querySelector("#panel-image_preview");
 const logRefresh = root.querySelector('[data-action="refresh-job-log"]');
 const toast = root.querySelector(".toast");
 const viewTabs = [...root.querySelectorAll(".tab")];
@@ -1342,18 +1344,21 @@ function renderReview() {
   const speed = formatSpeed(review?.output_tokens_per_sec);
   const cost = fmtUsd(review?.est_api_usd);
   const header = `
-    <div class="section-header review-header">
-      <div><h2>Codex Code Review</h2>${review?.cwd ? `<div class="sub mono">${esc(review.cwd)}</div>` : ""}</div>
-      <div class="toolbar review-toolbar">
-        ${reviews.length > 1 || (unsaved && reviews.length) ? `<select class="select review-picker" aria-label="Recent code reviews"
-          data-action="select-review" data-focus="select-review">
-          ${unsaved ? '<option value="" selected disabled>Current review</option>' : ""}
-          ${reviews.map((entry) => `<option value="${esc(entry.review_id)}"
-            ${entry.review_id === state.selectedReviewId ? "selected" : ""}>${esc(reviewOptionLabel(entry))}</option>`).join("")}
-        </select>` : ""}
-        ${canRefreshDashboard() ? `<button class="btn btn-sm" data-action="refresh-reviews" data-focus="refresh-reviews"
-          ${state.dashboardBusy ? "disabled" : ""}>Refresh</button>` : ""}
+    <div class="review-header">
+      <div class="section-header review-header-bar">
+        <h2>Codex Code Review</h2>
+        <div class="toolbar review-toolbar">
+          ${reviews.length > 1 || (unsaved && reviews.length) ? `<select class="select review-picker" aria-label="Recent code reviews"
+            data-action="select-review" data-focus="select-review">
+            ${unsaved ? '<option value="" selected disabled>Current review</option>' : ""}
+            ${reviews.map((entry) => `<option value="${esc(entry.review_id)}"
+              ${entry.review_id === state.selectedReviewId ? "selected" : ""}>${esc(reviewOptionLabel(entry))}</option>`).join("")}
+          </select>` : ""}
+          ${canRefreshDashboard() ? `<button class="btn btn-sm" data-action="refresh-reviews" data-focus="refresh-reviews"
+            ${state.dashboardBusy ? "disabled" : ""}>Refresh</button>` : ""}
+        </div>
       </div>
+      ${review?.cwd ? `<div class="sub mono review-cwd">${esc(review.cwd)}</div>` : ""}
     </div>
     ${review ? `<div class="toolbar review-meta">
       ${review.mode ? `<span class="pill">${esc(review.mode)}</span>` : ""}
@@ -1489,6 +1494,11 @@ function imageKey(asset) {
   return id ? `asset:${id}` : asset.path;
 }
 
+function findImageAsset(key) {
+  const { current, gallery } = imageItems();
+  return [...current, ...gallery].find((asset) => imageKey(asset) === key);
+}
+
 function invalidateImage(asset) {
   const id = asset.asset_id || asset.id;
   state.imageUrls.delete(imageKey(asset));
@@ -1528,12 +1538,42 @@ const previewObserver = typeof IntersectionObserver === "function" ? new Interse
 }, { rootMargin: "160px" }) : null;
 
 function requestImagePreviews(target) {
-  const { current, gallery } = imageItems();
-  const asset = [...current, ...gallery].find((item) => imageKey(item) === target.dataset.assetKey);
+  const asset = findImageAsset(target.dataset.assetKey);
   if (!asset) return;
   void loadImage({ ...asset, asset_id: asset.asset_id || asset.id, key: imageKey(asset) });
   const source = imageSource(asset);
   if (source) void loadImage(source);
+}
+
+function renderImagePrompt(key, prompt, focusCopy = false) {
+  const toggle = imagePanel.querySelector(`[data-focus="${CSS.escape(`prompt-${key}`)}"]`);
+  const stage = imagePanel.querySelector(`[data-asset-key="${CSS.escape(key)}"]`);
+  if (!toggle || !stage) return;
+  const promptOpen = state.openPrompts.has(key) && Boolean(prompt);
+  toggle.setAttribute("aria-expanded", String(promptOpen));
+  const overlay = stage.querySelector(".prompt-overlay");
+  if (!promptOpen) {
+    overlay?.remove();
+  } else if (overlay) {
+    const body = overlay.querySelector(".prompt-overlay-body");
+    if (body.textContent !== prompt) body.textContent = prompt;
+  } else {
+    stage.insertAdjacentHTML("beforeend", `<div class="prompt-overlay" id="prompt-overlay-${esc(key)}"
+      role="region" aria-label="Image prompt" data-prompt-key="${esc(key)}">
+      <div class="prompt-overlay-head">
+        <strong>Prompt</strong>
+        <div class="prompt-overlay-actions">
+          <button type="button" class="btn btn-sm" data-action="copy-prompt" data-prompt-key="${esc(key)}"
+            data-focus="copy-prompt-${esc(key)}">Copy</button>
+          <button type="button" class="btn btn-sm" data-action="close-prompt" data-prompt-key="${esc(key)}"
+            data-focus="close-prompt-${esc(key)}" aria-label="Close prompt">Close</button>
+        </div>
+      </div>
+      <div class="prompt-overlay-body" tabindex="0" data-focus="prompt-body-${esc(key)}">${esc(prompt)}</div>
+    </div>`);
+    if (focusCopy) stage.querySelector('[data-action="copy-prompt"]')?.focus({ preventScroll: true });
+  }
+  return toggle;
 }
 
 function renderImageCard(asset) {
@@ -1549,7 +1589,7 @@ function renderImageCard(asset) {
     <div class="asset-stage stage-${state.imageBackdrop}" data-asset-key="${esc(key)}">
       ${compare ? `<div class="compare" style="--split: ${position}%">
         <div class="compare-images">
-          <img data-image-key="${esc(key)}" alt="After edit">
+          <img class="compare-after" data-image-key="${esc(key)}" alt="After edit">
           <img class="compare-before" data-image-key="${esc(source.key)}" alt="Before edit">
           <span class="compare-line" aria-hidden="true"></span>
           <span class="compare-tag before-tag">Before</span><span class="compare-tag after-tag">After</span>
@@ -1562,23 +1602,29 @@ function renderImageCard(asset) {
     ${source && before?.error ? '<div class="sub section-gap">Source image preview unavailable.</div>' : ""}
     <h3 class="image-name" title="${esc(asset.path)}">${esc(filename)}</h3>
     <div class="sub mono image-path">${esc(asset.path)}</div>
-    <div class="sub image-meta">${esc([asset.model, asset.operation === "edit" ? "Edited" : "", fmtBytes(asset.bytes)].filter(Boolean).join(" · "))}</div>
-    ${asset.prompt ? `<details class="image-meta"><summary>Prompt</summary><div class="review-summary">${esc(asset.prompt)}</div></details>` : ""}
-    <form class="image-actions" data-image-edit>
-      ${canSendMessage() ? `<input class="search-input" name="prompt" required aria-label="Edit prompt for ${esc(filename)}"
-        placeholder="Describe an edit" value="${esc(state.drafts.get(asset.path))}"
-        data-action="image-draft" data-focus="draft-${esc(asset.path)}">` : ""}
-      <div class="toolbar">
-        ${canSendMessage() ? '<button class="btn btn-primary" type="submit">Send Edit</button>' : ""}
-        <button class="btn" type="button" data-action="open-file" data-file="${esc(asset.path)}"
-          data-prefer-os="true" data-origin="${esc(origin)}" data-focus="open-${esc(origin)}">Open File</button>
-        <button class="btn" type="button" data-action="reveal-file" data-file="${esc(asset.path)}"
-          data-origin="${esc(origin)}" data-focus="reveal-${esc(origin)}">Show in Folder</button>
-        ${copyPathButton(asset.path, origin)}
-        ${canAttachContext() ? '<button class="btn" type="button" data-action="attach-image">Attach to Context</button>' : ""}
-      </div>
-    </form>
-    ${renderFileError(origin, { copy: false })}
+    <div class="image-footer">
+      <div class="sub image-meta">${esc([asset.model, asset.operation === "edit" ? "Edited" : "", fmtBytes(asset.bytes)].filter(Boolean).join(" · "))}</div>
+      <form class="image-actions" data-image-edit>
+        ${canSendMessage() ? `<input class="search-input" name="prompt" required aria-label="Edit prompt for ${esc(filename)}"
+          placeholder="Describe an edit" value="${esc(state.drafts.get(asset.path))}"
+          data-action="image-draft" data-focus="draft-${esc(asset.path)}">` : ""}
+        <div class="toolbar">
+          ${canSendMessage() ? '<button class="btn btn-primary" type="submit">Send Edit</button>' : ""}
+          <button class="btn" type="button" data-action="open-file" data-file="${esc(asset.path)}"
+            data-prefer-os="true" data-origin="${esc(origin)}" data-focus="open-${esc(origin)}"
+            title="Open File" aria-label="Open File">Open</button>
+          <button class="btn" type="button" data-action="reveal-file" data-file="${esc(asset.path)}"
+            data-origin="${esc(origin)}" data-focus="reveal-${esc(origin)}"
+            title="Show in Folder" aria-label="Show in Folder">Folder</button>
+          ${copyPathButton(asset.path, origin, { label: "Copy", title: "Copy Path" })}
+          ${asset.prompt ? `<button type="button" class="btn prompt-toggle" data-action="toggle-prompt"
+            data-prompt-key="${esc(key)}" data-focus="prompt-${esc(key)}" aria-expanded="false"
+            aria-controls="prompt-overlay-${esc(key)}" title="Toggle prompt">Prompt</button>` : ""}
+          ${canAttachContext() ? '<button class="btn" type="button" data-action="attach-image">Attach to Context</button>' : ""}
+        </div>
+      </form>
+      ${renderFileError(origin, { copy: false })}
+    </div>
   </article>`;
 }
 
@@ -1610,9 +1656,9 @@ function notice(title, text, tone) {
   </div>`;
 }
 
-function copyPathButton(path, origin) {
+function copyPathButton(path, origin, { label = "Copy Path", title = "Copy Path" } = {}) {
   return `<button class="btn" type="button" data-action="copy-path" data-file="${esc(path)}"
-    data-focus="copy-${esc(origin)}">Copy Path</button>`;
+    data-focus="copy-${esc(origin)}" title="${esc(title)}" aria-label="${esc(title)}">${esc(label)}</button>`;
 }
 
 function renderFileError(origin, { copy = true } = {}) {
@@ -1626,8 +1672,11 @@ function renderFileError(origin, { copy = true } = {}) {
 }
 
 const markup = new WeakMap();
-function redraw(container, html) {
-  if (markup.get(container) === html) return false;
+function redraw(container, html, sync) {
+  if (markup.get(container) === html) {
+    sync?.();
+    return false;
+  }
   markup.set(container, html);
   const active = container.contains(document.activeElement) ? document.activeElement : null;
   const focusKey = active?.dataset.focus;
@@ -1639,6 +1688,7 @@ function redraw(container, html) {
     const details = container.querySelector(diagnostics);
     if (details) details.open = true;
   }
+  sync?.();
   if (focusKey) {
     const replacement = container.querySelector(`[data-focus="${CSS.escape(focusKey)}"]`);
     replacement?.focus({ preventScroll: true });
@@ -1657,7 +1707,10 @@ function render() {
   }
   const panel = root.querySelector(`#panel-${state.view}`);
   const message = state.notices.get(state.view);
-  redraw(panel, (message ? notice(message.title, message.text, message.tone) : "") + viewRenderers[state.view]());
+  redraw(panel, (message ? notice(message.title, message.text, message.tone) : "") + viewRenderers[state.view](),
+    state.view === "image_preview" && state.openPrompts.size ? () => {
+      for (const key of state.openPrompts) renderImagePrompt(key, findImageAsset(key)?.prompt);
+    } : undefined);
   previewObserver?.disconnect();
   if (state.view === "image_preview") {
     for (const image of panel.querySelectorAll("[data-image-key]")) {
@@ -1670,6 +1723,18 @@ function render() {
     }
   }
 }
+
+document.addEventListener("keydown", (event) => {
+  if (event.key !== "Escape" || dialog.open || state.view !== "image_preview" || !state.openPrompts.size) return;
+  event.preventDefault();
+  const focusedKey = event.target.closest?.(".prompt-overlay")?.dataset.promptKey;
+  const keys = [...state.openPrompts];
+  state.openPrompts.clear();
+  for (const key of keys) {
+    const toggle = renderImagePrompt(key);
+    if (key === focusedKey) toggle?.focus({ preventScroll: true });
+  }
+});
 
 root.addEventListener("keydown", (event) => {
   const index = viewTabs.indexOf(event.target);
@@ -1685,7 +1750,7 @@ root.addEventListener("keydown", (event) => {
 root.addEventListener("click", (event) => {
   const target = event.target.closest("button[data-action]");
   if (!target) return;
-  const { action, file, cwd, index, view, jobId, backdrop, preferOs, origin } = target.dataset;
+  const { action, file, cwd, index, view, jobId, backdrop, preferOs, origin, promptKey } = target.dataset;
   switch (action) {
     case "switch-view": selectView(view); break;
     case "open-job": openJob(jobId); break;
@@ -1749,6 +1814,17 @@ root.addEventListener("click", (event) => {
       break;
     }
     case "set-backdrop": state.imageBackdrop = backdrop; render(); break;
+    case "toggle-prompt":
+      if (!state.openPrompts.delete(promptKey)) state.openPrompts.add(promptKey);
+      renderImagePrompt(promptKey, findImageAsset(promptKey)?.prompt, event.detail === 0);
+      break;
+    case "close-prompt":
+      state.openPrompts.delete(promptKey);
+      renderImagePrompt(promptKey)?.focus({ preventScroll: true });
+      break;
+    case "copy-prompt":
+      void copyText(findImageAsset(promptKey)?.prompt, "Prompt copied", "Select the prompt text to copy it.");
+      break;
     case "attach-image": {
       const path = target.closest("[data-image-path]")?.dataset.imagePath;
       const draft = state.drafts.get(path)?.trim();

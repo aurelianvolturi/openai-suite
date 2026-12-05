@@ -172,8 +172,18 @@ async function launchCodex(subcommand, params, extra, reviewMeta = {}) {
   }
 
   const env = params.use_api_key ? await ensureApiCodexEnv(await resolveCodexBinary()) : process.env;
-  // An absent model on resume/fork lets the CLI inherit it and the runner read the rollout for billing.
-  const model = normalizeModel(params.model) ?? (subcommand === "exec" ? resolveCodexFamilyModel("sol") : undefined);
+  let inheritedModel;
+  if ((resume || fork) && !params.model && !params.ephemeral) {
+    try {
+      const sessions = await listLocalCodexSessions({ limit: Infinity, codexHome: env.CODEX_HOME });
+      const match = params.thread_id
+        ? sessions.find((row) => row.thread_id === params.thread_id)
+        : sessions.find((row) => params.all || !row.cwd || path.resolve(row.cwd) === cwd);
+      if (match?.model) inheritedModel = match.model;
+    } catch { /* rollout model lookup is best-effort */ }
+  }
+  // An absent model on resume/fork preserves the rollout's recorded model when found locally.
+  const model = normalizeModel(params.model) ?? inheritedModel ?? (subcommand === "exec" ? resolveCodexFamilyModel("sol") : undefined);
   const sandbox = params.sandbox ?? (resume || fork ? null : "read-only");
   const addDirs = (params.add_dirs || []).map((dir) => resolvePathFrom(cwd, dir));
   ensureJobsDirSync(JOBS_TMP_DIR);
@@ -275,7 +285,7 @@ async function launchResult(subcommand, params, extra) {
   };
 }
 
-function registerCodexTools(server) {
+function registerCodexTools(server, { mode = "all" } = {}) {
   server.registerTool("app_run_doctor", {
     title: "Run Codex Doctor",
     description: "Run local Codex diagnostics.",
@@ -283,7 +293,7 @@ function registerCodexTools(server) {
     annotations: readOnlyLocal,
     _meta: APP_ONLY_META
   }, async (_params, extra) => {
-    const doctor = buildFriendlyDoctorReport(await readCodexHealth({ diagnose: true, signal: extra.signal }));
+    const doctor = buildFriendlyDoctorReport(await readCodexHealth({ diagnose: true, mode, signal: extra.signal }));
     return { content: [{ type: "text", text: doctor.headline }], structuredContent: { doctor } };
   });
 
@@ -300,7 +310,7 @@ function registerCodexTools(server) {
   }, async ({ include_jobs = true, diagnose = false, period = "30d", include_local_sessions = true }, extra) => {
     const payload = await buildDashboardSnapshot({
       includeJobs: include_jobs, includeAssets: false, diagnose, period,
-      includeLocalSessions: include_local_sessions, signal: extra.signal
+      includeLocalSessions: include_local_sessions, mode, signal: extra.signal
     });
     return { content: [{ type: "text", text: statusText(payload, include_jobs) }], structuredContent: payload };
   });
@@ -324,7 +334,7 @@ function registerCodexTools(server) {
     output_schema_json: z.string().optional(),
     timeout_sec: z.number().int().min(15).max(MAX_TIMEOUT_SEC).optional(),
     max_output_chars: z.number().int().min(0).optional().describe("Default 3500. 0 returns all."),
-    use_api_key: z.boolean().optional().describe("Bill the API key.")
+    use_api_key: z.boolean().optional().describe("Bill shell OPENAI_API_KEY or PLUGIN_DATA/api-config.json (isolated from api setup key).")
   };
   const threadId = z.string().regex(VALID_THREAD_ID_RE, "Invalid Codex thread_id.");
   const worktree = z.boolean().optional().describe("Create a managed Git worktree.");
@@ -382,7 +392,7 @@ function registerCodexTools(server) {
         ignore_user_config: z.boolean().optional(),
         timeout_sec: z.number().int().min(15).max(MAX_TIMEOUT_SEC).optional(),
         max_output_chars: z.number().int().min(0).optional().describe("Default 6000, 0 unlimited."),
-        use_api_key: z.boolean().optional()
+        use_api_key: z.boolean().optional().describe("Bill shell OPENAI_API_KEY or PLUGIN_DATA/api-config.json (isolated from api setup key).")
       },
       annotations: {
         readOnlyHint: true,
@@ -994,7 +1004,7 @@ export function createServer({ mode = "all" } = {}) {
     });
     registerUsageTool(server, mode);
   }
-  if (codex) registerCodexTools(server);
+  if (codex) registerCodexTools(server, { mode });
   if (api) registerApiTools(server);
   return server;
 }

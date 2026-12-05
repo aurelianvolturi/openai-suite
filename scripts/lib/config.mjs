@@ -221,7 +221,7 @@ export async function runQuickCommand(bin, args, options = {}) {
       timeout: options.timeout ?? 10000,
       maxBuffer: options.maxBuffer ?? 4 * 1024 * 1024,
       cwd: options.cwd,
-      env: options.env,
+      env: options.env ?? withoutApiKeys(),
       signal: options.signal
     });
     return {
@@ -240,6 +240,19 @@ export async function runQuickCommand(bin, args, options = {}) {
   }
 }
 
+export function redactApiSecrets(text, extraSecret = null) {
+  let out = typeof text === "string" ? text : String(text ?? "");
+  if (!out) return "";
+  const exact = typeof extraSecret === "string" ? extraSecret.trim() : "";
+  if (exact.length >= 6) {
+    out = out.split(exact).join("[REDACTED_API_KEY]");
+  }
+  return out
+    .replace(/\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_API_KEY]")
+    .replace(/(\bBearer\s+)[^\s"',;}{]+/gi, "$1[REDACTED]")
+    .replace(/(\b(?:OPENAI_API_KEY|OPENAI_SUITE_API_KEY|CODEX_API_KEY)\s*[=:]\s*["']?)[^\s"',;}{]+/gi, "$1[REDACTED]");
+}
+
 function usableApiKey(value) {
   const raw = typeof value === "string" ? value.trim() : "";
   if (
@@ -254,10 +267,34 @@ function usableApiKey(value) {
   return raw;
 }
 
+function normalizeSetupSelection(value) {
+  const raw = typeof value === "string" ? value.trim() : "";
+  if (!raw || raw.startsWith("${")) return { kind: "unset", key: null };
+  const lower = raw.toLowerCase();
+  if (lower === "skip" || lower === "none") return { kind: "skip", key: null };
+  if (lower === "env") return { kind: "env", key: null };
+  return { kind: "key", key: raw };
+}
+
 function readPluginConfig(file) {
   try {
     const dir = fs.lstatSync(path.dirname(file));
-    if (!dir.isDirectory() || (process.getuid && dir.uid !== process.getuid())) return null;
+    if (!dir.isDirectory()) return null;
+    if (process.platform !== "win32") {
+      if (process.getuid && dir.uid !== process.getuid()) return null;
+      const privateDir = (dir.mode & 0o077) === 0;
+      if (!privateDir && (dir.mode & 0o022) !== 0) return null;
+      const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      try {
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile()) return null;
+        if (process.getuid && stat.uid !== process.getuid()) return null;
+        if ((stat.mode & (privateDir ? 0o002 : 0o022)) !== 0) return null;
+        return JSON.parse(fs.readFileSync(fd, "utf8"));
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
     if (!fs.lstatSync(file).isFile()) return null;
     return JSON.parse(fs.readFileSync(file, "utf8"));
   } catch {
@@ -267,8 +304,13 @@ function readPluginConfig(file) {
 
 export function getLocalOpenAiApiKeyInfo() {
   // Antigravity puts the setup field in OPENAI_SUITE_API_KEY to preserve the shell key.
-  const setup = usableApiKey(process.env.OPENAI_SUITE_API_KEY);
-  if (setup) return { key: setup, configured: true, source: "setup" };
+  const setup = normalizeSetupSelection(process.env.OPENAI_SUITE_API_KEY);
+  if (setup.kind === "key") return { key: setup.key, configured: true, source: "setup" };
+  if (setup.kind === "skip") return { key: null, configured: false, source: "none" };
+  if (setup.kind === "env") {
+    const envOnly = usableApiKey(process.env.OPENAI_API_KEY);
+    return envOnly ? { key: envOnly, configured: true, source: "env" } : { key: null, configured: false, source: "none" };
+  }
   const env = usableApiKey(process.env.OPENAI_API_KEY);
   if (env) return { key: env, configured: true, source: "env" };
   const file = usableApiKey(readPluginConfig(API_CONFIG_PATH)?.openai_api_key);
@@ -308,21 +350,28 @@ export function writeApiKeyStatusReport({ disabled = false } = {}) {
 export function readApiKeyStatusReport() {
   const report = readPluginConfig(API_STATUS_PATH);
   const source = report?.source || (report?.configured ? "setup" : "none");
+  const parsedTime = typeof report?.updated_at === "string" ? Date.parse(report.updated_at) : NaN;
   if (!report || typeof report.configured !== "boolean" || typeof report.disabled !== "boolean" ||
       !["setup", "env", "file", "none"].includes(source) ||
-      typeof report.updated_at !== "string" || !Number.isFinite(Date.parse(report.updated_at))) return null;
+      !Number.isFinite(parsedTime) || parsedTime > Date.now() + 5 * 60 * 1000) return null;
   const { configured, disabled, updated_at } = report;
   return { configured, source, disabled, updated_at };
 }
 
-export function getOpenAiApiKeyStatus() {
+export function getOpenAiApiKeyStatus({ mode = "all" } = {}) {
   const report = readApiKeyStatusReport();
   if (isApiServerDisabled() || report?.disabled) {
     return { configured: false, source: "disabled", disabled: true, reported_by_api_server: Boolean(report) };
   }
-  // Only the API process sees the credentials its tools will actually use.
-  const { configured, source } = report ?? getLocalOpenAiApiKeyInfo();
-  return { configured, source, disabled: false, reported_by_api_server: Boolean(report) };
+  if (report) {
+    return { configured: report.configured, source: report.source, disabled: false, reported_by_api_server: true };
+  }
+  // In split codex-only mode, never read plaintext secrets from api-config.json for a status query.
+  if (mode === "codex") {
+    return { configured: false, source: "none", disabled: false, reported_by_api_server: false };
+  }
+  const { configured, source } = getLocalOpenAiApiKeyInfo();
+  return { configured, source, disabled: false, reported_by_api_server: false };
 }
 
 export function loadGuardrailsConfig({ env = process.env, pluginDataDir = env.PLUGIN_DATA } = {}) {
@@ -410,22 +459,24 @@ export async function ensureApiCodexEnv(codexBin) {
   const apiKey = getOpenAiApiKey();
   if (!apiKey) {
     throw new Error(
-      "use_api_key=true requires an API key in customization://openai-suite or PLUGIN_DATA/api-config.json."
+      "use_api_key=true requires OPENAI_API_KEY in your shell environment or openai_api_key in PLUGIN_DATA/api-config.json. " +
+      "The Codex server is intentionally isolated from the api server's Plugin Settings key in customization://openai-suite."
     );
   }
 
   const keyHash = crypto.createHash("sha256").update(apiKey).digest("hex");
+  const profileHome = path.join(API_CODEX_HOME, keyHash.slice(0, 16));
   const env = {
     ...process.env,
-    CODEX_HOME: API_CODEX_HOME,
+    CODEX_HOME: profileHome,
     CODEX_API_KEY: apiKey,
     OPENAI_API_KEY: apiKey
   };
 
   const initTask = async () => {
-    await ensurePrivateDir(API_CODEX_HOME);
-    const authPath = path.join(API_CODEX_HOME, "auth.json");
-    const hashPath = path.join(API_CODEX_HOME, ".api-key.sha256");
+    await ensurePrivateDir(profileHome);
+    const authPath = path.join(profileHome, "auth.json");
+    const hashPath = path.join(profileHome, ".api-key.sha256");
 
     let currentHash = "";
     try {
@@ -434,8 +485,17 @@ export async function ensureApiCodexEnv(codexBin) {
       currentHash = "";
     }
 
-    if (fs.existsSync(authPath) && currentHash === keyHash) {
-      return env;
+    if (currentHash === keyHash) {
+      const auth = readPluginConfig(authPath);
+      const validAuth =
+        auth &&
+        typeof auth === "object" &&
+        !Array.isArray(auth) &&
+        Object.keys(auth).length > 0 &&
+        (typeof auth.OPENAI_API_KEY !== "string" || auth.OPENAI_API_KEY === apiKey);
+      if (validAuth) {
+        return env;
+      }
     }
 
     const invocation = resolveCodexInvocation(codexBin, [
@@ -462,12 +522,12 @@ export async function ensureApiCodexEnv(codexBin) {
       }, 15000);
 
       child.stderr.on("data", (chunk) => {
-        stderr += chunk.toString("utf8");
+        if (stderr.length < 4096) stderr += chunk.toString("utf8");
       });
       child.on("error", (err) => {
         clearTimeout(timer);
         reject(
-          new Error(`Failed to initialize API-key Codex profile: ${err.message}`)
+          new Error(`Failed to initialize API-key Codex profile: ${redactApiSecrets(err.message, apiKey)}`)
         );
       });
       child.on("close", (code) => {
@@ -475,9 +535,10 @@ export async function ensureApiCodexEnv(codexBin) {
         if (code === 0) {
           resolve();
         } else {
+          const sanitized = redactApiSecrets(stderr.trim(), apiKey).slice(0, 500);
           reject(
             new Error(
-              `Failed to initialize API-key Codex profile: ${stderr.trim() || `exit ${code}`}`
+              `Failed to initialize API-key Codex profile: ${sanitized || `exit ${code}`}`
             )
           );
         }
@@ -492,10 +553,7 @@ export async function ensureApiCodexEnv(codexBin) {
     } catch {
       // ignore chmod failure on non-POSIX
     }
-    await fsp.writeFile(hashPath, `${keyHash}\n`, {
-      encoding: "utf8",
-      mode: 0o600
-    });
+    atomicWriteFileSync(hashPath, `${keyHash}\n`);
     return env;
   };
 

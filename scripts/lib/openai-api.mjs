@@ -8,6 +8,7 @@ import {
   getOpenAiBaseUrl,
   missingApiKeyError,
   normalizeModel,
+  redactApiSecrets,
   resolvePathFrom
 } from "./config.mjs";
 import { clipOutputText, emitProgress } from "./codex-runner.mjs";
@@ -320,7 +321,7 @@ async function withOpenAI(extra, operation) {
     extra?.signal?.throwIfAborted();
     return await operation({ apiKey, baseUrl: getOpenAiBaseUrl(), signal: extra?.signal });
   } catch (err) {
-    return toolError(extra?.signal?.aborted ? "OpenAI request cancelled." : err.message);
+    return toolError(extra?.signal?.aborted ? "OpenAI request cancelled." : redactApiSecrets(err.message, apiKey));
   }
 }
 
@@ -335,7 +336,7 @@ async function apiRequest(ctx, endpoint, { method = "GET", body, signal = ctx.si
     retryOnTimeout: method === "GET"
   });
   if (!res.ok) {
-    const details = (await res.text()).slice(0, 4000);
+    const details = redactApiSecrets((await res.text()).slice(0, 4000), ctx.apiKey);
     throw new Error(`OpenAI ${endpoint} error (HTTP ${res.status}): ${details || res.statusText}`);
   }
   return res;
@@ -790,7 +791,7 @@ export async function handleOpenAiImageEdit(params, extra) {
 export async function handleOpenAiAudioTranscribe(params, extra) {
   return withOpenAI(extra, async (ctx) => {
     const file = resolveFilePath(params.cwd, params.audio_path, "audio_path");
-    const model = params.model || "gpt-4o-transcribe";
+    const model = params.model || "gpt-transcribe";
     const responseFormat = params.response_format || "json";
     const form = new FormData();
     form.append("file", new Blob([await readLocalFile(file)], { type: mimeTypeForPath(file) }), path.basename(file));
