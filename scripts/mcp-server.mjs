@@ -4,6 +4,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import process from "node:process";
+import { fileURLToPath } from "node:url";
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -12,6 +13,8 @@ import { z } from "zod";
 import {
   API_EFFORT_ENUM,
   API_TIER_ENUM,
+  APPROVAL_POLICY_ENUM,
+  APPROVALS_REVIEWER_ENUM,
   CODEX_TIER_ENUM,
   EFFORT_ENUM,
   IMAGE_BACKGROUND_ENUM,
@@ -20,12 +23,14 @@ import {
   IMAGE_MODERATION_ENUM,
   IMAGE_QUALITY_ENUM,
   JOBS_DIR,
+  JOBS_TMP_DIR,
   MAX_TIMEOUT_SEC,
   REVIEW_OUTPUT_SCHEMA,
   SANDBOX_ENUM,
   SERVER_NAME,
   SERVER_VERSION,
-  UI_APP_URI
+  USAGE_LEDGER_PATH,
+  VALID_THREAD_ID_RE
 } from "./lib/constants.mjs";
 import {
   buildConfigArgs,
@@ -33,28 +38,38 @@ import {
   normalizeModel,
   resolveCodexBinary,
   resolveCodexFamilyModel,
-  resolvePathFrom
+  resolvePathFrom,
+  runQuickCommand
 } from "./lib/config.mjs";
 import {
   activeJobs,
+  cleanupActiveJobs,
+  clipOutputText,
   executeCodexCommand,
   formatCodexSummary,
-  registerProcessShutdownHandlers,
+  listCodexWorktrees,
+  removeCodexWorktree,
+  runCodexQueue,
   terminateChild
 } from "./lib/codex-runner.mjs";
 import { collectGitReviewContext } from "./lib/git-context.mjs";
 import {
+  atomicWriteFileSync,
+  backfillUsageFromLegacyJobs,
   ensureJobsDirSync,
   isValidJobId,
   listJobRecords,
   nowIso,
-  pruneJobArtifacts,
   readJobRecord,
   reconcileStaleJobs,
   saveJobRecord,
+  saveOutputArtifact,
   summarizeUsage
 } from "./lib/jobs-store.mjs";
 import {
+  cancelOpenAIResponse,
+  compactOpenAIResponse,
+  getOpenAIResponse,
   handleOpenAiAudioSpeech,
   handleOpenAiAudioTranscribe,
   handleOpenAiImageEdit,
@@ -62,6 +77,7 @@ import {
   handleOpenAiListModels,
   handleOpenAiResponses
 } from "./lib/openai-api.mjs";
+import { formatUsd } from "./lib/pricing.mjs";
 import {
   buildReviewPrompt,
   formatStructuredReview,
@@ -70,738 +86,290 @@ import {
 } from "./lib/review.mjs";
 import {
   buildDashboardSnapshot,
-  registerGeneratedAssets,
+  INLINE_UI_META,
+  registerImageAsset,
   registerUiAppResourcesAndTools
 } from "./lib/ui-app.mjs";
 
-const INLINE_UI_META = { ui: { resourceUri: UI_APP_URI } };
+const usageWindow = {
+  period: z.enum(["today", "7d", "30d", "all"]).optional(),
+  include_local_sessions: z.boolean().optional().describe("Include local CLI sessions (default true).")
+};
+const readOnlyLocal = { readOnlyHint: true, idempotentHint: true, openWorldHint: false };
 
-export function createServer() {
-  const server = new McpServer({
-    name: SERVER_NAME,
-    version: SERVER_VERSION
+function toolError(message) {
+  return { isError: true, content: [{ type: "text", text: message }] };
+}
+
+function oneLine(value, limit = 100) {
+  const text = String(value ?? "").replace(/\s+/g, " ").trim();
+  return text.length > limit ? text.slice(0, limit - 1) + "…" : text;
+}
+
+function jobLine(job) {
+  return [job.job_id, job.status, job.subcommand, job.model]
+    .filter(Boolean).map(value => oneLine(value, 64)).join(" | ");
+}
+
+function statusText(snapshot, includeJobs) {
+  const { usage_summary: usage, resolved_family_models: models } = snapshot;
+  const cli = oneLine(snapshot.codex_version) || (snapshot.codex_installed ? "installed" : "unavailable");
+  const auth = oneLine(snapshot.codex_auth_status) || (snapshot.codex_authenticated ? "authenticated" : "unavailable");
+  const lines = [
+    `Codex: ${cli} | ${auth}`,
+    `Models: ${Object.entries(models).map(([k, v]) => `${k}=${oneLine(v, 60)}`).join(", ")}`,
+    `API key: ${snapshot.openai_api_key_configured ? "configured" : "not configured"}`,
+    `Usage (${usage.period}): ${usage.total_calls} calls, ${usage.totals.total_tokens} tokens, est. API-equivalent ${formatUsd(usage.totals.total_api_equivalent_usd)}`,
+    `Jobs: ${snapshot.active_job_count} active${includeJobs ? ` / ${snapshot.total_jobs_count} total` : " (history omitted)"}`
+  ];
+  lines.push(...snapshot.recent_jobs.slice(0, 5).map(jobLine));
+  return lines.join("\n");
+}
+
+async function launchCodex(subcommand, params, extra, reviewMeta = {}) {
+  const resume = subcommand === "resume";
+  const fork = subcommand === "fork";
+  const review = subcommand.startsWith("review:");
+  if (resume && !params.thread_id && !params.last) {
+    throw new Error("Provide thread_id or set last=true.");
+  }
+  if (params.worktree && (params.ephemeral || params.ignore_user_config)) {
+    throw new Error("worktree cannot be combined with ephemeral or ignore_user_config.");
+  }
+
+  const cwd = path.resolve(params.cwd || ".");
+  if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
+    throw new Error(`Working directory does not exist: ${cwd}`);
+  }
+  if (params.output_schema_json !== undefined) {
+    try {
+      JSON.parse(params.output_schema_json);
+    } catch (error) {
+      throw new Error(`Invalid output_schema_json: ${error.message}`);
+    }
+  }
+
+  const env = params.use_api_key ? await ensureApiCodexEnv(await resolveCodexBinary()) : process.env;
+  const model = normalizeModel(params.model);
+  const sandbox = params.sandbox ?? (resume || fork ? null : "read-only");
+  const addDirs = (params.add_dirs || []).map((dir) => resolvePathFrom(cwd, dir));
+  ensureJobsDirSync(JOBS_TMP_DIR);
+  const id = crypto.randomUUID();
+  const lastMessageFile = path.join(JOBS_TMP_DIR, `last-${id}.txt`);
+  // Resume inherits the saved checkout unless exec receives an explicit -C.
+  const resumeCwd = resume && params.cwd ? cwd : null;
+  const args = ["exec"];
+  if (resumeCwd || (!resume && !fork)) args.push("-C", cwd);
+  if (resume || fork) args.push(subcommand);
+  else args.push("-s", sandbox);
+  args.push("--json", "-o", lastMessageFile);
+  if (params.skip_git_repo_check ?? true) args.push("--skip-git-repo-check");
+  if (params.trust && !params.ephemeral) args.push("--trust");
+  if (params.ephemeral) args.push("--ephemeral");
+  if (params.worktree) args.push("--worktree");
+  if (params.profile) args.push("-p", params.profile);
+  if (resume && params.all) args.push("--all");
+  for (const dir of addDirs) args.push("--add-dir", dir);
+  for (const image of params.images || []) args.push("-i", resolvePathFrom(cwd, image));
+
+  const schemaFile = params.output_schema_json ? path.join(JOBS_TMP_DIR, `schema-${id}.json`) : null;
+  if (schemaFile) args.push("--output-schema", schemaFile);
+  args.push(...buildConfigArgs({
+    ...params, model,
+    extraConfigs: (resume || fork) && sandbox ? [`sandbox_mode="${sandbox}"`] : []
+  }));
+  if (resume && !params.thread_id) args.push("--last");
+  args.push("--");
+  if (params.thread_id) args.push(params.thread_id);
+  args.push("-");
+
+  const tempFiles = [lastMessageFile];
+  if (schemaFile) {
+    tempFiles.push(schemaFile);
+    atomicWriteFileSync(schemaFile, params.output_schema_json);
+  }
+  // The runner cleans up the temp files and appends usage for every terminal status.
+  const { job } = await executeCodexCommand({
+    subcommand, args, prompt: params.prompt, cwd, env, extra, schemaFile, lastMessageFile,
+    timeoutSec: params.timeout_sec ?? 600,
+    maxOutputChars: params.max_output_chars ?? (review ? 6000 : 3500),
+    tempFilesToCleanup: tempFiles,
+    meta: {
+      toolName: review ? "codex_review" : subcommand === "exec" ? "codex_run" : `codex_${subcommand}`,
+      model, effort: params.effort, service_tier: params.service_tier, sandbox, addDirs,
+      approval_policy: params.approval_policy, approvals_reviewer: params.approvals_reviewer,
+      search: params.search, enable_features: params.enable_features, disable_features: params.disable_features,
+      lightweight: params.lightweight, ignore_user_config: params.ignore_user_config,
+      trust: params.trust, ephemeral: params.ephemeral, worktree: params.worktree,
+      use_api_key: params.use_api_key,
+      resumeCwd,
+      initialThreadId: resume ? params.thread_id : null,
+      parentThreadId: fork ? params.thread_id : null,
+      ...reviewMeta
+    }
   });
 
-  // Register MCP App resource, dashboard entrypoint, and app-only helper tools
+  if (!job.output_file) {
+    const output = job.final_message || job.stderr_tail || job.errors.join("\n");
+    job.output_file = saveOutputArtifact(job.job_id, output) ?? path.join(JOBS_DIR, `${job.job_id}.json`);
+    saveJobRecord(job);
+  }
+
+  // The persisted row has already been priced using the delta for this thread.
+  // Repricing job.usage here would count earlier turns again on resume.
+  let billing;
+  try {
+    const ledger = await fs.promises.readFile(USAGE_LEDGER_PATH, "utf8");
+    const key = `"job_id":"${job.job_id}"`;
+    const line = ledger.split("\n").findLast((line) => line.includes(key));
+    if (line) billing = JSON.parse(line);
+  } catch { /* usage telemetry is best-effort */ }
+  return {
+    job,
+    est_api_usd: billing?.estimated_usd ?? null,
+    cache_savings_usd: billing?.cache_savings_usd ?? null
+  };
+}
+
+async function launchResult(subcommand, params, extra) {
+  const { job, est_api_usd, cache_savings_usd } = await launchCodex(subcommand, params, extra);
+  const maxChars = params.max_output_chars ?? 3500;
+  const text = formatCodexSummary(job, maxChars);
+  return {
+    isError: job.status !== "completed",
+    content: [{ type: "text", text: text.includes(job.output_file) ? text : `${text}\nOutput: ${job.output_file}` }],
+    structuredContent: {
+      job_id: job.job_id, status: job.status, thread_id: job.thread_id, parent_thread_id: job.parent_thread_id,
+      model: job.model, effort: job.effort, service_tier: job.service_tier, auth_mode: job.auth_mode,
+      cwd: job.cwd, worktree_path: job.worktree_path, worktree_branch: job.worktree_branch,
+      usage: job.usage, est_api_usd, cache_savings_usd,
+      files_changed: job.files_changed.slice(0, 25), files_changed_count: job.files_changed.length,
+      commands_count: job.commands_run.length, retries_429: job.retries_429,
+      output_file: job.output_file, summary: job.final_message.slice(0, Math.min(200, maxChars || 200))
+    }
+  };
+}
+
+function registerCodexTools(server) {
   registerUiAppResourcesAndTools(server);
-
-  // 1. codex_status
-  server.registerTool(
-    "codex_status",
-    {
-      title: "Codex & OpenAI Status",
-      description:
-        "Check Codex CLI version, ChatGPT login, cached models, resolved family aliases, API key status, usage telemetry, optional codex doctor diagnostics, and recent jobs.",
-      inputSchema: {
-        include_jobs: z
-          .boolean()
-          .optional()
-          .describe("Include recent Codex jobs (default true)."),
-        diagnose: z
-          .boolean()
-          .optional()
-          .describe("Run `codex doctor --json` runtime health checks."),
-        period: z
-          .enum(["today", "7d", "30d", "all"])
-          .optional()
-          .describe("Usage summary period (default '30d').")
-      },
-      annotations: {
-        readOnlyHint: true,
-        idempotentHint: true,
-        openWorldHint: false
-      },
-      _meta: INLINE_UI_META
-    },
-    async ({ include_jobs = true, diagnose = false, period = "30d" } = {}, extra) => {
-      const payload = await buildDashboardSnapshot({
-        includeJobs: include_jobs,
-        diagnose,
-        period,
-        signal: extra?.signal
-      });
-      return {
-        content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-        structuredContent: payload
-      };
+  server.registerTool("app_run_doctor", {
+    title: "Run Codex Doctor",
+    description: "Run local Codex diagnostics.",
+    inputSchema: {},
+    annotations: readOnlyLocal,
+    _meta: { ui: { visibility: ["app"] } }
+  }, async (_params, extra) => {
+    const result = await runQuickCommand(await resolveCodexBinary(), ["doctor", "--json"], {
+      timeout: 20000, signal: extra.signal
+    });
+    let doctor;
+    try {
+      doctor = JSON.parse(result.stdout);
+    } catch {
+      doctor = { ok: result.ok, stdout: result.stdout.slice(0, 4000), stderr: result.stderr.slice(0, 1000) };
     }
-  );
+    return {
+      isError: !result.ok,
+      content: [{ type: "text", text: result.ok ? "Codex doctor completed." : oneLine(result.stderr) || "Codex doctor failed." }],
+      structuredContent: { doctor }
+    };
+  });
 
-  // 2. codex_run
-  server.registerTool(
-    "codex_run",
-    {
-      title: "Codex Run",
-      description:
-        "Run coding, debugging, or research via local Codex CLI (uses your ChatGPT subscription by default).",
-      inputSchema: {
-        prompt: z.string().min(1),
-        cwd: z.string().optional(),
-        model: z
-          .string()
-          .optional()
-          .describe("Slug or family alias ('sol','astra','terra','luna')."),
-        effort: EFFORT_ENUM.optional(),
-        service_tier: CODEX_TIER_ENUM.optional(),
-        sandbox: SANDBOX_ENUM.optional().describe("Default 'read-only'."),
-        profile: z.string().optional(),
-        images: z.array(z.string()).optional(),
-        add_dirs: z.array(z.string()).optional(),
-        worktree: z
-          .boolean()
-          .optional()
-          .describe("Run in a managed Git worktree; returns worktree path & branch."),
-        trust: z
-          .boolean()
-          .optional()
-          .describe("Persist trust for cwd in ~/.codex/config.toml (default false)."),
-        lightweight: z
-          .boolean()
-          .optional()
-          .describe("Disable user Codex plugins, apps, MCP servers, and notify."),
-        ignore_user_config: z
-          .boolean()
-          .optional()
-          .describe("Pass --ignore-user-config and --ignore-rules for an isolated minimal run."),
-        ephemeral: z.boolean().optional(),
-        skip_git_repo_check: z.boolean().optional(),
-        output_schema_json: z.string().optional(),
-        timeout_sec: z
-          .number()
-          .int()
-          .min(15)
-          .max(MAX_TIMEOUT_SEC)
-          .optional(),
-        max_output_chars: z
-          .number()
-          .int()
-          .min(0)
-          .optional()
-          .describe("Default 6000; 0=unlimited."),
-        use_api_key: z
-          .boolean()
-          .optional()
-          .describe("Bill OPENAI_API_KEY instead of ChatGPT subscription.")
-      },
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: true
-      }
+  server.registerTool("codex_status", {
+    title: "Codex & OpenAI Status",
+    description: "Check CLI login, models, API key, usage and recent jobs.",
+    inputSchema: {
+      ...usageWindow,
+      include_jobs: z.boolean().optional(),
+      diagnose: z.boolean().optional().describe("Run Codex doctor.")
     },
-    async (params, extra) => {
-      const cwd = params.cwd ? path.resolve(params.cwd) : process.cwd();
-      if (!fs.existsSync(cwd)) {
-        return {
-          isError: true,
-          content: [
-            { type: "text", text: `Working directory does not exist: ${cwd}` }
-          ]
-        };
-      }
+    annotations: readOnlyLocal,
+    _meta: INLINE_UI_META
+  }, async ({ include_jobs = true, diagnose = false, period = "30d", include_local_sessions = true }, extra) => {
+    const payload = await buildDashboardSnapshot({
+      includeJobs: include_jobs, includeAssets: false, diagnose, period,
+      includeLocalSessions: include_local_sessions, signal: extra.signal
+    });
+    return { content: [{ type: "text", text: statusText(payload, include_jobs) }], structuredContent: payload };
+  });
 
-      const codexBin = await resolveCodexBinary();
-      let env = process.env;
-      if (params.use_api_key) {
-        try {
-          env = await ensureApiCodexEnv(codexBin);
-        } catch (err) {
-          return {
-            isError: true,
-            content: [{ type: "text", text: String(err.message || err) }]
-          };
-        }
-      }
+  const launchSchema = {
+    prompt: z.string().min(1),
+    cwd: z.string().optional(),
+    model: z.string().optional().describe("Slug or sol/astra/terra/luna."),
+    effort: EFFORT_ENUM.optional(),
+    service_tier: CODEX_TIER_ENUM.optional(),
+    sandbox: SANDBOX_ENUM.optional(),
+    approval_policy: APPROVAL_POLICY_ENUM.optional(),
+    approvals_reviewer: APPROVALS_REVIEWER_ENUM.optional(),
+    search: z.boolean().optional(),
+    enable_features: z.array(z.string()).optional(),
+    disable_features: z.array(z.string()).optional(),
+    images: z.array(z.string()).optional(),
+    lightweight: z.boolean().optional().describe("Disable plugins, apps and MCP servers."),
+    ignore_user_config: z.boolean().optional().describe("Skip user config and rules."),
+    ephemeral: z.boolean().optional(),
+    output_schema_json: z.string().optional(),
+    timeout_sec: z.number().int().min(15).max(MAX_TIMEOUT_SEC).optional(),
+    max_output_chars: z.number().int().min(0).optional().describe("Default 3500. 0 returns all."),
+    use_api_key: z.boolean().optional().describe("Bill the API key.")
+  };
+  const threadId = z.string().regex(VALID_THREAD_ID_RE, "Invalid Codex thread_id.");
+  const worktree = z.boolean().optional().describe("Create a managed Git worktree.");
 
-      const normModel = normalizeModel(params.model);
-      const sandbox = params.sandbox || "read-only";
-      const maxOutputChars = params.max_output_chars ?? 6000;
-      const tmpFiles = [];
-      ensureJobsDirSync(JOBS_DIR);
-      const lastMsgFile = path.join(
-        JOBS_DIR,
-        `last-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}.txt`
-      );
-      tmpFiles.push(lastMsgFile);
-
-      const args = [
-        "exec",
-        "--json",
-        "-C",
-        cwd,
-        "-s",
-        sandbox,
-        "-o",
-        lastMsgFile
-      ];
-      if (params.trust && !params.ephemeral) {
-        args.push("--trust");
-      }
-      if (params.skip_git_repo_check ?? true) {
-        args.push("--skip-git-repo-check");
-      }
-      if (params.ephemeral) {
-        args.push("--ephemeral");
-      }
-      if (params.worktree) {
-        args.push("--worktree");
-      }
-      if (params.profile) {
-        args.push("-p", params.profile);
-      }
-
-      const resolvedAddDirs = [];
-      if (Array.isArray(params.add_dirs)) {
-        for (const d of params.add_dirs) {
-          const absDir = resolvePathFrom(cwd, d);
-          resolvedAddDirs.push(absDir);
-          args.push("--add-dir", absDir);
-        }
-      }
-      if (Array.isArray(params.images)) {
-        for (const img of params.images) {
-          args.push("-i", resolvePathFrom(cwd, img));
-        }
-      }
-
-      let schemaPath = null;
-      if (params.output_schema_json) {
-        try {
-          JSON.parse(params.output_schema_json);
-        } catch (err) {
-          return {
-            isError: true,
-            content: [
-              { type: "text", text: `Invalid output_schema_json: ${err.message}` }
-            ]
-          };
-        }
-        schemaPath = path.join(
-          JOBS_DIR,
-          `schema-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}.json`
-        );
-        fs.writeFileSync(schemaPath, params.output_schema_json, {
-          encoding: "utf8",
-          mode: 0o600
-        });
-        tmpFiles.push(schemaPath);
-        args.push("--output-schema", schemaPath);
-      }
-
-      args.push(
-        ...buildConfigArgs({
-          model: normModel,
-          effort: params.effort,
-          service_tier: params.service_tier,
-          lightweight: params.lightweight,
-          ignore_user_config: params.ignore_user_config
-        }),
-        "-"
-      );
-
-      const { job } = await executeCodexCommand({
-        subcommand: "exec",
-        args,
-        prompt: params.prompt,
-        cwd,
-        env,
-        timeoutSec: params.timeout_sec ?? 600,
-        maxOutputChars,
-        meta: {
-          toolName: "codex_run",
-          model: normModel,
-          rawModel: normModel,
-          effort: params.effort,
-          rawEffort: params.effort,
-          service_tier: params.service_tier,
-          rawServiceTier: params.service_tier,
-          lightweight: Boolean(params.lightweight),
-          ignore_user_config: Boolean(params.ignore_user_config),
-          trust: Boolean(params.trust),
-          ephemeral: Boolean(params.ephemeral),
-          worktree: Boolean(params.worktree),
-          sandbox,
-          addDirs: resolvedAddDirs,
-          use_api_key: Boolean(params.use_api_key)
-        },
-        tempFilesToCleanup: tmpFiles,
-        lastMessageFile: lastMsgFile,
-        schemaFile: schemaPath,
-        extra
-      });
-
-      return {
-        isError: job.status !== "completed",
-        content: [
-          {
-            type: "text",
-            text: formatCodexSummary(job, maxOutputChars)
-          }
-        ],
-        structuredContent: {
-          status: job.status,
-          job_id: job.job_id,
-          thread_id: job.thread_id,
-          model: job.model,
-          effort: job.effort,
-          service_tier: job.service_tier,
-          auth_mode: job.auth_mode,
-          cwd: job.cwd,
-          worktree_path: job.worktree_path,
-          worktree_branch: job.worktree_branch,
-          usage: job.usage,
-          files_changed: job.files_changed,
-          commands_count: job.commands_run.length,
-          retries_429: job.retries_429,
-          output_file: job.output_file
-        }
-      };
-    }
-  );
-
-  // 3. codex_resume
-  server.registerTool(
-    "codex_resume",
-    {
-      title: "Codex Resume",
-      description:
-        "Continue an existing Codex thread by thread_id or last=true.",
-      inputSchema: {
-        prompt: z.string().min(1),
-        thread_id: z.string().optional(),
-        last: z.boolean().optional().describe("Latest session for cwd."),
-        all: z
-          .boolean()
-          .optional()
-          .describe("When last=true, ignore cwd filtering."),
-        cwd: z.string().optional(),
-        model: z.string().optional(),
-        effort: EFFORT_ENUM.optional(),
-        service_tier: CODEX_TIER_ENUM.optional(),
-        sandbox: SANDBOX_ENUM.optional(),
-        images: z.array(z.string()).optional(),
-        worktree: z.boolean().optional(),
-        lightweight: z.boolean().optional(),
-        ignore_user_config: z.boolean().optional(),
-        ephemeral: z.boolean().optional(),
-        output_schema_json: z.string().optional(),
-        timeout_sec: z
-          .number()
-          .int()
-          .min(15)
-          .max(MAX_TIMEOUT_SEC)
-          .optional(),
-        max_output_chars: z.number().int().min(0).optional(),
-        use_api_key: z.boolean().optional()
-      },
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: true
-      }
+  const launchAnnotations = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
+  server.registerTool("codex_run", {
+    title: "Codex Run",
+    description: "Start a Codex task. Defaults to read-only on your subscription.",
+    inputSchema: {
+      ...launchSchema, profile: z.string().optional(), add_dirs: z.array(z.string()).optional(),
+      worktree, trust: z.boolean().optional().describe("Persist trust for cwd."),
+      skip_git_repo_check: z.boolean().optional()
     },
-    async (params, extra) => {
-      if (!params.thread_id && !params.last) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: "Provide either thread_id or set last=true to resume a Codex session."
-            }
-          ]
-        };
-      }
-      const cwd = params.cwd ? path.resolve(params.cwd) : process.cwd();
-      if (!fs.existsSync(cwd)) {
-        return {
-          isError: true,
-          content: [
-            { type: "text", text: `Working directory does not exist: ${cwd}` }
-          ]
-        };
-      }
+    annotations: launchAnnotations
+  }, (params, extra) => launchResult("exec", params, extra));
 
-      const codexBin = await resolveCodexBinary();
-      let env = process.env;
-      if (params.use_api_key) {
-        try {
-          env = await ensureApiCodexEnv(codexBin);
-        } catch (err) {
-          return {
-            isError: true,
-            content: [{ type: "text", text: String(err.message || err) }]
-          };
-        }
-      }
+  server.registerTool("codex_resume", {
+    title: "Codex Resume",
+    description: "Continue a Codex thread by ID or last=true.",
+    inputSchema: z.strictObject({
+      ...launchSchema, thread_id: threadId.optional(), last: z.boolean().optional(),
+      all: z.boolean().optional().describe("With last, search all directories.")
+    }),
+    annotations: launchAnnotations
+  }, (params, extra) => launchResult("resume", params, extra));
 
-      ensureJobsDirSync(JOBS_DIR);
-      const maxOutputChars = params.max_output_chars ?? 6000;
-      const tmpFiles = [];
-      const lastMsgFile = path.join(
-        JOBS_DIR,
-        `resume-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}.txt`
-      );
-      tmpFiles.push(lastMsgFile);
+  server.registerTool("codex_fork", {
+    title: "Codex Fork",
+    description: "Branch a Codex thread with its context.",
+    inputSchema: { ...launchSchema, thread_id: threadId, worktree },
+    annotations: launchAnnotations
+  }, (params, extra) => launchResult("fork", params, extra));
 
-      let schemaPath = null;
-      if (params.output_schema_json) {
-        try {
-          JSON.parse(params.output_schema_json);
-        } catch (err) {
-          return {
-            isError: true,
-            content: [
-              { type: "text", text: `Invalid output_schema_json: ${err.message}` }
-            ]
-          };
-        }
-        schemaPath = path.join(
-          JOBS_DIR,
-          `resume-schema-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}.json`
-        );
-        fs.writeFileSync(schemaPath, params.output_schema_json, {
-          encoding: "utf8",
-          mode: 0o600
-        });
-        tmpFiles.push(schemaPath);
-      }
-
-      const normModel = normalizeModel(params.model);
-      const extraConfigs = [];
-      if (params.sandbox) {
-        extraConfigs.push(`sandbox_mode="${params.sandbox}"`);
-      }
-
-      const args = [
-        "exec",
-        "resume",
-        "--json",
-        "--skip-git-repo-check",
-        "-o",
-        lastMsgFile
-      ];
-      if (params.ephemeral) args.push("--ephemeral");
-      if (params.worktree) args.push("--worktree");
-      if (params.all) args.push("--all");
-      if (schemaPath) args.push("--output-schema", schemaPath);
-      if (Array.isArray(params.images)) {
-        for (const img of params.images) {
-          args.push("-i", resolvePathFrom(cwd, img));
-        }
-      }
-      args.push(
-        ...buildConfigArgs({
-          model: normModel,
-          effort: params.effort,
-          service_tier: params.service_tier,
-          lightweight: params.lightweight,
-          ignore_user_config: params.ignore_user_config,
-          extraConfigs
-        })
-      );
-      if (params.thread_id) {
-        args.push(params.thread_id);
-      } else {
-        args.push("--last");
-      }
-      args.push("-");
-
-      const { job } = await executeCodexCommand({
-        subcommand: "resume",
-        args,
-        prompt: params.prompt,
-        cwd,
-        env,
-        timeoutSec: params.timeout_sec ?? 600,
-        maxOutputChars,
-        meta: {
-          toolName: "codex_resume",
-          model: normModel,
-          rawModel: normModel,
-          effort: params.effort,
-          rawEffort: params.effort,
-          service_tier: params.service_tier,
-          rawServiceTier: params.service_tier,
-          lightweight: Boolean(params.lightweight),
-          ignore_user_config: Boolean(params.ignore_user_config),
-          ephemeral: Boolean(params.ephemeral),
-          worktree: Boolean(params.worktree),
-          sandbox: params.sandbox || null,
-          initialThreadId: params.thread_id || null,
-          use_api_key: Boolean(params.use_api_key)
-        },
-        tempFilesToCleanup: tmpFiles,
-        lastMessageFile: lastMsgFile,
-        schemaFile: schemaPath,
-        extra
-      });
-
-      return {
-        isError: job.status !== "completed",
-        content: [
-          { type: "text", text: formatCodexSummary(job, maxOutputChars) }
-        ],
-        structuredContent: {
-          status: job.status,
-          job_id: job.job_id,
-          thread_id: job.thread_id,
-          model: job.model,
-          effort: job.effort,
-          service_tier: job.service_tier,
-          auth_mode: job.auth_mode,
-          cwd: job.cwd,
-          worktree_path: job.worktree_path,
-          worktree_branch: job.worktree_branch,
-          usage: job.usage,
-          files_changed: job.files_changed,
-          commands_count: job.commands_run.length,
-          retries_429: job.retries_429,
-          output_file: job.output_file
-        }
-      };
-    }
-  );
-
-  // 4. codex_fork
-  server.registerTool(
-    "codex_fork",
-    {
-      title: "Codex Fork Thread",
-      description:
-        "Fork an existing Codex session (thread_id) into a new independent branch preserving warm context/cache — ideal for parallel /swarm fan-out after a scout pass.",
-      inputSchema: {
-        thread_id: z
-          .string()
-          .min(1)
-          .describe("Source Codex thread_id to fork from."),
-        prompt: z.string().min(1).describe("Instructions for the forked branch."),
-        cwd: z.string().optional(),
-        model: z.string().optional(),
-        effort: EFFORT_ENUM.optional(),
-        service_tier: CODEX_TIER_ENUM.optional(),
-        sandbox: SANDBOX_ENUM.optional(),
-        images: z.array(z.string()).optional(),
-        worktree: z
-          .boolean()
-          .optional()
-          .describe("Isolate forked session in a new managed Git worktree."),
-        lightweight: z.boolean().optional(),
-        ignore_user_config: z.boolean().optional(),
-        ephemeral: z.boolean().optional(),
-        output_schema_json: z.string().optional(),
-        timeout_sec: z
-          .number()
-          .int()
-          .min(15)
-          .max(MAX_TIMEOUT_SEC)
-          .optional(),
-        max_output_chars: z.number().int().min(0).optional(),
-        use_api_key: z.boolean().optional()
-      },
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: true
-      }
-    },
-    async (params, extra) => {
-      const cwd = params.cwd ? path.resolve(params.cwd) : process.cwd();
-      if (!fs.existsSync(cwd)) {
-        return {
-          isError: true,
-          content: [
-            { type: "text", text: `Working directory does not exist: ${cwd}` }
-          ]
-        };
-      }
-
-      const codexBin = await resolveCodexBinary();
-      let env = process.env;
-      if (params.use_api_key) {
-        try {
-          env = await ensureApiCodexEnv(codexBin);
-        } catch (err) {
-          return {
-            isError: true,
-            content: [{ type: "text", text: String(err.message || err) }]
-          };
-        }
-      }
-
-      ensureJobsDirSync(JOBS_DIR);
-      const maxOutputChars = params.max_output_chars ?? 6000;
-      const tmpFiles = [];
-      const lastMsgFile = path.join(
-        JOBS_DIR,
-        `fork-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}.txt`
-      );
-      tmpFiles.push(lastMsgFile);
-
-      let schemaPath = null;
-      if (params.output_schema_json) {
-        try {
-          JSON.parse(params.output_schema_json);
-        } catch (err) {
-          return {
-            isError: true,
-            content: [
-              { type: "text", text: `Invalid output_schema_json: ${err.message}` }
-            ]
-          };
-        }
-        schemaPath = path.join(
-          JOBS_DIR,
-          `fork-schema-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}.json`
-        );
-        fs.writeFileSync(schemaPath, params.output_schema_json, {
-          encoding: "utf8",
-          mode: 0o600
-        });
-        tmpFiles.push(schemaPath);
-      }
-
-      const normModel = normalizeModel(params.model);
-      const extraConfigs = [];
-      if (params.sandbox) {
-        extraConfigs.push(`sandbox_mode="${params.sandbox}"`);
-      }
-
-      const args = [
-        "exec",
-        "fork",
-        "--json",
-        "--skip-git-repo-check",
-        "-o",
-        lastMsgFile
-      ];
-      if (params.ephemeral) args.push("--ephemeral");
-      if (params.worktree) args.push("--worktree");
-      if (schemaPath) args.push("--output-schema", schemaPath);
-      if (Array.isArray(params.images)) {
-        for (const img of params.images) {
-          args.push("-i", resolvePathFrom(cwd, img));
-        }
-      }
-      args.push(
-        ...buildConfigArgs({
-          model: normModel,
-          effort: params.effort,
-          service_tier: params.service_tier,
-          lightweight: params.lightweight,
-          ignore_user_config: params.ignore_user_config,
-          extraConfigs
-        }),
-        params.thread_id,
-        "-"
-      );
-
-      const { job } = await executeCodexCommand({
-        subcommand: "fork",
-        args,
-        prompt: params.prompt,
-        cwd,
-        env,
-        timeoutSec: params.timeout_sec ?? 600,
-        maxOutputChars,
-        meta: {
-          toolName: "codex_fork",
-          model: normModel,
-          rawModel: normModel,
-          effort: params.effort,
-          rawEffort: params.effort,
-          service_tier: params.service_tier,
-          rawServiceTier: params.service_tier,
-          lightweight: Boolean(params.lightweight),
-          ignore_user_config: Boolean(params.ignore_user_config),
-          ephemeral: Boolean(params.ephemeral),
-          worktree: Boolean(params.worktree),
-          sandbox: params.sandbox || null,
-          parentThreadId: params.thread_id,
-          use_api_key: Boolean(params.use_api_key)
-        },
-        tempFilesToCleanup: tmpFiles,
-        lastMessageFile: lastMsgFile,
-        schemaFile: schemaPath,
-        extra
-      });
-
-      return {
-        isError: job.status !== "completed",
-        content: [
-          { type: "text", text: formatCodexSummary(job, maxOutputChars) }
-        ],
-        structuredContent: {
-          status: job.status,
-          job_id: job.job_id,
-          thread_id: job.thread_id,
-          parent_thread_id: params.thread_id,
-          model: job.model,
-          effort: job.effort,
-          service_tier: job.service_tier,
-          auth_mode: job.auth_mode,
-          cwd: job.cwd,
-          worktree_path: job.worktree_path,
-          worktree_branch: job.worktree_branch,
-          usage: job.usage,
-          files_changed: job.files_changed,
-          commands_count: job.commands_run.length,
-          retries_429: job.retries_429,
-          output_file: job.output_file
-        }
-      };
-    }
-  );
-
-  // 5. codex_review
   server.registerTool(
     "codex_review",
     {
       title: "Codex Code Review",
-      description:
-        "Read-only code review (standard, adversarial, design, or two-pass) via local Codex CLI with secret filtering, risk detection, structured JSON findings, and interactive review viewer.",
+      description: "Review Git changes or selected files in a read-only sandbox.",
       inputSchema: {
         cwd: z.string().optional(),
-        mode: z
-          .enum(["standard", "adversarial", "design", "two-pass"])
-          .optional(),
-        pass1_mode: z
-          .enum(["standard", "adversarial"])
-          .optional()
-          .describe("For two-pass mode: Pass 1 focus ('standard' or 'adversarial')."),
-        pass2_model: z
-          .string()
-          .optional()
-          .describe("For two-pass mode: Pass 2 model override (default 'sol')."),
+        mode: z.enum(["standard", "adversarial", "design", "two-pass"]).optional(),
+        pass1_mode: z.enum(["standard", "adversarial"]).optional(),
+        pass2_model: z.string().optional(),
+        scope: z.enum(["uncommitted", "base", "commit", "files"]).optional(),
         base: z.string().optional(),
         commit: z.string().optional(),
         uncommitted: z.boolean().optional(),
-        files: z.array(z.string()).optional().describe("Scope to file paths."),
+        files: z.array(z.string().min(1)).optional(),
         focus: z.string().optional(),
-        structured: z
-          .boolean()
-          .optional()
-          .describe("Enforce strict JSON findings schema (default true)."),
+        structured: z.boolean().optional().describe("JSON findings (default true)."),
         model: z.string().optional(),
         effort: EFFORT_ENUM.optional(),
         service_tier: CODEX_TIER_ENUM.optional(),
         lightweight: z.boolean().optional(),
         ignore_user_config: z.boolean().optional(),
-        timeout_sec: z
-          .number()
-          .int()
-          .min(15)
-          .max(MAX_TIMEOUT_SEC)
-          .optional(),
-        max_output_chars: z
-          .number()
-          .int()
-          .min(0)
-          .optional()
-          .describe("Default 10000; 0=unlimited."),
+        timeout_sec: z.number().int().min(15).max(MAX_TIMEOUT_SEC).optional(),
+        max_output_chars: z.number().int().min(0).optional().describe("Default 6000, 0 unlimited."),
         use_api_key: z.boolean().optional()
       },
       annotations: {
@@ -813,125 +381,67 @@ export function createServer() {
       _meta: INLINE_UI_META
     },
     async (params, extra) => {
-      // Validate mutually exclusive scope flags
-      const scopeFlags = [
-        params.commit ? "commit" : null,
-        params.base ? "base" : null,
-        params.uncommitted === true ? "uncommitted" : null
-      ].filter(Boolean);
-      if (scopeFlags.length > 1) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: `Conflicting review scopes (${scopeFlags.join(", ")}). Provide at most one of: uncommitted, base, or commit.`
-            }
-          ]
-        };
+      const scopes = new Set([
+        params.scope,
+        params.base !== undefined && "base",
+        params.commit !== undefined && "commit",
+        params.uncommitted && "uncommitted"
+      ].filter(Boolean));
+      if (scopes.size > 1) {
+        return toolError(`Conflicting review scopes: ${[...scopes].join(", ")}.`);
       }
-      if (params.uncommitted === false && !params.base && !params.commit) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: "When uncommitted=false, you must specify either base or commit."
-            }
-          ]
-        };
+      const [scope = "uncommitted"] = scopes;
+      if ((scope === "base" || scope === "commit") && !params[scope]) {
+        return toolError(`Scope '${scope}' requires a ${scope} ref.`);
+      }
+      if (scope === "uncommitted" && params.uncommitted === false) {
+        return toolError("When uncommitted=false, select a base, commit, or files scope.");
       }
 
-      const cwd = params.cwd ? path.resolve(params.cwd) : process.cwd();
-      if (!fs.existsSync(cwd)) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `Directory does not exist: ${cwd}` }]
-        };
-      }
-
-      const codexBin = await resolveCodexBinary();
-      let env = process.env;
-      if (params.use_api_key) {
-        try {
-          env = await ensureApiCodexEnv(codexBin);
-        } catch (err) {
-          return {
-            isError: true,
-            content: [{ type: "text", text: String(err.message || err) }]
-          };
-        }
-      }
-
-      const mode = params.mode || "standard";
-      const effort = params.effort || "high";
-      const serviceTier = params.service_tier || "fast";
-      const lightweight = params.lightweight ?? true;
-      const structured = params.structured ?? true;
-      const maxOutputChars = params.max_output_chars ?? 10000;
-
+      const cwd = path.resolve(params.cwd ?? ".");
       const gitCtx = await collectGitReviewContext(cwd, {
+        scope,
         base: params.base,
         commit: params.commit,
         files: params.files,
+        allowWholeFileFallback: Boolean(params.files?.length),
         signal: extra?.signal
       });
-      if (!gitCtx.ok) {
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: `Failed to collect git review context in ${cwd}: ${gitCtx.reason}`
-            }
-          ]
-        };
-      }
+      if (!gitCtx.ok) return toolError(gitCtx.error);
+
+      const mode = params.mode ?? "standard";
+      const reviewContext = {
+        view: "code_review",
+        mode,
+        cwd,
+        scope: gitCtx.scope,
+        risk_signals: gitCtx.riskSignals,
+        skipped_sensitive_files: gitCtx.skippedSensitiveFiles,
+        skipped_symlinks: gitCtx.skippedSymlinks,
+        omitted_files: gitCtx.omittedFiles,
+        truncated: gitCtx.truncated,
+        redacted_secrets_count: gitCtx.redactedSecretsCount
+      };
       if (!gitCtx.hasChanges) {
+        const summary = `No changes to review in ${cwd}.`;
         return {
-          content: [{ type: "text", text: `No changes to review in ${cwd}.` }],
-          structuredContent: {
-            view: "code_review",
-            mode,
-            cwd,
-            verdict: "APPROVE",
-            summary: `No changes to review in ${cwd}.`,
-            findings: [],
-            next_steps: [],
-            risk_signals: []
-          }
+          content: [{ type: "text", text: summary }],
+          structuredContent: { ...reviewContext, verdict: "APPROVE", summary, findings: [], next_steps: [] }
         };
       }
 
-      const scopeDesc = params.commit
-        ? `commit ${params.commit}`
-        : params.base
-          ? `branch changes against '${params.base}'`
-          : "uncommitted staged, unstaged, and untracked changes";
+      const scopeDesc = {
+        files: "static review of selected files",
+        commit: `commit ${params.commit}`,
+        base: `branch changes against '${params.base}'`,
+        uncommitted: "uncommitted staged, unstaged, and untracked changes"
+      }[gitCtx.scope];
+      const structured = params.structured ?? true;
+      const effort = params.effort ?? "high";
+      const serviceTier = params.service_tier ?? "fast";
+      const maxOutputChars = params.max_output_chars ?? 6000;
 
-      ensureJobsDirSync(JOBS_DIR);
-
-      const launchReviewPass = ({ passMode, passModel, passSubcommand }) => {
-        const tmpFiles = [];
-        const lastMsgFile = path.join(
-          JOBS_DIR,
-          `review-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}.txt`
-        );
-        tmpFiles.push(lastMsgFile);
-
-        let schemaPath = null;
-        if (structured) {
-          schemaPath = path.join(
-            JOBS_DIR,
-            `review-schema-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}.json`
-          );
-          fs.writeFileSync(schemaPath, JSON.stringify(REVIEW_OUTPUT_SCHEMA), {
-            encoding: "utf8",
-            mode: 0o600
-          });
-          tmpFiles.push(schemaPath);
-        }
-
+      function launchReviewPass(passMode, model, subcommand) {
         const prompt = buildReviewPrompt({
           mode: passMode,
           cwd,
@@ -942,90 +452,46 @@ export function createServer() {
           context: gitCtx.context,
           structured
         });
-
-        const args = [
-          "exec",
-          "--json",
-          "-C",
+        return launchCodex(subcommand, {
+          ...params,
           cwd,
-          "-s",
-          "read-only",
-          "--skip-git-repo-check",
-          "-o",
-          lastMsgFile
-        ];
-        if (schemaPath) {
-          args.push("--output-schema", schemaPath);
-        }
-        args.push(
-          ...buildConfigArgs({
-            model: passModel,
-            effort,
-            service_tier: serviceTier,
-            lightweight,
-            ignore_user_config: params.ignore_user_config
-          }),
-          "-"
-        );
-
-        return executeCodexCommand({
-          subcommand: passSubcommand,
-          args,
           prompt,
-          cwd,
-          env,
-          timeoutSec: params.timeout_sec ?? 600,
-          maxOutputChars,
-          meta: {
-            toolName: "codex_review",
-            model: passModel,
-            rawModel: passModel,
-            effort,
-            rawEffort: effort,
-            service_tier: serviceTier,
-            rawServiceTier: serviceTier,
-            lightweight,
-            ignore_user_config: Boolean(params.ignore_user_config),
-            sandbox: "read-only",
-            risk_signals: gitCtx.riskSignals,
-            skipped_sensitive_files: gitCtx.skippedSensitiveFiles,
-            structured_review: structured,
-            use_api_key: Boolean(params.use_api_key)
-          },
-          tempFilesToCleanup: tmpFiles,
-          lastMessageFile: lastMsgFile,
-          schemaFile: schemaPath,
-          extra
+          model,
+          effort,
+          service_tier: serviceTier,
+          lightweight: params.lightweight ?? true,
+          approval_policy: "never",
+          sandbox: "read-only",
+          output_schema_json: structured ? JSON.stringify(REVIEW_OUTPUT_SCHEMA) : undefined,
+          max_output_chars: maxOutputChars
+        }, extra, {
+          risk_signals: gitCtx.riskSignals,
+          skipped_sensitive_files: gitCtx.skippedSensitiveFiles,
+          structured_review: structured
         });
-      };
+      }
 
       if (mode === "two-pass") {
-        const pass1Mode = params.pass1_mode || "standard";
+        const pass1Mode = params.pass1_mode ?? "standard";
         const pass1Label = pass1Mode === "adversarial" ? "adversarial" : "bugs";
-        const pass1Model =
-          normalizeModel(params.model) ??
-          resolveCodexFamilyModel(
-            pass1Mode === "adversarial" ? "astra" : "terra"
-          );
-        const pass2Model =
-          normalizeModel(params.pass2_model) ?? resolveCodexFamilyModel("sol");
-
-        const [r1, r2] = await Promise.all([
-          launchReviewPass({
-            passMode: pass1Mode,
-            passModel: pass1Model,
-            passSubcommand: `review:two-pass:${pass1Label}`
-          }),
-          launchReviewPass({
-            passMode: "design",
-            passModel: pass2Model,
-            passSubcommand: "review:two-pass:design"
-          })
-        ]);
-
+        const pass1Model = normalizeModel(params.model) ??
+          resolveCodexFamilyModel(pass1Mode === "adversarial" ? "astra" : "terra");
+        const pass2Model = normalizeModel(params.pass2_model) ?? resolveCodexFamilyModel("sol");
+        const passes = [
+          { label: pass1Label, mode: pass1Mode, model: pass1Model },
+          { label: "design", mode: "design", model: pass2Model }
+        ];
+        const results = await Promise.all(passes.map(async (pass) => {
+          try {
+            return await launchReviewPass(pass.mode, pass.model, `review:two-pass:${pass.label}`);
+          } catch (error) {
+            // Keep the other pass even if this one failed before creating a job.
+            return { job: { status: "failed", model: pass.model, errors: [String(error.message ?? error)] } };
+          }
+        }));
         const merged = mergeTwoPassReviews({
-          j1: r1.job,
-          j2: r2.job,
+          j1: results[0].job,
+          j2: results[1].job,
           pass1Label,
           pass2Label: "design",
           cwd,
@@ -1034,75 +500,71 @@ export function createServer() {
           riskSignals: gitCtx.riskSignals,
           skippedSensitiveFiles: gitCtx.skippedSensitiveFiles,
           structured,
-          maxOutputChars
+          maxOutputChars: 0 // Persist the full merged review before clipping the reply.
         });
-
+        const mergedFile = saveOutputArtifact(`review-twopass-${crypto.randomUUID()}`, merged.text);
+        const outputFiles = results.map(({ job }) => job.output_file).filter(Boolean);
+        let text = clipOutputText(merged.text, maxOutputChars);
+        if (mergedFile) text += `\nFull review: ${mergedFile}`;
+        if (outputFiles.length) text += `\nFull pass outputs: ${outputFiles.join(", ")}`;
         return {
           isError: merged.isError,
-          content: [{ type: "text", text: merged.text }],
-          ...(merged.structuredContent
-            ? { structuredContent: merged.structuredContent }
-            : {})
+          content: [{ type: "text", text }],
+          structuredContent: {
+            ...(merged.structuredContent && { ...reviewContext, ...merged.structuredContent }),
+            output_file: mergedFile,
+            output_files: outputFiles,
+            est_api_usd: results.some(pass => pass.job.job_id && pass.est_api_usd == null)
+              ? null : results.reduce((sum, pass) => sum + (pass.est_api_usd ?? 0), 0)
+          }
         };
       }
 
-      const defaultFamily = mode === "design" ? "sol" : "astra";
-      const normModel =
-        normalizeModel(params.model) ?? resolveCodexFamilyModel(defaultFamily);
-
-      const { job } = await launchReviewPass({
-        passMode: mode,
-        passModel: normModel,
-        passSubcommand: `review:${mode}`
-      });
-
+      const model = normalizeModel(params.model) ?? resolveCodexFamilyModel(mode === "design" ? "sol" : "astra");
+      const { job, est_api_usd } = await launchReviewPass(mode, model, `review:${mode}`);
+      const metadata = {
+        status: job.status,
+        job_id: job.job_id,
+        thread_id: job.thread_id,
+        model: job.model,
+        output_file: job.output_file,
+        usage: job.usage,
+        est_api_usd
+      };
+      const outputPath = job.output_file ? `\nFull output: ${job.output_file}` : "";
+      if (job.status !== "completed") {
+        const detail = job.errors?.join(" | ") || job.stderr_tail || `Exit code ${job.exit_code ?? "unknown"}`;
+        return {
+          ...toolError(`Review ${job.job_id} ${job.status}: ${clipOutputText(detail, maxOutputChars)}${outputPath}`),
+          structuredContent: metadata
+        };
+      }
       const parsed = structured ? parseStructuredReview(job.final_message) : null;
-      const structuredData = parsed
-        ? {
-            view: "code_review",
-            mode,
-            cwd,
-            job_id: job.job_id,
-            thread_id: job.thread_id,
-            model: job.model,
-            verdict: parsed.verdict,
-            summary: parsed.summary,
-            risk_signals: gitCtx.riskSignals,
-            skipped_sensitive_files: gitCtx.skippedSensitiveFiles,
-            findings: parsed.findings,
-            next_steps: parsed.next_steps,
-            usage: job.usage,
-            jobs: [
-              {
-                pass: mode,
-                job_id: job.job_id,
-                thread_id: job.thread_id,
-                model: job.model,
-                status: job.status
-              }
-            ]
-          }
-        : undefined;
-
+      if ((structured && !parsed) || !job.final_message?.trim()) {
+        return {
+          ...toolError(`Review ${job.job_id} returned invalid or empty output.${outputPath}`),
+          structuredContent: metadata
+        };
+      }
+      const text = formatCodexSummary(job, maxOutputChars, formatStructuredReview);
       return {
-        isError: job.status !== "completed",
-        content: [
-          {
-            type: "text",
-            text: formatCodexSummary(job, maxOutputChars, formatStructuredReview)
-          }
-        ],
-        ...(structuredData ? { structuredContent: structuredData } : {})
+        content: [{ type: "text", text: job.output_file && !text.includes(job.output_file) ? text + outputPath : text }],
+        structuredContent: parsed ? {
+          ...reviewContext,
+          ...metadata,
+          ...parsed,
+          findings: parsed.findings.map((finding) => ({ ...finding, thread_id: job.thread_id })),
+          jobs: [{ pass: mode, job_id: job.job_id, thread_id: job.thread_id, model: job.model, status: job.status }]
+        } : metadata
       };
     }
   );
 
-  // 6. codex_job_status
   server.registerTool(
     "codex_job_status",
     {
       title: "Codex Job Status",
-      description: "Inspect a Codex job record by job_id or list recent jobs.",
+      description: "Inspect a Codex job or list recent jobs.",
       inputSchema: {
         job_id: z.string().optional(),
         wait_seconds: z.number().int().min(0).max(60).optional(),
@@ -1118,7 +580,7 @@ export function createServer() {
       if (!job_id) {
         const jobs = (await listJobRecords(20)).map((j) => ({
           job_id: j.job_id,
-          status: activeJobs.has(j.job_id) ? "running" : j.status,
+          status: activeJobs.get(j.job_id)?.job.status ?? j.status,
           subcommand: j.subcommand,
           model: j.model,
           service_tier: j.service_tier,
@@ -1128,7 +590,7 @@ export function createServer() {
           finished_at: j.finished_at
         }));
         return {
-          content: [{ type: "text", text: JSON.stringify(jobs, null, 2) }],
+          content: [{ type: "text", text: jobs.map(jobLine).join("\n") || "No recent Codex jobs." }],
           structuredContent: { jobs }
         };
       }
@@ -1154,34 +616,36 @@ export function createServer() {
           content: [{ type: "text", text: `Job not found: ${job_id}` }]
         };
       }
+      const summaryJob = job.structured_review && job.status !== "completed"
+        ? { ...job, final_message: "" } : job;
       return {
         content: [
           {
             type: "text",
-            text: formatCodexSummary(job, max_output_chars, formatStructuredReview)
+            text: formatCodexSummary(summaryJob, max_output_chars, formatStructuredReview)
           }
         ],
         structuredContent: {
           job_id: job.job_id,
-          status: activeJobs.has(job.job_id) ? "running" : job.status,
+          status: activeJobs.get(job.job_id)?.job.status ?? job.status,
           thread_id: job.thread_id,
           model: job.model,
           usage: job.usage,
           worktree_path: job.worktree_path,
+          output_file: job.output_file,
           files_changed: job.files_changed
         }
       };
     }
   );
 
-  // 7. codex_job_cancel
   server.registerTool(
     "codex_job_cancel",
     {
       title: "Cancel Codex Job",
-      description: "Cancel a running Codex process tree by job_id.",
+      description: "Cancel a running Codex job.",
       inputSchema: {
-        job_id: z.string().min(1).describe("Job ID to cancel.")
+        job_id: z.string().min(1)
       },
       annotations: {
         readOnlyHint: false,
@@ -1225,308 +689,298 @@ export function createServer() {
     }
   );
 
-  // 8. openai_usage
-  server.registerTool(
-    "openai_usage",
-    {
-      title: "Usage Telemetry & Maintenance",
-      description:
-        "Inspect local usage telemetry split by ChatGPT subscription vs OpenAI Platform API credits, and optionally prune expired job artifacts.",
-      inputSchema: {
-        period: z
-          .enum(["today", "7d", "30d", "all"])
-          .optional()
-          .describe("Aggregation period (default '30d')."),
-        prune_jobs: z
-          .boolean()
-          .optional()
-          .describe("Run retention cleanup on PLUGIN_DATA/jobs."),
-        max_jobs: z.number().int().min(5).max(500).optional(),
-        retention_days: z.number().int().min(1).max(365).optional()
-      },
-      annotations: {
-        readOnlyHint: false,
-        idempotentHint: true,
-        openWorldHint: false
-      }
+  server.registerTool("codex_queue", {
+    title: "Queue Codex Message",
+    description: "Queue a message on a Codex thread.",
+    inputSchema: {
+      thread_id: threadId,
+      message: z.string().min(1),
+      resume: z.boolean().optional(),
+      cwd: z.string().optional()
     },
-    async ({ period = "30d", prune_jobs = false, max_jobs, retention_days } = {}) => {
-      const usage = await summarizeUsage({ period });
-      let pruned = null;
-      if (prune_jobs) {
-        pruned = await pruneJobArtifacts({
-          maxJobs: max_jobs,
-          retentionDays: retention_days,
-          activeJobIds: new Set(activeJobs.keys())
-        });
-      }
-      const payload = { usage, ...(pruned ? { pruned } : {}) };
-      return {
-        content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-        structuredContent: payload
-      };
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
+  }, async ({ thread_id, message, resume, cwd }, extra) => {
+    const result = await runCodexQueue({ thread_id, message, resume, cwd, signal: extra.signal });
+    if (!result.ok) return toolError(result.stderr.trim() || `Queue failed (exit ${result.exitCode}).`);
+    return { content: [{ type: "text", text: result.stdout.trim() || `Queued for ${thread_id}.` }] };
+  });
+
+  server.registerTool("codex_worktrees", {
+    title: "Codex Worktrees",
+    description: "List Git worktrees or remove a linked worktree.",
+    inputSchema: {
+      action: z.enum(["list", "remove"]),
+      cwd: z.string().optional(),
+      worktree_path: z.string().optional().describe("Required for removal.")
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }
+  }, async ({ action, cwd = process.cwd(), worktree_path }) => {
+    if (action === "remove") {
+      const result = await removeCodexWorktree(cwd, worktree_path);
+      if (!result.ok) return toolError(result.stderr.trim() || `Removal failed (exit ${result.exitCode}).`);
+      return { content: [{ type: "text", text: `Removed ${worktree_path}.` }] };
     }
-  );
+    const worktrees = await listCodexWorktrees(cwd);
+    const text = worktrees.map(w => `${w.path} (${w.branch || "detached"})`).join("\n");
+    return { content: [{ type: "text", text: text || "No worktrees found." }], structuredContent: { worktrees } };
+  });
+}
 
-  // 9. openai_responses
-  server.registerTool(
-    "openai_responses",
-    {
-      title: "OpenAI Responses API",
-      description:
-        "Call OpenAI Responses API via OPENAI_API_KEY (async background reasoning, structured JSON output, web_search with citations, code_interpreter, vision, PDF/file inputs, previous_response_id).",
-      inputSchema: {
-        input: z.string().min(1),
-        cwd: z
-          .string()
-          .optional()
-          .describe("Base directory for relative image_paths / file_paths."),
-        model: z.string().optional().describe("Default 'gpt-6.2-astra'."),
-        instructions: z.string().optional(),
-        reasoning_effort: API_EFFORT_ENUM.optional(),
-        service_tier: API_TIER_ENUM.optional(),
-        web_search: z.boolean().optional(),
-        code_interpreter: z
-          .boolean()
-          .optional()
-          .describe("Enable sandboxed Python code_interpreter tool."),
-        image_paths: z.array(z.string()).optional(),
-        file_paths: z
-          .array(z.string())
-          .optional()
-          .describe("Local PDF/document files to attach via input_file."),
-        output_schema_json: z
-          .string()
-          .optional()
-          .describe("Strict JSON Schema string for structured response output."),
-        previous_response_id: z.string().optional(),
-        async_background: z
-          .boolean()
-          .optional()
-          .describe("Use OpenAI async background mode + polling (auto-enabled for xhigh/max)."),
-        store: z.boolean().optional(),
-        truncation: z.enum(["auto", "disabled"]).optional(),
-        timeout_sec: z
-          .number()
-          .int()
-          .min(15)
-          .max(MAX_TIMEOUT_SEC)
-          .optional(),
-        max_output_tokens: z.number().int().min(1).optional(),
-        max_output_chars: z.number().int().min(0).optional()
-      },
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: true
-      }
-    },
-    (params, extra) => handleOpenAiResponses(params, extra)
-  );
+function usageText(usage) {
+  const { chatgpt_subscription: sub, openai_platform_api: api } = usage.pools;
+  const lines = [
+    `Usage (${usage.period})\n`,
+    "Pool | Calls | Tokens | Cached input | Est. API-equivalent USD",
+    "--- | ---: | ---: | ---: | ---:"
+  ];
+  for (const [label, pool, cost] of [
+    ["Subscription", sub, sub.estimated_api_usd],
+    ["Platform API", api, api.estimated_usd]
+  ]) {
+    const ratio = pool.input_tokens ? Math.min(1, pool.cached_input_tokens / pool.input_tokens) : 0;
+    lines.push(`${label} | ${pool.calls} | ${pool.input_tokens + pool.output_tokens} | ${(ratio * 100).toFixed(1)}% | ${formatUsd(cost)}`);
+  }
+  lines.push("", `Total: ${usage.totals.total_tokens} tokens, ${formatUsd(usage.totals.total_api_equivalent_usd)}, cache savings ${formatUsd(usage.totals.total_cache_savings_usd)}`);
+  const top = usage.by_model_costs.slice(0, 5).map(m => {
+    const pool = m.pool === "chatgpt_subscription" ? "sub" : "API";
+    return `${oneLine(m.model, 60)} (${pool}, ${formatUsd(m.estimated_api_usd ?? m.estimated_usd)})`;
+  });
+  if (top.length) lines.push(`Top models by cost: ${top.join(", ")}`);
+  return lines.join("\n");
+}
 
-  // 10. openai_image_generate
-  server.registerTool(
-    "openai_image_generate",
-    {
-      title: "GPT-Image Generate",
-      description:
-        "Generate images (png/webp/jpeg/gif/svg) via GPT-Image API and save to disk.",
-      inputSchema: {
-        prompt: z.string().min(1),
-        output_path: z.string().min(1),
-        cwd: z
-          .string()
-          .optional()
-          .describe("Base directory for relative output_path."),
-        model: z
-          .string()
-          .optional()
-          .describe("Default 'gpt-image-2.6-sunburst' (or alias 'sunburst'/'flare')."),
-        size: z.string().optional(),
-        quality: IMAGE_QUALITY_ENUM.optional(),
-        output_format: IMAGE_FORMAT_ENUM.optional(),
-        background: IMAGE_BACKGROUND_ENUM.optional(),
-        moderation: IMAGE_MODERATION_ENUM.optional(),
-        output_compression: z.number().int().min(0).max(100).optional(),
-        n: z.number().int().min(1).max(4).optional(),
-        return_preview: z
-          .boolean()
-          .optional()
-          .describe("Also return inline MCP image preview block (default false).")
-      },
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: true
-      },
-      _meta: INLINE_UI_META
+function registerUsageTool(server) {
+  server.registerTool("openai_usage", {
+    title: "OpenAI Usage",
+    description: "Show tokens, cache savings and estimated API-equivalent cost by billing pool.",
+    inputSchema: z.strictObject(usageWindow),
+    annotations: readOnlyLocal
+  }, async ({ period = "30d", include_local_sessions = true }) => {
+    const usage = await summarizeUsage({ period, includeLocalSessions: include_local_sessions });
+    return { content: [{ type: "text", text: usageText(usage) }], structuredContent: { usage } };
+  });
+}
+
+function registerApiTools(server) {
+  const timeout = z.number().int().min(15).max(MAX_TIMEOUT_SEC).optional();
+  const responseLookup = { response_id: z.string().min(1), timeout_sec: timeout };
+  const responseInput = z.union([z.string().min(1), z.array(z.record(z.string(), z.unknown())).min(1)]);
+
+  server.registerTool("openai_responses", {
+    title: "OpenAI Responses",
+    description: "Generate a response with optional search, Python, files or structured output.",
+    inputSchema: {
+      input: responseInput,
+      cwd: z.string().optional(),
+      model: z.string().optional(),
+      instructions: z.string().optional(),
+      reasoning_effort: API_EFFORT_ENUM.optional(),
+      service_tier: API_TIER_ENUM.optional(),
+      web_search: z.boolean().optional(),
+      code_interpreter: z.boolean().optional(),
+      image_paths: z.array(z.string()).optional(),
+      file_paths: z.array(z.string()).optional(),
+      output_schema_json: z.string().optional().describe("Serialized JSON Schema."),
+      previous_response_id: z.string().optional(),
+      stream: z.boolean().optional().describe("Stream foreground progress."),
+      background: z.boolean().optional().describe("Poll a stored background response."),
+      async_background: z.boolean().optional().describe("Alias for background."),
+      store: z.boolean().optional().describe("False prevents storage and background processing."),
+      truncation: z.enum(["auto", "disabled"]).optional(),
+      timeout_sec: timeout,
+      max_output_tokens: z.number().int().min(1).optional(),
+      max_output_chars: z.number().int().min(0).optional()
     },
-    async (params, extra) => {
-      const res = await handleOpenAiImageGenerate(params, extra);
-      if (res.structuredContent?.saved_files) {
-        registerGeneratedAssets(res.structuredContent.saved_files);
-      }
-      return res;
+    annotations: { readOnlyHint: true, idempotentHint: false, openWorldHint: true }
+  }, handleOpenAiResponses);
+
+  server.registerTool("openai_responses_get", {
+    title: "Get OpenAI Response",
+    description: "Retrieve a stored response by ID.",
+    inputSchema: responseLookup,
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true }
+  }, getOpenAIResponse);
+
+  server.registerTool("openai_responses_cancel", {
+    title: "Cancel OpenAI Response",
+    description: "Cancel a background response by ID.",
+    inputSchema: responseLookup,
+    annotations: { readOnlyHint: false, openWorldHint: true }
+  }, cancelOpenAIResponse);
+
+  server.registerTool("openai_responses_compact", {
+    title: "Compact OpenAI Response",
+    description: "Compact conversation input or a previous response for reuse.",
+    inputSchema: {
+      model: z.string().optional(),
+      input: responseInput.optional(),
+      previous_response_id: z.string().optional(),
+      instructions: z.string().optional(),
+      timeout_sec: timeout
+    },
+    annotations: { readOnlyHint: true, idempotentHint: false, openWorldHint: true }
+  }, compactOpenAIResponse);
+
+  const imageOptions = {
+    prompt: z.string().min(1),
+    output_path: z.string().min(1),
+    cwd: z.string().optional(),
+    model: z.string().optional(),
+    size: z.string().optional(),
+    quality: IMAGE_QUALITY_ENUM.optional(),
+    output_format: IMAGE_FORMAT_ENUM.optional(),
+    background: IMAGE_BACKGROUND_ENUM.optional(),
+    moderation: IMAGE_MODERATION_ENUM.optional(),
+    output_compression: z.number().int().min(0).max(100).optional(),
+    n: z.number().int().min(1).max(4).optional(),
+    return_preview: z.boolean().optional().describe("Include image bytes in the result.")
+  };
+  const writesFile = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
+  const withAssetIds = (handler) => async (params, extra) => {
+    const result = await handler(params, extra);
+    // Keep inline previews available even if the persistent manifest was unwritable.
+    for (const asset of result.structuredContent?.saved_files ?? []) {
+      asset.asset_id = registerImageAsset(asset);
     }
-  );
+    return result;
+  };
 
-  // 11. openai_image_edit
-  server.registerTool(
-    "openai_image_edit",
-    {
-      title: "GPT-Image Edit",
-      description:
-        "Edit, inpaint, or composite local images via GPT-Image API.",
-      inputSchema: {
-        prompt: z.string().min(1),
-        image_paths: z.array(z.string()).min(1),
-        output_path: z.string().min(1),
-        cwd: z
-          .string()
-          .optional()
-          .describe("Base directory for relative paths."),
-        mask_path: z.string().optional(),
-        model: z.string().optional(),
-        size: z.string().optional(),
-        quality: IMAGE_QUALITY_ENUM.optional(),
-        output_format: IMAGE_FORMAT_ENUM.optional(),
-        background: IMAGE_BACKGROUND_ENUM.optional(),
-        moderation: IMAGE_MODERATION_ENUM.optional(),
-        input_fidelity: IMAGE_FIDELITY_ENUM.optional().describe(
-          "Preserve input details ('low' or 'high')."
-        ),
-        output_compression: z.number().int().min(0).max(100).optional(),
-        n: z.number().int().min(1).max(4).optional(),
-        return_preview: z
-          .boolean()
-          .optional()
-          .describe("Also return inline MCP image preview block (default false).")
-      },
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: true
-      },
-      _meta: INLINE_UI_META
+  server.registerTool("openai_image_generate", {
+    title: "Generate Image",
+    description: "Generate images and save them to disk.",
+    inputSchema: imageOptions,
+    annotations: writesFile,
+    _meta: INLINE_UI_META
+  }, withAssetIds(handleOpenAiImageGenerate));
+
+  server.registerTool("openai_image_edit", {
+    title: "Edit Image",
+    description: "Edit local images with an optional PNG mask.",
+    inputSchema: {
+      ...imageOptions,
+      image_paths: z.array(z.string()).min(1),
+      mask_path: z.string().optional(),
+      input_fidelity: IMAGE_FIDELITY_ENUM.optional()
     },
-    async (params, extra) => {
-      const res = await handleOpenAiImageEdit(params, extra);
-      if (res.structuredContent?.saved_files) {
-        registerGeneratedAssets(res.structuredContent.saved_files);
-      }
-      return res;
-    }
-  );
+    annotations: writesFile,
+    _meta: INLINE_UI_META
+  }, withAssetIds(handleOpenAiImageEdit));
 
-  // 12. openai_audio_transcribe
-  server.registerTool(
-    "openai_audio_transcribe",
-    {
-      title: "OpenAI Audio Transcribe",
-      description:
-        "Transcribe local audio/video files via OpenAI Audio API (gpt-4o-transcribe / whisper-1).",
-      inputSchema: {
-        audio_path: z.string().min(1),
-        cwd: z.string().optional(),
-        model: z
-          .string()
-          .optional()
-          .describe("Default 'gpt-4o-transcribe' (or 'gpt-4o-mini-transcribe', 'whisper-1')."),
-        language: z.string().optional().describe("ISO-639-1 language hint (e.g. 'en', 'ru')."),
-        prompt: z.string().optional(),
-        response_format: z
-          .enum(["json", "text", "srt", "verbose_json", "vtt"])
-          .optional()
-      },
-      annotations: {
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: true
-      }
+  server.registerTool("openai_audio_transcribe", {
+    title: "Transcribe Audio",
+    description: "Transcribe a local audio or video file.",
+    inputSchema: {
+      audio_path: z.string().min(1),
+      cwd: z.string().optional(),
+      model: z.string().optional(),
+      language: z.string().optional().describe("ISO 639-1 code."),
+      prompt: z.string().optional(),
+      response_format: z.enum(["json", "text", "srt", "verbose_json", "vtt", "diarized_json"]).optional()
     },
-    (params, extra) => handleOpenAiAudioTranscribe(params, extra)
-  );
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true }
+  }, handleOpenAiAudioTranscribe);
 
-  // 13. openai_audio_speech
-  server.registerTool(
-    "openai_audio_speech",
-    {
-      title: "OpenAI Audio Speech (TTS)",
-      description:
-        "Generate speech audio via OpenAI TTS API (gpt-4o-mini-tts / tts-1-hd) and save to disk.",
-      inputSchema: {
-        input: z.string().min(1),
-        output_path: z.string().min(1),
-        cwd: z.string().optional(),
-        model: z.string().optional().describe("Default 'gpt-4o-mini-tts'."),
-        voice: z
-          .string()
-          .optional()
-          .describe("Voice name (e.g. 'alloy', 'ash', 'ballad', 'coral', 'echo', 'sage', 'shimmer', 'verse')."),
-        instructions: z
-          .string()
-          .optional()
-          .describe("Style/tone instructions (supported by gpt-4o-mini-tts)."),
-        response_format: z
-          .enum(["mp3", "opus", "aac", "flac", "wav", "pcm"])
-          .optional(),
-        speed: z.number().min(0.25).max(4.0).optional()
-      },
-      annotations: {
-        readOnlyHint: false,
-        destructiveHint: false,
-        idempotentHint: false,
-        openWorldHint: true
-      }
+  server.registerTool("openai_audio_speech", {
+    title: "Generate Speech",
+    description: "Save synthesized speech to an audio file.",
+    inputSchema: {
+      input: z.string().min(1).max(4096),
+      output_path: z.string().min(1),
+      cwd: z.string().optional(),
+      model: z.string().optional(),
+      voice: z.string().optional(),
+      instructions: z.string().optional(),
+      response_format: z.enum(["mp3", "opus", "aac", "flac", "wav", "pcm"]).optional(),
+      speed: z.number().min(0.25).max(4).optional()
     },
-    (params, extra) => handleOpenAiAudioSpeech(params, extra)
-  );
+    annotations: writesFile
+  }, handleOpenAiAudioSpeech);
 
-  // 14. openai_list_models
-  server.registerTool(
-    "openai_list_models",
-    {
-      title: "OpenAI List Models",
-      description: "List OpenAI Platform API models available via OPENAI_API_KEY.",
-      inputSchema: {
-        filter: z
-          .string()
-          .optional()
-          .describe("Case-insensitive substring filter.")
-      },
-      annotations: {
-        readOnlyHint: true,
-        idempotentHint: true,
-        openWorldHint: true
-      }
-    },
-    (params, extra) => handleOpenAiListModels(params, extra)
-  );
+  server.registerTool("openai_list_models", {
+    title: "List OpenAI Models",
+    description: "List available API models.",
+    inputSchema: { filter: z.string().optional().describe("Case-insensitive substring.") },
+    annotations: { readOnlyHint: true, idempotentHint: true, openWorldHint: true }
+  }, handleOpenAiListModels);
+}
 
+export function createServer({ mode = "all" } = {}) {
+  if (!["codex", "api", "all"].includes(mode)) throw new Error(`Invalid MCP server mode: ${mode}`);
+  const codex = mode !== "api";
+  const api = mode !== "codex" && !/^(?:1|true)$/i.test(process.env.OPENAI_SUITE_DISABLE_API || "");
+  const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, {
+    capabilities: { tools: {} },
+    ...(!codex && !api ? { instructions: "OpenAI API tools are disabled by OPENAI_SUITE_DISABLE_API." } : {})
+  });
+  if (codex) registerCodexTools(server);
+  if (api) {
+    if (!codex) registerUiAppResourcesAndTools(server, { mode: "api" });
+    registerApiTools(server);
+  }
+  if (codex || api) registerUsageTool(server);
   return server;
 }
 
-async function main() {
-  registerProcessShutdownHandlers();
-  // Reconcile any orphaned "running" jobs from previous crashes/restarts
-  await reconcileStaleJobs(new Set(activeJobs.keys())).catch(() => {});
-  const server = createServer();
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+function cleanupStdioJobs() {
+  if (process.platform !== "win32") {
+    for (const { child } of activeJobs.values()) {
+      if (!child?.pid) continue;
+      child.once("close", () => {
+        try {
+          process.kill(-child.pid, 0);
+        } catch {
+          return; // The entire process group has exited.
+        }
+        // The group outlived its leader. Keep Node alive for the runner's
+        // unreferenced three-second SIGKILL timer after stdin has closed.
+        setTimeout(() => {}, 3100);
+      });
+    }
+  }
+  cleanupActiveJobs();
 }
 
-const isDirectRun =
-  process.argv[1] &&
-  path.resolve(process.argv[1]) ===
-    path.resolve(new URL(import.meta.url).pathname);
+export async function startServer({ mode = "all" } = {}) {
+  const server = createServer({ mode });
+  // Reconcile first so interrupted jobs can be included in the initial ledger.
+  await reconcileStaleJobs(new Set(activeJobs.keys())).catch(() => {});
+  await backfillUsageFromLegacyJobs().catch(() => {});
 
-if (isDirectRun) {
-  main().catch((err) => {
-    console.error("[openai-suite] Fatal MCP server error:", err);
-    process.exit(1);
-  });
+  const transport = new StdioServerTransport();
+  const close = () => { void server.close().catch(error => console.error("[openai-suite] Shutdown failed:", error)); };
+  // The SDK chains onclose and aborts in-flight requests when the transport closes.
+  transport.onclose = () => {
+    process.stdin.off("end", close);
+    process.off("SIGINT", close);
+    process.off("SIGTERM", close);
+    cleanupStdioJobs();
+  };
+  process.stdin.once("end", close);
+  process.once("SIGINT", close);
+  process.once("SIGTERM", close);
+  try {
+    await server.connect(transport);
+  } catch (error) {
+    await transport.close();
+    throw error;
+  }
+  return server;
+}
+
+export function isDirectRun(moduleUrl) {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  const filename = fileURLToPath(moduleUrl);
+  if (path.resolve(entry) === filename) return true;
+  try {
+    return fs.realpathSync(entry) === filename;
+  } catch {
+    return false;
+  }
+}
+
+if (isDirectRun(import.meta.url)) {
+  const modeArg = process.argv.slice(2).find(arg => arg.startsWith("--mode="));
+  const mode = modeArg?.slice("--mode=".length) ?? process.env.OPENAI_SUITE_MODE ?? "all";
+  await startServer({ mode });
 }

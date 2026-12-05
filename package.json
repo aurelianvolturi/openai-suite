@@ -1,6 +1,6 @@
 {
   "name": "openai-suite-mcp",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -28,12 +28,16 @@
     "swarm"
   ],
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=20.3.0"
   },
   "scripts": {
     "build:ui": "node ui/build.mjs",
-    "test": "node --test tests/*.test.mjs",
-    "check": "node --check scripts/mcp-server.mjs && node --check hooks/pre-tool-guard.mjs && npm test"
+    "test": "node --test tests/suite.test.mjs",
+    "check": "npm run check:syntax && npm test",
+    "start:codex": "node scripts/mcp-codex-server.mjs",
+    "start:api": "node scripts/mcp-api-server.mjs",
+    "check:syntax": "node -e \"const fs=require('node:fs'),path=require('node:path'),cp=require('node:child_process'); function walk(d){for(const e of fs.readdirSync(d,{withFileTypes:true})){const p=path.join(d,e.name);if(e.isDirectory())walk(p);else if(p.endsWith('.mjs'))cp.execFileSync(process.execPath,['--check',p],{stdio:'inherit'})}} walk('scripts'); for(const f of fs.readdirSync('hooks'))if(f.endsWith('.mjs'))cp.execFileSync(process.execPath,['--check',path.join('hooks',f)],{stdio:'inherit'});\"",
+    "check:ui": "npm run build:ui && git diff --exit-code -- ui/dist/app.html"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.32.0",

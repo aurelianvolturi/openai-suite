@@ -1,18 +1,32 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import fsp from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { spawn, spawnSync } from "node:child_process";
+import { StringDecoder } from "node:string_decoder";
 
-import { JOBS_DIR } from "./constants.mjs";
-import { buildConfigArgs, resolveCodexBinary } from "./config.mjs";
+import {
+  APPROVAL_POLICY_ENUM,
+  APPROVALS_REVIEWER_ENUM,
+  JOBS_DIR,
+  JOBS_TMP_DIR,
+  VALID_THREAD_ID_RE
+} from "./constants.mjs";
+import {
+  buildConfigArgs,
+  readCodexConfigSummary,
+  resolveCodexBinary,
+  resolveCodexInvocation,
+  runQuickCommand
+} from "./config.mjs";
+import { listLocalCodexSessions } from "./codex-sessions.mjs";
 import { listGitWorktrees } from "./git-context.mjs";
 import {
   appendUsageRecord,
   ensureJobsDirSync,
   nowIso,
   pruneJobArtifacts,
+  readJobRecord,
   saveJobRecord,
   saveOutputArtifact
 } from "./jobs-store.mjs";
@@ -21,44 +35,54 @@ import {
 export const activeJobs = new Map();
 let completedSincePrune = 0;
 
+const terminatingChildren = new WeakSet();
+const killGraceMs = 3000;
+let shutdownRegistered = false;
+
 export function terminateChild(child) {
-  if (!child || child.exitCode !== null || child.killed) return;
-  try {
-    if (process.platform === "win32" && child.pid) {
-      spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
-        windowsHide: true,
-        timeout: 5000
-      });
-    } else if (child.pid) {
-      try {
-        process.kill(-child.pid, "SIGTERM");
-      } catch {
-        child.kill("SIGTERM");
-      }
-      const pid = child.pid;
-      const timer = setTimeout(() => {
-        if (child.exitCode !== null) return;
-        try {
-          process.kill(-pid, "SIGKILL");
-        } catch {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-        }
-      }, 3000);
-      timer.unref();
-    } else {
-      child.kill("SIGTERM");
-    }
-  } catch {
+  if (!child?.pid || child.exitCode != null || child.signalCode != null ||
+      terminatingChildren.has(child)) return;
+  terminatingChildren.add(child);
+  const kill = (signal) => {
     try {
-      child.kill("SIGKILL");
+      if (process.platform !== "win32") process.kill(-child.pid, signal);
+      else child.kill(signal);
     } catch {
-      // ignore
+      try { child.kill(signal); } catch { /* already exited */ }
     }
+  };
+  if (process.platform === "win32") {
+    spawnSync("taskkill", ["/PID", String(child.pid), "/T"], {
+      windowsHide: true, timeout: 1000
+    });
+  } else {
+    kill("SIGTERM");
   }
+  const timer = setTimeout(() => {
+    if (child.exitCode != null || child.signalCode != null) {
+      // The leader may exit on TERM while a descendant in its group ignores it.
+      if (process.platform !== "win32") {
+        try { process.kill(-child.pid, "SIGKILL"); } catch { /* group exited */ }
+      }
+      return;
+    }
+    if (process.platform === "win32") {
+      spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+        windowsHide: true, timeout: 2000
+      });
+    }
+    kill("SIGKILL");
+  }, killGraceMs);
+  timer.unref();
+  child.once("close", () => {
+    if (process.platform === "win32") {
+      clearTimeout(timer);
+    } else {
+      try { process.kill(-child.pid, 0); } catch (err) {
+        if (err.code === "ESRCH") clearTimeout(timer);
+      }
+    }
+  });
 }
 
 export function cleanupActiveJobs() {
@@ -66,59 +90,72 @@ export function cleanupActiveJobs() {
     if (job.status === "running") {
       job.status = "cancelled";
       job.finished_at = nowIso();
-      try {
-        saveJobRecord(job);
-      } catch {
-        // ignore during shutdown
-      }
+      try { saveJobRecord(job); } catch { /* best effort at shutdown */ }
     }
     terminateChild(child);
   }
 }
 
 export function registerProcessShutdownHandlers() {
-  for (const sig of ["SIGTERM", "SIGINT"]) {
-    process.on(sig, () => {
-      cleanupActiveJobs();
-      process.exit(0);
-    });
-  }
+  if (shutdownRegistered) return;
+  shutdownRegistered = true;
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    cleanupActiveJobs();
+    process.exitCode = 0;
+    // The MCP transport can keep stdin open indefinitely. Allow the termination
+    // timer and child close handlers to flush their logs before closing it.
+    setTimeout(() => process.exit(0), killGraceMs + 2000).unref();
+  };
+  process.on("SIGTERM", shutdown);
+  process.on("SIGINT", shutdown);
   process.on("exit", () => {
-    for (const { child } of activeJobs.values()) {
-      terminateChild(child);
-    }
+    for (const { child } of activeJobs.values()) terminateChild(child);
   });
 }
 
+function codexEnv(env, useApiKey) {
+  const childEnv = { ...(env ?? process.env) };
+  if (!useApiKey) {
+    for (const key of Object.keys(childEnv)) {
+      const name = key.toUpperCase();
+      if (name === "OPENAI_API_KEY" || name === "OPENAI_SUITE_API_KEY" || name === "CODEX_API_KEY") {
+        delete childEnv[key];
+      }
+    }
+  }
+  return childEnv;
+}
+
 export function spawnCodexProcess(codexBin, args, options = {}) {
-  const needsShell =
-    process.platform === "win32" && /\.(cmd|bat)$/i.test(codexBin);
-  return spawn(codexBin, args, {
+  const invocation = resolveCodexInvocation(codexBin, args);
+  return spawn(invocation.command, invocation.args, {
     cwd: options.cwd,
-    env: options.env ?? process.env,
-    shell: needsShell,
+    env: codexEnv(options.env, options.use_api_key),
     detached: process.platform !== "win32",
     windowsHide: true,
     stdio: ["pipe", "pipe", "pipe"]
   });
 }
 
+const tokenFields = ["input_tokens", "cached_input_tokens",
+  "cache_write_input_tokens", "output_tokens", "reasoning_output_tokens"];
+
+function tokens(value) {
+  if (typeof value !== "number" && typeof value !== "string") return 0;
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, n)) : 0;
+}
+
 export function accumulateUsage(base, next) {
   if (!base && !next) return null;
-  const a = base || {};
-  const b = next || {};
-  return {
-    input_tokens: Number(a.input_tokens || 0) + Number(b.input_tokens || 0),
-    cached_input_tokens:
-      Number(a.cached_input_tokens || 0) + Number(b.cached_input_tokens || 0),
-    cache_write_input_tokens:
-      Number(a.cache_write_input_tokens || 0) +
-      Number(b.cache_write_input_tokens || 0),
-    output_tokens: Number(a.output_tokens || 0) + Number(b.output_tokens || 0),
-    reasoning_output_tokens:
-      Number(a.reasoning_output_tokens || 0) +
-      Number(b.reasoning_output_tokens || 0)
-  };
+  const usage = {};
+  for (const field of tokenFields) {
+    usage[field] = tokens(tokens(base?.[field]) + tokens(next?.[field]));
+  }
+  return usage;
 }
 
 export function deduplicateList(items) {
@@ -150,6 +187,7 @@ export function createJsonlCollector(onEvent = null) {
   };
 
   let buffer = "";
+  const decoder = new StringDecoder("utf8");
 
   function processLine(line) {
     const trimmed = line.trim();
@@ -161,13 +199,17 @@ export function createJsonlCollector(onEvent = null) {
       return;
     }
 
+    if (!evt || typeof evt !== "object" || Array.isArray(evt)) return;
+
     state.rawEventCount += 1;
     state.lastEventType = evt.type ?? null;
 
     if (evt.type === "thread.started") {
-      if (evt.thread_id) state.threadId = evt.thread_id;
-      if (evt.worktree_path) state.worktreePath = evt.worktree_path;
-      if (evt.worktree_branch) state.worktreeBranch = evt.worktree_branch;
+      if (typeof evt.thread_id === "string" && VALID_THREAD_ID_RE.test(evt.thread_id)) {
+        state.threadId = evt.thread_id;
+      }
+      if (typeof evt.worktree_path === "string") state.worktreePath = evt.worktree_path;
+      if (typeof evt.worktree_branch === "string") state.worktreeBranch = evt.worktree_branch;
     } else if (evt.type === "turn.completed") {
       state.turnCompleted = true;
       if (evt.usage) {
@@ -186,7 +228,7 @@ export function createJsonlCollector(onEvent = null) {
       if (item.type === "agent_message" && typeof item.text === "string") {
         state.messages.push(item.text);
       } else if (item.type === "error" && item.message) {
-        state.warnings.push(item.message);
+        state.warnings.push(String(item.message));
       } else if (item.type === "command_execution") {
         state.commands.push({
           command: item.command || "",
@@ -196,6 +238,7 @@ export function createJsonlCollector(onEvent = null) {
       } else if (item.type === "file_change") {
         if (Array.isArray(item.changes)) {
           for (const ch of item.changes) {
+            if (!ch || typeof ch !== "object") continue;
             state.filesChanged.push(`${ch.kind || "edit"}:${ch.path || ""}`);
           }
         } else if (item.path) {
@@ -216,7 +259,7 @@ export function createJsonlCollector(onEvent = null) {
   return {
     state,
     pushChunk(chunk) {
-      buffer += chunk.toString("utf8");
+      buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
       const lines = buffer.split(/\r?\n/);
       buffer = lines.pop() ?? "";
       for (const line of lines) {
@@ -224,6 +267,7 @@ export function createJsonlCollector(onEvent = null) {
       }
     },
     flush() {
+      buffer += decoder.end();
       if (buffer.trim()) {
         processLine(buffer);
       }
@@ -247,7 +291,7 @@ export async function emitProgress(extra, progress, message) {
       params: {
         progressToken,
         progress,
-        message: String(message || "").slice(0, 240)
+        message: String(message || "").replace(/\s+/g, " ").trim().slice(0, 180)
       }
     });
   } catch {
@@ -289,15 +333,129 @@ export function clipOutputText(text, maxChars, fullFilePath) {
 }
 
 export function isTransient429(result) {
-  const combined = [
-    ...(result.errors || []),
-    result.stderr_tail || ""
-  ].join("\n");
-  if (!combined) return false;
-  if (/usage limit|insufficient_quota|billing|quota exceeded/i.test(combined)) {
+  const combined = [].concat(result?.errors ?? [], result?.stderr_tail ?? "").join("\n");
+  if (/usage[_ -]limit|insufficient[_ -]quota|billing|payment[_ -]required|quota exceeded|out of credits/i.test(combined)) {
     return false;
   }
-  return /\b429\b|too many requests/i.test(combined);
+  return /\b(?:HTTP(?:\/[\d.]+)?(?: error)?|(?:unexpected )?status(?:[_ ]code)?|(?:response|error)(?: code)?)["'\s:=]+429\b|\btoo many requests\b|\brate[_ -]limit(?:ed|[_ -](?:reached|exceeded))\b/i.test(combined);
+}
+
+function assertThreadId(id) {
+  if (typeof id !== "string" || !VALID_THREAD_ID_RE.test(id)) {
+    throw new Error("Invalid thread_id. Expected 3–128 characters beginning with a letter or digit.");
+  }
+  return id;
+}
+
+function extraCliOptions(meta) {
+  const options = [];
+  if (meta.approvals_reviewer != null) {
+    const reviewer = APPROVALS_REVIEWER_ENUM.parse(meta.approvals_reviewer);
+    options.push("-c", `approvals_reviewer=${JSON.stringify(reviewer)}`);
+  }
+  if (meta.search) options.push("--search");
+  for (const [key, flag] of [["enable_features", "--enable"], ["disable_features", "--disable"]]) {
+    if (meta[key] == null) continue;
+    if (!Array.isArray(meta[key])) throw new Error(`${key} must be an array of feature names.`);
+    for (const name of meta[key]) {
+      if (typeof name !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(name)) {
+        throw new Error(`Invalid feature name in ${key}.`);
+      }
+      options.push(flag, name);
+    }
+  }
+  return options;
+}
+
+const valueOptions = new Set([
+  "-o", "--output-last-message", "-C", "--cd", "-s", "--sandbox", "-c", "--config",
+  "--add-dir", "-p", "--profile", "--enable", "--disable", "-m", "--model", "-i", "--image",
+  "--output-schema", "--base", "--commit", "--title", "--thread-source", "--cyber-access-program",
+  "--local-provider", "--color", "--remote", "--remote-auth-token-env"
+]);
+
+// Older callers hand us one argv array, newer ones may already delimit operands.
+function prepareExecArgs(rawArgs, subcommand, meta) {
+  const expectedId = meta.initialThreadId ?? meta.parentThreadId ?? meta.thread_id;
+  for (const id of [meta.initialThreadId, meta.parentThreadId, meta.thread_id]) {
+    if (id != null) assertThreadId(id);
+  }
+  const execIndex = rawArgs.indexOf("exec");
+  const args = rawArgs.slice(execIndex + 1);
+  let action = null;
+  let parentFlags = [];
+  let flags = [];
+  let split = 0;
+  while (split < args.length) {
+    const arg = args[split];
+    if (!action && ["resume", "fork", "review"].includes(arg)) {
+      action = arg;
+      parentFlags = flags;
+      flags = [];
+      split++;
+      continue;
+    }
+    if (arg === "--" || arg === "-" || !arg.startsWith("-")) break;
+    const width = valueOptions.has(arg) ? 2 : 1;
+    if (arg !== "--color" && !arg.startsWith("--color=")) {
+      flags.push(...args.slice(split, split + width));
+    }
+    split += width;
+  }
+  const operands = args.slice(args[split] === "--" ? split + 1 : split);
+  if ((action === "resume" && !flags.includes("--last")) || action === "fork") {
+    assertThreadId(operands[0]);
+    if (expectedId != null && operands[0] !== expectedId) {
+      throw new Error("Positional thread_id differs from the requested thread_id.");
+    }
+  }
+  const allFlags = [...rawArgs.slice(0, Math.max(0, execIndex)), ...parentFlags, ...flags];
+  const worktree = meta.worktree || allFlags.includes("--worktree");
+  if (worktree && (subcommand === "resume" || action === "resume")) {
+    throw new Error("resume cannot be combined with --worktree.");
+  }
+  if (worktree && (meta.ephemeral || allFlags.includes("--ephemeral"))) {
+    throw new Error("--worktree cannot be combined with --ephemeral.");
+  }
+  if (worktree && (meta.ignore_user_config || allFlags.includes("--ignore-user-config"))) {
+    throw new Error("--worktree cannot be combined with --ignore-user-config.");
+  }
+  const extra = extraCliOptions(meta);
+  // Non-interactive Codex reads the approval policy from its config overrides.
+  const approval = meta.approval_policy == null
+    ? []
+    : ["-c", `approval_policy=${JSON.stringify(APPROVAL_POLICY_ENUM.parse(meta.approval_policy))}`];
+  if (execIndex < 0) return [...extra, ...approval, ...rawArgs];
+  return [
+    ...rawArgs.slice(0, execIndex), ...extra, "exec", "--color", "never", ...parentFlags,
+    ...(action ? [action] : []), ...flags, ...approval,
+    ...(operands.length ? ["--", ...operands] : [])
+  ];
+}
+
+export async function runCodexQueue({ thread_id, message, resume = false, cwd, signal }) {
+  assertThreadId(thread_id);
+  if (typeof message !== "string" || !message.trim()) throw new Error("A queue message is required.");
+  const args = ["queue", `--thread=${thread_id}`, `--message=${message}`];
+  if (resume) args.push("--resume");
+  return runQuickCommand(await resolveCodexBinary(), args, { cwd, signal, env: codexEnv() });
+}
+
+export async function listCodexWorktrees(cwd) {
+  return listGitWorktrees(cwd);
+}
+
+export async function removeCodexWorktree(cwd, worktreePath) {
+  if (typeof worktreePath !== "string" || !worktreePath.trim()) {
+    throw new Error("A worktree path is required.");
+  }
+  const target = path.resolve(cwd || process.cwd(), worktreePath);
+  const worktrees = await listCodexWorktrees(cwd);
+  if (!worktrees.slice(1).some((w) => path.resolve(w.path) === target)) {
+    throw new Error("Choose a registered linked worktree of this repository.");
+  }
+  // Git itself checks for uncommitted changes, locked worktrees and submodules.
+  return runQuickCommand("git", ["worktree", "remove", "--", target], { cwd });
 }
 
 export function buildResumeArgsForRetry({
@@ -306,6 +464,7 @@ export function buildResumeArgsForRetry({
   schemaFile,
   meta
 }) {
+  assertThreadId(threadId);
   const extraConfigs = [];
   if (meta.sandbox) {
     extraConfigs.push(`sandbox_mode="${meta.sandbox}"`);
@@ -317,14 +476,10 @@ export function buildResumeArgsForRetry({
     extraConfigs.push(`sandbox_workspace_write.writable_roots=[${roots}]`);
   }
 
-  const args = [
-    "exec",
-    "resume",
-    "--json",
-    "--skip-git-repo-check",
-    "-o",
-    lastMessageFile
-  ];
+  const args = ["exec"];
+  if (meta.resumeCwd) args.push("-C", meta.resumeCwd);
+  args.push("resume", "--json", "--skip-git-repo-check");
+  if (lastMessageFile) args.push("-o", lastMessageFile);
   if (meta.trust && !meta.ephemeral) {
     args.push("--trust");
   }
@@ -333,17 +488,17 @@ export function buildResumeArgsForRetry({
   }
   args.push(
     ...buildConfigArgs({
-      model: meta.rawModel,
-      effort: meta.rawEffort,
-      service_tier: meta.rawServiceTier,
+      model: meta.rawModel ?? meta.model,
+      effort: meta.rawEffort ?? meta.effort,
+      service_tier: meta.rawServiceTier ?? meta.service_tier,
       lightweight: meta.lightweight,
       ignore_user_config: meta.ignore_user_config,
       extraConfigs
     }),
-    threadId,
-    "-"
+    "--", threadId, "-"
   );
-  return args;
+  const { worktree, initialThreadId, parentThreadId, ...resumeMeta } = meta;
+  return prepareExecArgs(args, "resume", { ...resumeMeta, thread_id: threadId });
 }
 
 export function formatUsageLine(usage) {
@@ -450,217 +605,224 @@ export function formatCodexSummary(
   return lines.join("\n");
 }
 
+function makeProgressReporter(extra, onProgress) {
+  let phase;
+  let lastAt = 0;
+  let count = 0;
+  return (nextPhase, message) => {
+    const now = Date.now();
+    if (nextPhase === phase && now - lastAt < 3000) return;
+    phase = nextPhase;
+    lastAt = now;
+    const line = String(message).replace(/\s+/g, " ").trim().slice(0, 180);
+    void emitProgress(extra, ++count, line);
+    if (typeof onProgress === "function") {
+      Promise.resolve().then(() => onProgress(line)).catch(() => {});
+    }
+  };
+}
+
+function emptyAttempt(job, status, error) {
+  return {
+    status, exit_code: -1, thread_id: job.thread_id,
+    worktree_path: null, worktree_branch: null, usage: null,
+    files_changed: [], commands_run: [], warnings: [], errors: [error],
+    messages: [], final_message: "", stderr_tail: ""
+  };
+}
+
 function runSingleCodexAttempt({
-  codexBin,
-  args,
-  prompt,
-  cwd,
-  env,
-  timeoutSec,
-  job,
-  lastMessageFile,
-  signal,
-  extra,
-  progressCounter
+  codexBin, args, prompt, cwd, env, useApiKey, timeoutSec, job,
+  lastMessageFile, signal, reportProgress
 }) {
+  if (signal?.aborted || job.status === "cancelled") {
+    return Promise.resolve(emptyAttempt(job, "cancelled", "Cancelled before Codex process started."));
+  }
+  safeUnlink(lastMessageFile);
+
   return new Promise((resolve) => {
-    if (signal?.aborted || job.status === "cancelled") {
-      resolve({
-        status: "cancelled",
-        exit_code: -1,
-        thread_id: job.thread_id,
-        worktree_path: null,
-        worktree_branch: null,
-        usage: null,
-        files_changed: [],
-        commands_run: [],
-        warnings: [],
-        errors: ["Cancelled before Codex process started."],
-        messages: [],
-        final_message: "",
-        stderr_tail: ""
-      });
+    let child;
+    try {
+      child = spawnCodexProcess(codexBin, args, { cwd, env, use_api_key: useApiKey });
+    } catch (error) {
+      resolve(emptyAttempt(job, "failed", `Failed to spawn Codex: ${error.message}`));
       return;
     }
 
-    // Clear stale lastMessageFile before every attempt so retries never leak stale text
-    safeUnlink(lastMessageFile);
+    let settled = false;
+    let timedOut = false;
+    let timer;
+    let closeTimer;
+    let stdinError;
+    let stateError;
+    let stderrTail = "";
+    const stderrDecoder = new StringDecoder("utf8");
+    const logWarnings = [];
+    function openLog(file) {
+      const stream = fs.createWriteStream(file, { flags: "a", mode: 0o600 });
+      stream.on("error", (err) => {
+        logWarnings.push(`Writing ${path.basename(file)} failed: ${err.message}`);
+      });
+      return stream;
+    }
+    const jsonlStream = openLog(job.jsonl_log);
+    let stderrStream;
 
-    const collector = createJsonlCollector((evt) => {
-      if (evt.type === "thread.started" && evt.thread_id) {
-        progressCounter.value += 1;
-        emitProgress(
-          extra,
-          progressCounter.value,
-          `Codex session started (${evt.thread_id.slice(0, 8)})`
-        );
+    function persist() {
+      try {
+        if (job.status !== "cancelled" && readJobRecord(job.job_id)?.status === "cancelled") {
+          job.status = "cancelled";
+          stop();
+        }
+        saveJobRecord(job);
+      } catch (err) {
+        stateError = `Failed to persist running job: ${err.message}`;
+        terminateChild(child);
+      }
+    }
+
+    const collector = createJsonlCollector((evt, state) => {
+      if (evt.type === "thread.started" && state.threadId) {
+        job.thread_id = state.threadId;
+        if (state.worktreePath) job.worktree_path = state.worktreePath;
+        if (state.worktreeBranch) job.worktree_branch = state.worktreeBranch;
+        persist();
+        reportProgress("started", `Codex session started (${state.threadId.slice(0, 8)})`);
       } else if (evt.type === "item.completed" && evt.item) {
         const item = evt.item;
         if (item.type === "command_execution" && item.command) {
-          progressCounter.value += 1;
-          emitProgress(
-            extra,
-            progressCounter.value,
-            `Ran command (exit ${item.exit_code ?? "?"}): ${String(item.command).slice(0, 120)}`
-          );
+          reportProgress("working", `Ran command (exit ${item.exit_code ?? "?"}): ${item.command}`);
         } else if (item.type === "file_change") {
-          progressCounter.value += 1;
-          const target = Array.isArray(item.changes)
-            ? item.changes.map((c) => path.basename(c.path || "")).join(", ")
-            : path.basename(item.path || "");
-          emitProgress(
-            extra,
-            progressCounter.value,
-            `Modified files: ${target}`
-          );
+          const changedPath = item.changes?.[0]?.path ?? item.path;
+          reportProgress("working", changedPath ? `Modified ${path.basename(String(changedPath))}` : "Modified files");
         }
       }
     });
 
-    const jsonlStream = fs.createWriteStream(job.jsonl_log, {
-      flags: "a",
-      mode: 0o600
-    });
-    const stderrLogPath = path.join(JOBS_DIR, `${job.job_id}.stderr.log`);
-    let stderrStream = null;
-    let stderrChunks = [];
-
-    const child = spawnCodexProcess(codexBin, args, { cwd, env });
-    job.pid = child.pid ?? null;
-    saveJobRecord(job);
-    activeJobs.set(job.job_id, { child, job });
-
-    const onAbort = () => {
-      job.status = "cancelled";
-      try {
-        saveJobRecord(job);
-      } catch {
-        // ignore
-      }
-      terminateChild(child);
-    };
-    if (signal) {
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
-
-    if (typeof prompt === "string" && prompt.length > 0) {
-      child.stdin.write(prompt, "utf8");
-    }
-    child.stdin.end();
-
-    child.stdout.on("data", (chunk) => {
-      jsonlStream.write(chunk);
+    function onStdout(chunk) {
+      if (!jsonlStream.destroyed) jsonlStream.write(chunk);
       collector.pushChunk(chunk);
-      if (collector.state.threadId && !job.thread_id) {
-        job.thread_id = collector.state.threadId;
-        saveJobRecord(job);
-      }
-    });
-
-    child.stderr.on("data", (chunk) => {
-      if (!stderrStream) {
-        stderrStream = fs.createWriteStream(stderrLogPath, {
-          flags: "a",
-          mode: 0o600
-        });
-      }
-      stderrStream.write(chunk);
-      const text = chunk.toString("utf8");
-      stderrChunks.push(text);
-      if (stderrChunks.length > 30) {
-        stderrChunks = stderrChunks.slice(-30);
-      }
-    });
-
-    let settled = false;
-    let timer = null;
-
-    const finishAttempt = (status, exitCode, extraError = null) => {
-      if (settled) return;
-      settled = true;
-      if (timer) clearTimeout(timer);
-      if (signal) {
-        signal.removeEventListener("abort", onAbort);
-      }
-      collector.flush();
-      jsonlStream.end();
-      if (stderrStream) stderrStream.end();
-
-      const fileMsg = lastMessageFile ? readTextIfExists(lastMessageFile) : "";
-      const collectedMsg =
-        collector.state.messages.length > 0
-          ? collector.state.messages[collector.state.messages.length - 1]
-          : "";
-      const errs = [...collector.state.errors];
-      if (extraError) errs.push(extraError);
-
-      resolve({
-        status,
-        exit_code: exitCode,
-        thread_id: collector.state.threadId || job.thread_id,
-        worktree_path: collector.state.worktreePath,
-        worktree_branch: collector.state.worktreeBranch,
-        usage: collector.state.usage,
-        files_changed: collector.state.filesChanged,
-        commands_run: collector.state.commands,
-        warnings: collector.state.warnings,
-        errors: errs,
-        messages: collector.state.messages,
-        final_message: fileMsg || collectedMsg || "",
-        stderr_tail: stderrChunks.join("").slice(-3000).trim()
+    }
+    function onStderr(chunk) {
+      stderrStream ??= openLog(path.join(JOBS_DIR, `${job.job_id}.stderr.log`));
+      if (!stderrStream.destroyed) stderrStream.write(chunk);
+      stderrTail = (stderrTail + stderrDecoder.write(chunk)).slice(-3000);
+    }
+    const abort = () => {
+      job.status = "cancelled";
+      persist();
+      stop();
+    };
+    function stop() {
+      terminateChild(child);
+      // A detached descendant can keep inherited stdio handles open.
+      closeTimer ??= setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+        finish(-1);
+      }, killGraceMs + 1000);
+    }
+    const closeLog = (stream) => {
+      if (!stream || stream.closed) return Promise.resolve();
+      return new Promise((done) => {
+        stream.once("close", done);
+        stream.end();
       });
     };
 
-    if (timeoutSec > 0) {
-      timer = setTimeout(() => {
-        terminateChild(child);
-        finishAttempt(
-          "timed_out",
-          -1,
-          `Codex timed out after ${timeoutSec}s.`
-        );
-      }, timeoutSec * 1000);
+    async function finish(code, spawnError) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(closeTimer);
+      signal?.removeEventListener("abort", abort);
+      child.stdout.off("data", onStdout);
+      child.stderr.off("data", onStderr);
+      collector.flush();
+      stderrTail = (stderrTail + stderrDecoder.end()).slice(-3000);
+      await Promise.all([closeLog(jsonlStream), closeLog(stderrStream)]);
+
+      const state = collector.state;
+      const errors = [...state.errors];
+      if (stateError) errors.push(stateError);
+      if (spawnError) errors.push(`Failed to spawn Codex: ${spawnError.message}`);
+      if (stdinError) errors.push(`Writing Codex prompt failed: ${stdinError.message}`);
+      if (timedOut) errors.push(`Codex timed out after ${timeoutSec}s.`);
+      let status = "completed";
+      if (job.status === "cancelled" || signal?.aborted) status = "cancelled";
+      else if (timedOut) status = "timed_out";
+      else if (code !== 0 || state.turnFailed || stateError || spawnError || stdinError) status = "failed";
+      resolve({
+        status, exit_code: code ?? -1, thread_id: state.threadId || job.thread_id,
+        worktree_path: state.worktreePath, worktree_branch: state.worktreeBranch,
+        usage: state.usage, files_changed: state.filesChanged, commands_run: state.commands,
+        warnings: [...state.warnings, ...logWarnings], errors, messages: state.messages,
+        final_message: readTextIfExists(lastMessageFile) || state.messages.at(-1) || "",
+        stderr_tail: stderrTail.trim()
+      });
     }
 
-    child.on("error", (err) => {
-      finishAttempt("failed", -1, `Failed to spawn codex: ${err.message}`);
-    });
-
-    child.on("close", (code) => {
-      if (job.status === "cancelled" || signal?.aborted) {
-        finishAttempt("cancelled", code ?? -1);
-        return;
-      }
-      const failed = code !== 0 || collector.state.turnFailed;
-      finishAttempt(failed ? "failed" : "completed", code ?? 0);
-    });
+    child.once("spawn", () => reportProgress("started", `Codex process started (PID ${child.pid}).`));
+    child.on("error", (err) => { void finish(-1, err); });
+    child.on("close", (code) => { void finish(code); });
+    child.stdin.on("error", (err) => { stdinError = err; });
+    child.stdout.on("data", onStdout);
+    child.stderr.on("data", onStderr);
+    job.pid = child.pid ?? null;
+    activeJobs.set(job.job_id, { child, job });
+    persist();
+    if (timeoutSec > 0) timer = setTimeout(() => { timedOut = true; stop(); }, timeoutSec * 1000);
+    signal?.addEventListener("abort", abort, { once: true });
+    if (signal?.aborted) abort();
+    child.stdin.end(typeof prompt === "string" ? prompt : undefined, "utf8");
   });
 }
 
 async function waitInterruptible(seconds, job, signal) {
   const deadline = Date.now() + seconds * 1000;
   while (Date.now() < deadline) {
-    if (job.status === "cancelled" || signal?.aborted) return false;
+    if (job.status === "cancelled" || signal?.aborted || readJobRecord(job.job_id)?.status === "cancelled") return false;
     await new Promise((r) => setTimeout(r, 500));
   }
   return job.status !== "cancelled" && !signal?.aborted;
 }
 
-export async function executeCodexCommand({
-  subcommand, // "exec" | "resume" | "fork" | "review:..."
-  args,
-  prompt,
-  cwd,
-  env,
-  timeoutSec,
-  maxOutputChars = 6000,
-  meta,
-  tempFilesToCleanup = [],
-  lastMessageFile,
-  schemaFile = null,
-  extra = null
+export async function executeCodexCommand(options) {
+  const cleanups = new Set(options.tempFilesToCleanup || []);
+  try {
+    const meta = { ...options.meta };
+    for (const key of ["approval_policy", "approvals_reviewer", "search", "enable_features", "disable_features"]) {
+      if (options[key] !== undefined) meta[key] = options[key];
+    }
+    const args = prepareExecArgs(options.args, options.subcommand, meta);
+    ensureJobsDirSync(JOBS_DIR);
+    // Migrate paths handed in by older MCP clients. New clients can supply a
+    // path directly under .tmp, and external caller-owned files stay in place.
+    const moved = new Map();
+    for (const file of [options.schemaFile, options.lastMessageFile]) {
+      if (!file || path.dirname(file) !== JOBS_DIR ||
+          !/^(?:schema|last|resume|fork|review)-/.test(path.basename(file))) continue;
+      ensureJobsDirSync(JOBS_TMP_DIR);
+      const target = path.join(JOBS_TMP_DIR, path.basename(file));
+      if (fs.existsSync(file)) fs.renameSync(file, target);
+      moved.set(file, target);
+      cleanups.delete(file);
+      cleanups.add(target);
+    }
+    return await executePreparedCommand({
+      ...options, meta, args: args.map((arg) => moved.get(arg) ?? arg),
+      schemaFile: moved.get(options.schemaFile) ?? options.schemaFile,
+      lastMessageFile: moved.get(options.lastMessageFile) ?? options.lastMessageFile
+    });
+  } finally {
+    for (const file of cleanups) safeUnlink(file);
+  }
+}
+
+async function executePreparedCommand({
+  subcommand, args, prompt, cwd, env, timeoutSec, maxOutputChars = 6000, meta,
+  lastMessageFile, schemaFile = null, extra = null, onProgress
 }) {
-  ensureJobsDirSync(JOBS_DIR);
   const codexBin = await resolveCodexBinary();
   const signal = extra?.signal;
   const jobId = `codex-${Date.now().toString(36)}-${crypto
@@ -668,20 +830,29 @@ export async function executeCodexCommand({
     .toString("hex")}`;
   const jsonlLogPath = path.join(JOBS_DIR, `${jobId}.jsonl`);
 
-  const preWorktrees = meta.worktree ? await listGitWorktrees(cwd) : [];
+  const worktree = meta.worktree || args.includes("--worktree");
+  const preWorktrees = worktree ? await listGitWorktrees(cwd) : [];
+  const childEnv = codexEnv(env, meta.use_api_key);
+  const usesApiKey = Boolean(meta.use_api_key);
+
+  let defaults = {};
+  if (!meta.ignore_user_config && !args.includes("--ignore-user-config")) {
+    try { defaults = readCodexConfigSummary(childEnv.CODEX_HOME).defaults; } catch { /* optional config */ }
+  }
 
   const job = {
     job_id: jobId,
     subcommand,
+    tool: meta.toolName || `codex_${subcommand}`,
     status: "running",
     started_at: nowIso(),
     finished_at: null,
     cwd,
-    model: meta.model || "(codex config default)",
-    effort: meta.effort || "(codex config default)",
-    service_tier: meta.service_tier || "(codex config default)",
+    model: meta.model || defaults.model || "(codex config default)",
+    effort: meta.effort || defaults.model_reasoning_effort || "(codex config default)",
+    service_tier: meta.service_tier || defaults.service_tier || "(codex config default)",
     sandbox: meta.sandbox || null,
-    auth_mode: meta.use_api_key ? "openai-api-key" : "chatgpt-subscription",
+    auth_mode: usesApiKey ? "openai-api-key" : "chatgpt-subscription",
     thread_id: meta.initialThreadId || null,
     parent_thread_id: meta.parentThreadId || null,
     worktree_path: null,
@@ -700,12 +871,11 @@ export async function executeCodexCommand({
     output_file: null,
     stderr_tail: "",
     pid: null,
+    owner_pid: process.pid,
     jsonl_log: jsonlLogPath
   };
 
-  saveJobRecord(job);
-
-  const progressCounter = { value: 0 };
+  const reportProgress = makeProgressReporter(extra, onProgress ?? extra?.onProgress);
   const pauses = [10, 20, 35, 50];
   const maxWaitSec = 180;
   let waitedSec = 0;
@@ -715,131 +885,125 @@ export async function executeCodexCommand({
   const isReview = String(subcommand).startsWith("review");
   const deadlineMs = timeoutSec > 0 ? Date.now() + timeoutSec * 1000 : null;
 
-  let cumulativeUsage = null;
+  const usageByThread = new Map();
   const cumulativeFiles = [];
   const cumulativeCommands = [];
   const cumulativeWarnings = [];
   let attemptRes;
 
-  for (let idx = 0; ; idx++) {
-    if (job.status === "cancelled" || signal?.aborted) {
-      attemptRes = attemptRes || {
-        status: "cancelled",
-        exit_code: -1,
-        thread_id: job.thread_id,
-        worktree_path: null,
-        worktree_branch: null,
-        usage: null,
-        files_changed: [],
-        commands_run: [],
-        warnings: [],
-        errors: [],
-        messages: [],
-        final_message: "",
-        stderr_tail: ""
-      };
-      break;
-    }
+  try {
+    for (let idx = 0; ; idx++) {
+      if (job.status === "cancelled" || signal?.aborted) {
+        attemptRes ??= emptyAttempt(job, "cancelled", "Cancelled before Codex process started.");
+        attemptRes.status = "cancelled";
+        break;
+      }
 
-    const remainingSec = deadlineMs
-      ? Math.max(5, Math.floor((deadlineMs - Date.now()) / 1000))
-      : timeoutSec;
+      const remainingSec = deadlineMs
+        ? Math.max(0.001, (deadlineMs - Date.now()) / 1000)
+        : timeoutSec;
 
-    attemptRes = await runSingleCodexAttempt({
-      codexBin,
-      args: attemptArgs,
-      prompt: attemptPrompt,
-      cwd,
-      env,
-      timeoutSec: remainingSec,
-      job,
-      lastMessageFile,
-      signal,
-      extra,
-      progressCounter
-    });
-
-    if (attemptRes.usage) {
-      cumulativeUsage = accumulateUsage(cumulativeUsage, attemptRes.usage);
-    }
-    cumulativeFiles.push(...(attemptRes.files_changed || []));
-    cumulativeCommands.push(...(attemptRes.commands_run || []));
-    cumulativeWarnings.push(...(attemptRes.warnings || []));
-
-    if (
-      attemptRes.status === "completed" ||
-      attemptRes.status === "cancelled" ||
-      !isTransient429(attemptRes)
-    ) {
-      break;
-    }
-
-    const pause = pauses[Math.min(idx, pauses.length - 1)];
-    if (
-      waitedSec + pause > maxWaitSec ||
-      (deadlineMs && Date.now() + pause * 1000 >= deadlineMs)
-    ) {
-      break;
-    }
-
-    job.retries_429 += 1;
-    saveJobRecord(job);
-    progressCounter.value += 1;
-    await emitProgress(
-      extra,
-      progressCounter.value,
-      `Hit 429 rate limit; waiting ${pause}s before retry #${job.retries_429}...`
-    );
-
-    const ok = await waitInterruptible(pause, job, signal);
-    waitedSec += pause;
-    if (!ok) {
-      attemptRes.status = "cancelled";
-      break;
-    }
-
-    const hadProgress =
-      attemptRes.files_changed.length > 0 ||
-      attemptRes.commands_run.length > 0 ||
-      attemptRes.messages.length > 0;
-    if (attemptRes.thread_id && hadProgress && !isEphemeral && !isReview) {
-      attemptArgs = buildResumeArgsForRetry({
-        threadId: attemptRes.thread_id,
+      attemptRes = await runSingleCodexAttempt({
+        codexBin,
+        args: attemptArgs,
+        prompt: attemptPrompt,
+        cwd,
+        env: childEnv,
+        useApiKey: meta.use_api_key,
+        timeoutSec: remainingSec,
+        job,
         lastMessageFile,
-        schemaFile,
-        meta
+        signal,
+        reportProgress
       });
-      attemptPrompt = "Continue the previous task from where you stopped.";
-    }
-  }
 
-  activeJobs.delete(jobId);
+      if (attemptRes.usage) {
+        // Resuming after a 429 can report the same thread-wide counters again.
+        // Keep each counter's high-water mark, including for a partially failed turn.
+        const id = attemptRes.thread_id || idx;
+        const high = usageByThread.get(id) || {};
+        for (const field of tokenFields) {
+          high[field] = Math.max(high[field] || 0, tokens(attemptRes.usage[field]));
+        }
+        usageByThread.set(id, high);
+      }
+      cumulativeFiles.push(...(attemptRes.files_changed || []));
+      cumulativeCommands.push(...(attemptRes.commands_run || []));
+      cumulativeWarnings.push(...(attemptRes.warnings || []));
 
-  // Detect created worktree if requested
-  if (meta.worktree) {
-    let wtPath = attemptRes.worktree_path;
-    let wtBranch = attemptRes.worktree_branch;
-    if (!wtPath) {
-      const postWorktrees = await listGitWorktrees(cwd);
-      const beforeSet = new Set(preWorktrees.map((w) => w.path));
-      const added = postWorktrees.find((w) => !beforeSet.has(w.path));
-      if (added) {
-        wtPath = added.path;
-        wtBranch = added.branch;
+      if (
+        attemptRes.status !== "failed" ||
+        !isTransient429(attemptRes)
+      ) {
+        break;
+      }
+
+      const pause = pauses[Math.min(idx, pauses.length - 1)];
+      if (
+        waitedSec + pause > maxWaitSec ||
+        (deadlineMs && Date.now() + pause * 1000 >= deadlineMs)
+      ) {
+        break;
+      }
+
+      job.retries_429 += 1;
+      saveJobRecord(job);
+      reportProgress("retry", `Rate limited. Retrying in ${pause}s (retry ${job.retries_429}).`);
+
+      const ok = await waitInterruptible(pause, job, signal);
+      waitedSec += pause;
+      if (!ok) {
+        attemptRes.status = "cancelled";
+        break;
+      }
+
+      const hadProgress =
+        attemptRes.files_changed.length > 0 ||
+        attemptRes.commands_run.length > 0 ||
+        attemptRes.messages.length > 0 || attemptRes.usage || worktree;
+      if (attemptRes.thread_id && hadProgress && !isEphemeral && !isReview) {
+        attemptArgs = buildResumeArgsForRetry({
+          threadId: attemptRes.thread_id,
+          lastMessageFile,
+          schemaFile,
+          meta
+        });
+        attemptPrompt = "Continue the previous task from where you stopped.";
       }
     }
-    job.worktree_path = wtPath || null;
-    job.worktree_branch = wtBranch || null;
+  } finally {
+    activeJobs.delete(jobId);
+  }
+
+  // The set difference alone cannot identify the owner of a concurrently
+  // created worktree. Only accept the CLI event or this exact rollout's cwd.
+  const needSession = (worktree && !job.worktree_path) || !meta.model || !meta.effort || !meta.service_tier;
+  if (needSession && !isEphemeral && job.thread_id) {
+    const sessions = await listLocalCodexSessions({
+      limit: Infinity, sinceMs: Date.parse(job.started_at) - 1000, codexHome: childEnv.CODEX_HOME
+    });
+    const session = sessions.find((row) => row.thread_id === job.thread_id);
+    if (!meta.model && session?.model) job.model = session.model;
+    if (!meta.effort && session?.effort) job.effort = session.effort;
+    if (!meta.service_tier && session?.service_tier) job.service_tier = session.service_tier;
+    const recordedCwd = session?.cwd;
+    if (worktree && !job.worktree_path && recordedCwd && !preWorktrees.some((w) => w.path === recordedCwd)) {
+      const match = (await listGitWorktrees(cwd)).find((w) => w.path === recordedCwd);
+      if (match) {
+        job.worktree_path = match.path;
+        job.worktree_branch = match.branch;
+      }
+    }
   }
 
   job.status =
-    job.status === "cancelled" || signal?.aborted
+    job.status === "cancelled" || signal?.aborted || readJobRecord(jobId)?.status === "cancelled"
       ? "cancelled"
       : attemptRes.status;
   job.finished_at = nowIso();
   job.exit_code = attemptRes.exit_code;
   job.thread_id = attemptRes.thread_id || job.thread_id;
-  job.usage = cumulativeUsage;
+  job.usage = [...usageByThread.values()].reduce(accumulateUsage, null);
   job.files_changed = deduplicateList(cumulativeFiles);
   job.commands_run = cumulativeCommands;
   job.warnings = deduplicateList(cumulativeWarnings);
@@ -859,8 +1023,11 @@ export async function executeCodexCommand({
   saveJobRecord(job);
 
   await appendUsageRecord({
-    tool: meta.toolName || `codex_${subcommand}`,
-    pool: meta.use_api_key ? "openai_platform_api" : "chatgpt_subscription",
+    job_id: job.job_id,
+    thread_id: job.thread_id,
+    ts: job.finished_at,
+    tool: job.tool,
+    pool: usesApiKey ? "openai_platform_api" : "chatgpt_subscription",
     model: job.model,
     service_tier: job.service_tier,
     status: job.status,
@@ -871,9 +1038,7 @@ export async function executeCodexCommand({
     reasoning_output_tokens: job.usage?.reasoning_output_tokens || 0
   });
 
-  for (const tmp of tempFilesToCleanup) {
-    safeUnlink(tmp);
-  }
+  reportProgress("finished", `Codex job ${job.status}.`);
 
   // Periodic non-blocking retention cleanup
   completedSincePrune += 1;

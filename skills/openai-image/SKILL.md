@@ -10,13 +10,13 @@ description: >-
 
 # OpenAI GPT-Image Generation & Editing
 
-Use `openai_image_generate` and `openai_image_edit` from the `openai-suite` MCP server to create and edit visual assets using your OpenAI Platform API credits (`OPENAI_API_KEY`). Generated assets automatically render in the inline Asset Preview UI (with light/dark/checkerboard backdrop toggles).
+Use `openai_image_generate` and `openai_image_edit` from the `openai-suite_api` MCP server to create and edit visual assets using your OpenAI Platform API credits (`OPENAI_API_KEY`). Generated assets automatically render in the inline Asset Preview UI (with light/dark/checkerboard backdrop toggles).
 
 ## Model Selection
 
 - **`gpt-image-2.6-sunburst`** *(default, alias `"sunburst"`)* — highest visual fidelity, precise typography/UI details, complex editing, transparent PNG/WEBP, and SVG/GIF support.
 - **`gpt-image-2.6-flare`** *(alias `"flare"`)* — fast iteration for drafts, variations, and concept exploration.
-- **`gpt-image-1.5`** — fallback if a specific project requires 1.5 behavior.
+- **`gpt-image-1`** — alternate model where available.
 
 ## Workflow
 

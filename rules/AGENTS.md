@@ -1,5 +1,6 @@
 # OpenAI & Codex Suite
-
-- **Billing:** `codex_*` (`use_api_key: false`) = ChatGPT subscription (`codex login`: Plus / Pro 100 / Pro 200 / Pro 500); `openai_*` = OpenAI Platform API (`OPENAI_API_KEY`).
-- **Quota & Context:** Use `service_tier="default"` in parallel `/swarm`, `"fast"` selectively for reviews/fixes (conserve on Plus / Pro 100), `"ultrafast"` only for urgent fixes; prefer `lightweight: true` (or `ignore_user_config: true` for isolated minimal runs).
-- **Turns:** Pass explicit `cwd`, reuse `thread_id` via `codex_resume`, or branch warm context via `codex_fork`. Long tools run natively in background with MCP cancellation & progress support.
+- `openai-suite_codex` uses the local Codex CLI and ChatGPT subscription; `openai-suite_api` uses the optional OpenAI Platform API.
+- Delegate Codex/OpenAI work using `invoke_subagent(TypeName="codex-worker", Model="flash_lite")`; always specify the model to conserve main-model quota.
+- Skip redundant `codex_status` and `codex_job_status` calls; background tools report completion.
+- `codex_review` defaults to `service_tier: "fast"`; `ultrafast` asks for confirmation unless opted out via `OPENAI_SUITE_ALLOW_ULTRAFAST=1` or `PLUGIN_DATA/guardrails.json`.
+- Pass the requested `cwd`; reuse `thread_id` with `codex_resume`, or branch context with `codex_fork`.

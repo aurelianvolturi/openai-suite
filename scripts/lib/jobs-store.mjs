@@ -2,16 +2,43 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 
 import {
+  ASSETS_MANIFEST_PATH,
   JOB_RETENTION_DAYS,
   JOBS_DIR,
+  JOBS_TMP_DIR,
   MAX_JOBS_RETAINED,
-  PLUGIN_DATA_DIR,
   USAGE_LEDGER_PATH,
   VALID_JOB_ID_RE
 } from "./constants.mjs";
-import { ensurePrivateDir } from "./config.mjs";
+import { ensurePrivateDir, ensurePrivateDirSync } from "./config.mjs";
+import { getLocalSessionUsageSummary, listLocalCodexSessions, readSessionTail } from "./codex-sessions.mjs";
+import { estimateTokenCostUsd } from "./pricing.mjs";
+
+const TOKEN_FIELDS = [
+  "input_tokens", "cached_input_tokens", "cache_write_input_tokens",
+  "output_tokens", "reasoning_output_tokens"
+];
+const DAY_MS = 86_400_000;
+const isRecord = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+const newCounts = () => Object.create(null);
+
+function quantity(value) {
+  if (typeof value !== "number" && typeof value !== "string") return 0;
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, n)) : 0;
+}
+
+function pageSize(value) {
+  return value === Infinity ? Infinity : Math.floor(quantity(value));
+}
+
+function timestamp(value) {
+  if (typeof value === "number") return new Date(value).getTime();
+  return typeof value === "string" ? Date.parse(value) : NaN;
+}
 
 export function nowIso() {
   return new Date().toISOString();
@@ -22,44 +49,39 @@ export function isValidJobId(jobId) {
 }
 
 export function assertValidJobId(jobId) {
-  if (!isValidJobId(jobId)) {
-    throw new Error(`Invalid job_id format: ${String(jobId)}`);
-  }
+  if (!isValidJobId(jobId)) throw new Error(`Invalid job_id format: ${String(jobId)}`);
   return jobId;
 }
 
 export function ensureJobsDirSync(dirPath = JOBS_DIR) {
-  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
-  try {
-    fs.chmodSync(dirPath, 0o700);
-  } catch {
-    // ignore on platforms without POSIX chmod
-  }
+  ensurePrivateDirSync(dirPath);
+  if (dirPath === JOBS_DIR) ensurePrivateDirSync(JOBS_TMP_DIR);
 }
 
 export function atomicWriteFileSync(filePath, content) {
   const dir = path.dirname(filePath);
-  ensureJobsDirSync(dir);
-  const tmpPath = path.join(
-    dir,
-    `.tmp-${process.pid}-${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`
-  );
-  fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600 });
-  fs.renameSync(tmpPath, filePath);
+  const tmpDir = dir === JOBS_DIR ? JOBS_TMP_DIR : dir;
+  ensurePrivateDirSync(tmpDir);
+  const tmpPath = path.join(tmpDir, `.tmp-${process.pid}-${crypto.randomUUID()}`);
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    fs.renameSync(tmpPath, filePath);
+  } finally {
+    fs.rmSync(tmpPath, { force: true });
+  }
 }
 
 export function saveJobRecord(job, jobsDir = JOBS_DIR) {
   assertValidJobId(job.job_id);
-  const file = path.join(jobsDir, `${job.job_id}.json`);
-  atomicWriteFileSync(file, JSON.stringify(job, null, 2));
+  atomicWriteFileSync(path.join(jobsDir, `${job.job_id}.json`), JSON.stringify(job, null, 2));
 }
 
 export function saveOutputArtifact(prefixOrJobId, text, jobsDir = JOBS_DIR) {
   if (!text) return null;
   const safeName = String(prefixOrJobId).replace(/[^a-zA-Z0-9_-]/g, "_");
+  const dir = /^(?:schema|last|resume|fork|review)-/.test(safeName) ? path.join(jobsDir, ".tmp") : jobsDir;
   try {
-    ensureJobsDirSync(jobsDir);
-    const file = path.join(jobsDir, `${safeName}.output.md`);
+    const file = path.join(dir, `${safeName}.output.md`);
     atomicWriteFileSync(file, text);
     return file;
   } catch {
@@ -70,9 +92,11 @@ export function saveOutputArtifact(prefixOrJobId, text, jobsDir = JOBS_DIR) {
 export function readJobRecord(jobId, jobsDir = JOBS_DIR) {
   if (!isValidJobId(jobId)) return null;
   const file = path.join(jobsDir, `${jobId}.json`);
-  if (!fs.existsSync(file)) return null;
   try {
-    return JSON.parse(fs.readFileSync(file, "utf8"));
+    ensurePrivateDirSync(jobsDir);
+    if (!fs.lstatSync(file).isFile()) return null;
+    const job = JSON.parse(fs.readFileSync(file, "utf8"));
+    return isRecord(job) && job.job_id === jobId ? job : null;
   } catch {
     return null;
   }
@@ -88,84 +112,56 @@ export function isProcessAlive(pid) {
   }
 }
 
-export async function reconcileStaleJobs(activeJobIds = new Set(), jobsDir = JOBS_DIR) {
-  await ensurePrivateDir(jobsDir);
-  let files;
-  try {
-    files = (await fsp.readdir(jobsDir)).filter((f) => f.endsWith(".json"));
-  } catch {
-    return 0;
-  }
+function jobProcessAlive(job) {
+  // The runner owns the job during 429 backoff, between child processes.
+  return isProcessAlive(job.pid) || isProcessAlive(job.owner_pid);
+}
 
-  let reconciled = 0;
-  for (const file of files) {
-    const full = path.join(jobsDir, file);
+async function scanJobRecords(jobsDir) {
+  await ensurePrivateDir(jobsDir);
+  let entries;
+  try {
+    entries = await fsp.readdir(jobsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const result = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || !entry.name.startsWith("codex-") || !entry.name.endsWith(".json")) continue;
+    const id = entry.name.slice(0, -5);
+    if (!isValidJobId(id)) continue;
+    const file = path.join(jobsDir, entry.name);
     try {
-      const rec = JSON.parse(await fsp.readFile(full, "utf8"));
-      if (
-        rec &&
-        rec.status === "running" &&
-        !activeJobIds.has(rec.job_id) &&
-        !isProcessAlive(rec.pid)
-      ) {
-        rec.status = "interrupted";
-        rec.finished_at = rec.finished_at || nowIso();
-        rec.errors = [
-          ...(Array.isArray(rec.errors) ? rec.errors : []),
-          "Process exited unexpectedly or MCP server restarted before completion."
-        ];
-        saveJobRecord(rec, jobsDir);
-        reconciled += 1;
-      }
+      const job = JSON.parse(await fsp.readFile(file, "utf8"));
+      if (isRecord(job) && job.job_id === id) result.push(job);
     } catch {
-      // skip corrupt record
+      // Ignore incomplete or concurrently removed records.
     }
+  }
+  return result;
+}
+
+export async function reconcileStaleJobs(activeJobIds = new Set(), jobsDir = JOBS_DIR) {
+  let reconciled = 0;
+  for (const job of await scanJobRecords(jobsDir)) {
+    if (job.status !== "running" || activeJobIds.has(job.job_id) || jobProcessAlive(job)) continue;
+    // The writer may have published its terminal record during the directory scan.
+    const current = readJobRecord(job.job_id, jobsDir);
+    if (current?.status !== "running" || jobProcessAlive(current)) continue;
+    current.status = "interrupted";
+    current.finished_at ||= nowIso();
+    current.errors = [...(Array.isArray(current.errors) ? current.errors : []),
+      "Process exited unexpectedly or MCP server restarted before completion."];
+    saveJobRecord(current, jobsDir);
+    reconciled++;
   }
   return reconciled;
 }
 
 export async function listJobRecords(limit = 20, jobsDir = JOBS_DIR) {
-  await ensurePrivateDir(jobsDir);
-  let entries;
-  try {
-    entries = (await fsp.readdir(jobsDir)).filter(
-      (f) => f.endsWith(".json") && !f.startsWith(".tmp-")
-    );
-  } catch {
-    return [];
-  }
-
-  // Sort by mtime desc first so we don't parse hundreds of stale files
-  const withStats = await Promise.all(
-    entries.map(async (name) => {
-      const full = path.join(jobsDir, name);
-      try {
-        const st = await fsp.stat(full);
-        return { name, full, mtimeMs: st.mtimeMs };
-      } catch {
-        return null;
-      }
-    })
-  );
-
-  const sorted = withStats
-    .filter(Boolean)
-    .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    .slice(0, Math.max(limit * 2, 40));
-
-  const records = [];
-  for (const item of sorted) {
-    try {
-      const rec = JSON.parse(await fsp.readFile(item.full, "utf8"));
-      records.push(rec);
-    } catch {
-      // skip corrupt record
-    }
-  }
-  records.sort((a, b) =>
-    String(b.started_at || "").localeCompare(String(a.started_at || ""))
-  );
-  return records.slice(0, limit);
+  const jobs = await scanJobRecords(jobsDir);
+  jobs.sort((a, b) => String(b.started_at || "").localeCompare(String(a.started_at || "")));
+  return jobs.slice(0, pageSize(limit));
 }
 
 export async function pruneJobArtifacts({
@@ -174,187 +170,502 @@ export async function pruneJobArtifacts({
   retentionDays = JOB_RETENTION_DAYS,
   activeJobIds = new Set()
 } = {}) {
-  await ensurePrivateDir(jobsDir);
-  let allFiles;
-  try {
-    allFiles = await fsp.readdir(jobsDir);
-  } catch {
-    return { removed_jobs: 0, removed_files: 0 };
-  }
-
-  const cutoffMs = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
-  const jsonFiles = allFiles.filter(
-    (f) => f.endsWith(".json") && !f.startsWith(".tmp-")
-  );
-  const jobMeta = [];
-  for (const f of jsonFiles) {
-    const jobId = f.slice(0, -5);
-    const full = path.join(jobsDir, f);
+  const cutoffMs = Date.now() - retentionDays * DAY_MS;
+  const records = [];
+  for (const job of await scanJobRecords(jobsDir)) {
     try {
-      const st = await fsp.stat(full);
-      jobMeta.push({ jobId, mtimeMs: st.mtimeMs });
+      const stat = await fsp.lstat(path.join(jobsDir, `${job.job_id}.json`));
+      if (stat.isFile()) records.push({ job, mtimeMs: stat.mtimeMs });
     } catch {
-      // ignore
+      // Another pruning process removed this record.
     }
   }
-  jobMeta.sort((a, b) => b.mtimeMs - a.mtimeMs);
-
-  const idsToRemove = new Set();
-  for (let i = 0; i < jobMeta.length; i++) {
-    const item = jobMeta[i];
-    if (activeJobIds.has(item.jobId)) continue;
-    if (i >= maxJobs || item.mtimeMs < cutoffMs) {
-      idsToRemove.add(item.jobId);
-    }
-  }
-
+  records.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  let removedJobs = 0;
   let removedFiles = 0;
-  for (const jobId of idsToRemove) {
+  for (const [index, { job, mtimeMs }] of records.entries()) {
+    if (index < maxJobs && mtimeMs >= cutoffMs) continue;
+    if (activeJobIds.has(job.job_id) || (job.status === "running" && jobProcessAlive(job))) continue;
     for (const suffix of [".json", ".jsonl", ".stderr.log", ".output.md"]) {
-      const target = path.join(jobsDir, `${jobId}${suffix}`);
       try {
-        await fsp.unlink(target);
-        removedFiles += 1;
+        await fsp.unlink(path.join(jobsDir, `${job.job_id}${suffix}`));
+        removedFiles++;
+        if (suffix === ".json") removedJobs++;
       } catch {
-        // file may not exist
+        // Artifacts are optional.
       }
     }
   }
 
-  // Clean up orphan temp/review output files older than retentionDays
-  for (const f of allFiles) {
-    if (
-      f.startsWith(".tmp-") ||
-      f.startsWith("review-twopass-") ||
-      f.startsWith("resp-")
-    ) {
-      const target = path.join(jobsDir, f);
-      try {
-        const st = await fsp.stat(target);
-        if (st.mtimeMs < cutoffMs) {
-          await fsp.unlink(target);
-          removedFiles += 1;
-        }
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  return { removed_jobs: idsToRemove.size, removed_files: removedFiles };
-}
-
-export async function appendUsageRecord(entry, ledgerPath = USAGE_LEDGER_PATH) {
-  try {
-    await ensurePrivateDir(path.dirname(ledgerPath || PLUGIN_DATA_DIR));
-    const record = {
-      ts: nowIso(),
-      ...entry
-    };
-    await fsp.appendFile(ledgerPath, `${JSON.stringify(record)}\n`, {
-      encoding: "utf8",
-      mode: 0o600
-    });
-  } catch {
-    // non-fatal telemetry write
-  }
-}
-
-export async function summarizeUsage({
-  period = "30d",
-  ledgerPath = USAGE_LEDGER_PATH
-} = {}) {
-  const now = Date.now();
-  let sinceMs = 0;
-  if (period === "today") {
-    const d = new Date();
-    d.setUTCHours(0, 0, 0, 0);
-    sinceMs = d.getTime();
-  } else if (period === "7d") {
-    sinceMs = now - 7 * 24 * 60 * 60 * 1000;
-  } else if (period === "30d") {
-    sinceMs = now - 30 * 24 * 60 * 60 * 1000;
-  }
-
-  const summary = {
-    period,
-    total_calls: 0,
-    pools: {
-      chatgpt_subscription: {
-        calls: 0,
-        input_tokens: 0,
-        cached_input_tokens: 0,
-        cache_write_input_tokens: 0,
-        output_tokens: 0,
-        reasoning_output_tokens: 0,
-        by_tier: {},
-        by_model: {}
-      },
-      openai_platform_api: {
-        calls: 0,
-        input_tokens: 0,
-        cached_input_tokens: 0,
-        output_tokens: 0,
-        reasoning_output_tokens: 0,
-        images_generated: 0,
-        audio_calls: 0,
-        by_tier: {},
-        by_model: {}
-      }
-    },
-    by_tool: {}
-  };
-
-  let raw;
-  try {
-    raw = await fsp.readFile(ledgerPath, "utf8");
-  } catch {
-    return summary;
-  }
-
-  const lines = raw.split(/\r?\n/);
-  for (const line of lines) {
-    if (!line.trim()) continue;
-    let rec;
+  for (const dir of [jobsDir, path.join(jobsDir, ".tmp")]) {
+    let entries;
     try {
-      rec = JSON.parse(line);
+      if (!(await fsp.lstat(dir)).isDirectory()) continue;
+      entries = await fsp.readdir(dir, { withFileTypes: true });
     } catch {
       continue;
     }
-    const tsMs = Date.parse(rec.ts || "");
-    if (sinceMs > 0 && Number.isFinite(tsMs) && tsMs < sinceMs) continue;
-
-    summary.total_calls += 1;
-    const poolKey =
-      rec.pool === "openai_platform_api"
-        ? "openai_platform_api"
-        : "chatgpt_subscription";
-    const pool = summary.pools[poolKey];
-    pool.calls += 1;
-    pool.input_tokens += Number(rec.input_tokens || 0);
-    pool.cached_input_tokens += Number(rec.cached_input_tokens || 0);
-    if (poolKey === "chatgpt_subscription") {
-      pool.cache_write_input_tokens += Number(
-        rec.cache_write_input_tokens || 0
-      );
-    } else {
-      pool.images_generated += Number(rec.images_generated || 0);
-      if (rec.tool && String(rec.tool).startsWith("openai_audio_")) {
-        pool.audio_calls += 1;
+    for (const { name } of entries.filter((entry) => entry.isFile())) {
+      const legacyOutput = /^(?:resp[-_]|review-twopass-).+\.output\.md$/.test(name);
+      const temporary = dir !== jobsDir && /^(?:schema|last|resume|fork|review)-/.test(name);
+      if (!name.startsWith(".tmp-") && !legacyOutput && !temporary) continue;
+      const file = path.join(dir, name);
+      try {
+        if ((await fsp.lstat(file)).mtimeMs < cutoffMs) {
+          await fsp.unlink(file);
+          removedFiles++;
+        }
+      } catch {
+        // Already removed.
       }
     }
-    pool.output_tokens += Number(rec.output_tokens || 0);
-    pool.reasoning_output_tokens += Number(rec.reasoning_output_tokens || 0);
-
-    const tier = rec.service_tier || "default";
-    pool.by_tier[tier] = (pool.by_tier[tier] || 0) + 1;
-
-    const model = rec.model || "unknown";
-    pool.by_model[model] = (pool.by_model[model] || 0) + 1;
-
-    const tool = rec.tool || "unknown";
-    summary.by_tool[tool] = (summary.by_tool[tool] || 0) + 1;
   }
+  return { removed_jobs: removedJobs, removed_files: removedFiles };
+}
 
+// Publish a nonempty lock directory by rename. Only its unique owner marker can
+// release it. Concurrent recoveries cannot unlink a successor's owner marker.
+async function withStoreLock(file, operation) {
+  await ensurePrivateDir(path.dirname(file));
+  const lock = `${file}.lock`;
+  const owner = `${process.pid}-${crypto.randomUUID()}`;
+  const staging = `${lock}-${owner}`;
+  await fsp.mkdir(staging, { mode: 0o700 });
+  let acquired = false;
+  try {
+    await fsp.writeFile(path.join(staging, owner), "", { flag: "wx", mode: 0o600 });
+    const deadline = Date.now() + 30_000;
+    while (!acquired) {
+      try {
+        await fsp.rename(staging, lock);
+        acquired = true;
+      } catch (err) {
+        if (!["EEXIST", "ENOTEMPTY", "EPERM", "EACCES"].includes(err.code)) throw err;
+        let markers;
+        try {
+          markers = await fsp.readdir(lock);
+        } catch (readError) {
+          if (readError.code === "ENOENT") continue;
+          throw readError;
+        }
+        const marker = markers.length === 1 && /^(\d+)-[\da-f-]+$/.exec(markers[0]);
+        const abandoned = marker && !isProcessAlive(Number(marker[1]));
+        if (abandoned) await fsp.rm(path.join(lock, markers[0]), { force: true });
+        if (!markers.length || abandoned) await fsp.rmdir(lock).catch(() => {});
+        if (Date.now() >= deadline) throw new Error(`Timed out acquiring ${path.basename(lock)}`);
+        await sleep(20 + Math.random() * 40);
+      }
+    }
+    return await operation();
+  } finally {
+    if (acquired) {
+      await fsp.unlink(path.join(lock, owner));
+      // A waiting process can replace the empty lock during this interval.
+      await fsp.rmdir(lock).catch((err) => {
+        if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(err.code)) throw err;
+      });
+    } else {
+      await fsp.rm(staging, { recursive: true, force: true });
+    }
+  }
+}
+
+async function readOptional(file) {
+  try {
+    return await fsp.readFile(file, "utf8");
+  } catch (err) {
+    if (err.code !== "ENOENT") throw err;
+    return "";
+  }
+}
+
+function parseLedger(raw) {
+  const lines = raw.split(/\r?\n/);
+  if (lines.at(-1) === "") lines.pop();
+  return lines.map((line) => {
+    try {
+      const rec = JSON.parse(line);
+      if (isRecord(rec)) return { line, rec };
+    } catch {
+      // Keep damaged lines intact if a migration rewrites the ledger.
+    }
+    return { line, rec: null };
+  });
+}
+
+function rowForEntry(entry) {
+  const rec = { ...entry };
+  if (!Object.hasOwn(rec, "ts")) rec.ts = nowIso();
+  rec.job_id = typeof rec.job_id === "string" ? rec.job_id : null;
+  rec.thread_id = typeof rec.thread_id === "string" ? rec.thread_id : null;
+  for (const key of TOKEN_FIELDS) rec[key] = quantity(rec[key]);
+  for (const key of ["images_generated", "audio_seconds", "tts_characters"]) {
+    if (key in rec) rec[key] = quantity(rec[key]);
+  }
+  return { rec, dirty: true };
+}
+
+function priceRecord(rec) {
+  const { estimated_usd, cache_savings_usd } = estimateTokenCostUsd(rec);
+  rec.estimated_usd = estimated_usd;
+  rec.cache_savings_usd = cache_savings_usd;
+}
+
+function priceThreadRows(rows, affectedThreads) {
+  const threads = new Map();
+  for (const row of rows) {
+    if (!affectedThreads.has(row.rec?.thread_id)) continue;
+    const id = row.rec.thread_id;
+    if (!threads.has(id)) threads.set(id, []);
+    threads.get(id).push(row);
+  }
+  for (const thread of threads.values()) {
+    // Completions can be backfilled or reported by another MCP process out of order.
+    thread.sort((a, b) => (timestamp(a.rec.ts) || 0) - (timestamp(b.rec.ts) || 0));
+    const high = Object.create(null);
+    for (const row of thread) {
+      const rec = row.rec;
+      const raw = rec.cumulative_usage || rec;
+      const cumulative = {};
+      let changed = !rec.cumulative_usage;
+      for (const key of TOKEN_FIELDS) {
+        const previous = high[key] || 0;
+        cumulative[key] = quantity(raw[key]);
+        const delta = Math.max(0, cumulative[key] - previous);
+        if (rec[key] !== delta) changed = true;
+        rec[key] = delta;
+        high[key] = Math.max(previous, cumulative[key]);
+      }
+      if (changed || row.dirty) {
+        rec.cumulative_usage = cumulative;
+        priceRecord(rec);
+        row.dirty = true;
+      }
+    }
+  }
+}
+
+function toolForJob(job) {
+  if (typeof job.tool === "string" && job.tool) return job.tool;
+  if (job.subcommand === "resume" || job.subcommand === "fork") return `codex_${job.subcommand}`;
+  if (String(job.subcommand).startsWith("review")) return "codex_review";
+  return "codex_run";
+}
+
+function entryForJob(job) {
+  return {
+    ...job.usage, ts: job.finished_at || job.started_at || null,
+    job_id: job.job_id, thread_id: job.thread_id || null,
+    tool: toolForJob(job), model: job.model, service_tier: job.service_tier,
+    status: job.status,
+    pool: /api[-_]key/i.test(job.auth_mode) ? "openai_platform_api" : "chatgpt_subscription"
+  };
+}
+
+// v2.0 recorded the same counters but omitted both IDs. Match a single unused
+// row from the completion window before inserting another charge for that job.
+function matchLegacyRow(rows, entry) {
+  const finished = timestamp(entry.ts);
+  if (!Number.isFinite(finished)) return null;
+  let match = null;
+  let nearest = 5_000;
+  for (const row of rows) {
+    const rec = row.rec;
+    if (!rec || rec.job_id || rec.thread_id || rec.model !== entry.model ||
+        rec.pool !== entry.pool || rec.tool !== entry.tool || rec.status !== entry.status ||
+        rec.service_tier !== entry.service_tier) continue;
+    if (TOKEN_FIELDS.some((key) => quantity(rec[key]) !== quantity(entry[key]))) continue;
+    const distance = Math.abs(timestamp(rec.ts) - finished);
+    if (distance <= nearest) {
+      nearest = distance;
+      match = row;
+    }
+  }
+  return match;
+}
+
+async function storeEntries(entries, ledgerPath, migrate = false) {
+  if (!entries.length) return 0;
+  return withStoreLock(ledgerPath, async () => {
+    const raw = await readOptional(ledgerPath);
+    const rows = parseLedger(raw);
+    const oldLength = rows.length;
+    const knownJobs = new Map(rows.filter(({ rec }) => rec?.job_id).map((row) => [row.rec.job_id, row]));
+    const affectedThreads = new Set();
+    let added = 0;
+    for (const entry of entries) {
+      const existing = knownJobs.get(entry.job_id);
+      if (existing) {
+        // Some earlier ledgers recorded the job ID but omitted the thread or
+        // its cumulative counters. The job still establishes the resume baseline.
+        if (migrate && entry.thread_id && !existing.rec.cumulative_usage) {
+          existing.rec.thread_id ||= entry.thread_id;
+          for (const key of ["pool", "model", "service_tier", "tool", "status"]) {
+            existing.rec[key] ??= entry[key];
+          }
+          existing.rec.cumulative_usage = Object.fromEntries(TOKEN_FIELDS.map((key) =>
+            [key, quantity(entry[key] ?? existing.rec[key])]));
+          existing.dirty = true;
+          affectedThreads.add(existing.rec.thread_id);
+        }
+        continue;
+      }
+      let row = migrate && matchLegacyRow(rows, entry);
+      if (row) {
+        row.rec.job_id = entry.job_id;
+        row.rec.thread_id = entry.thread_id;
+        row.dirty = true;
+      } else {
+        row = rowForEntry(entry);
+        rows.push(row);
+        added++;
+      }
+      if (entry.job_id) knownJobs.set(entry.job_id, row);
+      if (entry.thread_id) affectedThreads.add(entry.thread_id);
+      else priceRecord(row.rec);
+    }
+    priceThreadRows(rows, affectedThreads);
+    if (rows.slice(0, oldLength).some((row) => row.dirty)) {
+      const data = rows.map((row) => row.dirty ? JSON.stringify(row.rec) : row.line).join("\n");
+      atomicWriteFileSync(ledgerPath, data + "\n");
+    } else if (added) {
+      const separator = raw && !raw.endsWith("\n") ? "\n" : "";
+      const data = rows.slice(oldLength).map(({ rec }) => JSON.stringify(rec)).join("\n");
+      await fsp.appendFile(ledgerPath, separator + data + "\n", { encoding: "utf8", mode: 0o600 });
+    }
+    return added;
+  });
+}
+
+export async function appendUsageRecord(entry, ledgerPath = USAGE_LEDGER_PATH) {
+  if (!isRecord(entry)) return;
+  try {
+    await storeEntries([entry], ledgerPath);
+  } catch {
+    // Usage telemetry does not invalidate a successful job. Backfill can recover it.
+  }
+}
+
+export async function backfillUsageFromLegacyJobs({
+  ledgerPath = USAGE_LEDGER_PATH,
+  jobsDir = path.join(path.dirname(ledgerPath), "jobs")
+} = {}) {
+  const entries = (await scanJobRecords(jobsDir))
+    // Cancellation is persisted immediately, before the child closes and its
+    // final counters are available. Let the live runner publish those counters.
+    .filter((job) => job.status !== "running" && !(job.exit_code === null && jobProcessAlive(job)))
+    .map(entryForJob)
+    .sort((a, b) => (timestamp(a.ts) || 0) - (timestamp(b.ts) || 0));
+  return storeEntries(entries, ledgerPath, true);
+}
+
+function liveStatus(job, activeJobIds) {
+  if (job.status === "cancelled") return "cancelled";
+  if (activeJobIds.has(job.job_id)) return "running";
+  if (job.status === "running" && !jobProcessAlive(job)) return "interrupted";
+  return job.status;
+}
+
+function byActivity(a, b) {
+  const running = Number(b.status === "running") - Number(a.status === "running");
+  if (running) return running;
+  const time = (job) => timestamp(job.updated_at || job.finished_at || job.started_at) || 0;
+  return time(b) - time(a);
+}
+
+export async function listUnifiedCodexJobs({
+  limit = 30, offset = 0, includeLocalSessions = true, activeJobIds = new Set(), codexHome
+} = {}) {
+  const [records, local] = await Promise.all([
+    listJobRecords(Infinity),
+    includeLocalSessions ? listLocalCodexSessions({ limit: Infinity, codexHome }) : []
+  ]);
+  const mcp = records.map((job) => {
+    const costs = estimateTokenCostUsd({ ...job.usage, model: job.model });
+    return { ...job, source: "mcp", status: liveStatus(job, activeJobIds),
+      estimated_api_usd: costs.estimated_usd, cache_savings_usd: costs.cache_savings_usd };
+  });
+  const indexByThread = new Map();
+  const jobs = [];
+  // Keep the MCP job and its log unless a subsequent local turn is now active.
+  for (const job of [...mcp.sort(byActivity), ...local]) {
+    if (job.thread_id && indexByThread.has(job.thread_id)) {
+      const index = indexByThread.get(job.thread_id);
+      const previous = jobs[index];
+      if (job.source === "codex-cli" && job.status === "running" &&
+          previous.status !== "running" && previous.status !== "cancelled" &&
+          timestamp(job.active_turn_started_at) > timestamp(previous.finished_at)) {
+        jobs[index] = job;
+      }
+      continue;
+    }
+    if (job.thread_id) indexByThread.set(job.thread_id, jobs.length);
+    jobs.push(job);
+  }
+  jobs.sort(byActivity);
+  const start = pageSize(offset);
+  const mcpCount = jobs.filter((job) => job.source === "mcp").length;
+  return {
+    jobs: jobs.slice(start, start + pageSize(limit)), total_count: jobs.length,
+    running_count: jobs.filter((job) => job.status === "running").length,
+    mcp_count: mcpCount, local_cli_count: jobs.length - mcpCount
+  };
+}
+
+function periodStart(period) {
+  if (period === "today") return new Date().setUTCHours(0, 0, 0, 0);
+  if (period === "7d") return Date.now() - 7 * DAY_MS;
+  if (period === "30d") return Date.now() - 30 * DAY_MS;
+  return null;
+}
+
+function emptyPool() {
+  return { calls: 0, input_tokens: 0, cached_input_tokens: 0, cache_write_input_tokens: 0,
+    output_tokens: 0, reasoning_output_tokens: 0, cache_savings_usd: 0,
+    by_tier: newCounts(), by_model: newCounts() };
+}
+
+function addToSummary(summary, modelsByPool, rec) {
+  const api = rec.pool === "openai_platform_api";
+  const poolName = api ? "openai_platform_api" : "chatgpt_subscription";
+  const pool = summary.pools[poolName];
+  const model = typeof rec.model === "string" && rec.model || "unknown";
+  const tier = typeof rec.service_tier === "string" && rec.service_tier || "default";
+  const tool = typeof rec.tool === "string" && rec.tool || "unknown";
+  const estimate = rec.estimated_usd == null || rec.cache_savings_usd == null
+    ? estimateTokenCostUsd(rec) : {};
+  const usd = quantity(rec.estimated_usd ?? estimate.estimated_usd);
+  const savings = quantity(rec.cache_savings_usd ?? estimate.cache_savings_usd);
+  summary.total_calls++;
+  pool.calls++;
+  for (const field of TOKEN_FIELDS) pool[field] += quantity(rec[field]);
+  if (api) {
+    pool.estimated_usd += usd;
+    pool.images_generated += quantity(rec.images_generated);
+    if (tool.startsWith("openai_audio_")) pool.audio_calls++;
+  } else {
+    pool.estimated_api_usd += usd;
+    if (rec.source === "codex-cli") pool.local_cli_calls++;
+    else pool.mcp_calls++;
+  }
+  pool.cache_savings_usd += savings;
+  pool.by_tier[tier] = (pool.by_tier[tier] || 0) + 1;
+  pool.by_model[model] = (pool.by_model[model] || 0) + 1;
+  summary.by_tool[tool] = (summary.by_tool[tool] || 0) + 1;
+  const modelCosts = modelsByPool[poolName];
+  const costField = api ? "estimated_usd" : "estimated_api_usd";
+  if (!modelCosts.has(model)) {
+    modelCosts.set(model, { model, pool: poolName, calls: 0, total_tokens: 0,
+      input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, [costField]: 0, cache_savings_usd: 0 });
+  }
+  const costs = modelCosts.get(model);
+  costs.calls++;
+  for (const key of ["input_tokens", "cached_input_tokens", "output_tokens"]) costs[key] += quantity(rec[key]);
+  costs.total_tokens = costs.input_tokens + costs.output_tokens;
+  costs[costField] += usd;
+  costs.cache_savings_usd += savings;
+}
+
+export async function summarizeUsage({
+  period = "30d", ledgerPath = USAGE_LEDGER_PATH, codexHome,
+  // An isolated ledger (v2.0 callers/tests) defaults to just its own data.
+  includeLocalSessions = ledgerPath === USAGE_LEDGER_PATH || codexHome !== undefined
+} = {}) {
+  await backfillUsageFromLegacyJobs({ ledgerPath });
+  const subscription = { ...emptyPool(), estimated_api_usd: 0, mcp_calls: 0, local_cli_calls: 0 };
+  const platform = { ...emptyPool(), estimated_usd: 0, images_generated: 0, audio_calls: 0 };
+  const summary = { period, total_calls: 0,
+    pools: { chatgpt_subscription: subscription, openai_platform_api: platform },
+    by_tool: newCounts(), by_model_costs: [], totals: {} };
+  const modelsByPool = { chatgpt_subscription: new Map(), openai_platform_api: new Map() };
+  const ledgerTotalsByThread = new Map();
+  const sinceMs = periodStart(period);
+  for (const { rec } of parseLedger(await readOptional(ledgerPath))) {
+    if (!rec) continue;
+    const inPeriod = sinceMs === null || timestamp(rec.ts) >= sinceMs;
+    if (includeLocalSessions && typeof rec.thread_id === "string" && rec.thread_id) {
+      let totals = ledgerTotalsByThread.get(rec.thread_id);
+      if (!totals) {
+        totals = { calls: 0 };
+        ledgerTotalsByThread.set(rec.thread_id, totals);
+      }
+      totals.calls++;
+      for (const key of TOKEN_FIELDS) {
+        totals[key] = (totals[key] ?? 0) + quantity(rec[key]);
+      }
+    }
+    if (inPeriod) addToSummary(summary, modelsByPool, rec);
+  }
+  if (includeLocalSessions) {
+    const local = await getLocalSessionUsageSummary({ period, sinceMs, ledgerTotalsByThread, codexHome });
+    for (const job of local.sessions) {
+      addToSummary(summary, modelsByPool, { ...job.usage, model: job.model, service_tier: job.service_tier, source: "codex-cli",
+        tool: "codex-cli", estimated_usd: job.estimated_api_usd, cache_savings_usd: job.cache_savings_usd });
+    }
+  }
+  summary.by_model_costs = [...modelsByPool.chatgpt_subscription.values(), ...modelsByPool.openai_platform_api.values()];
+  summary.by_model_costs.sort((a, b) => (b.estimated_api_usd ?? b.estimated_usd) - (a.estimated_api_usd ?? a.estimated_usd));
+  const totals = summary.totals;
+  for (const key of TOKEN_FIELDS) totals[key] = subscription[key] + platform[key];
+  totals.total_tokens = totals.input_tokens + totals.output_tokens;
+  totals.subscription_api_equivalent_usd = subscription.estimated_api_usd;
+  totals.platform_api_usd = platform.estimated_usd;
+  totals.total_api_equivalent_usd = subscription.estimated_api_usd + platform.estimated_usd;
+  totals.total_cache_savings_usd = subscription.cache_savings_usd + platform.cache_savings_usd;
+  totals.cache_hit_ratio = totals.input_tokens ? Math.min(1, totals.cached_input_tokens / totals.input_tokens) : 0;
   return summary;
+}
+
+export async function tailJobLog(jobId, { tailLines = 80, maxChars = 16000, codexHome } = {}) {
+  const options = { tailLines: pageSize(tailLines), maxChars: pageSize(maxChars) };
+  const missing = { ok: false, job_id: jobId, source: null, text: "" };
+  if (typeof jobId !== "string") return missing;
+  if (readJobRecord(jobId)) {
+    const [jsonl, stderr] = await Promise.all([".jsonl", ".stderr.log"].map((suffix) =>
+      readSessionTail(path.join(JOBS_DIR, jobId + suffix), options)));
+    const text = options.tailLines && options.maxChars
+      ? [jsonl, stderr].filter(Boolean).join("\n").split("\n").slice(-options.tailLines)
+        .join("\n").slice(-options.maxChars) : "";
+    return { ok: true, job_id: jobId, source: "mcp", text };
+  }
+  const local = await listLocalCodexSessions({ limit: Infinity, codexHome });
+  const session = local.find((job) => job.job_id === jobId || job.thread_id === jobId);
+  if (!session) return missing;
+  const text = await readSessionTail(session.rollout_path, options);
+  return { ok: true, job_id: session.job_id, source: "codex-cli", text };
+}
+
+async function readAssetManifest() {
+  await ensurePrivateDir(path.dirname(ASSETS_MANIFEST_PATH));
+  const raw = await readOptional(ASSETS_MANIFEST_PATH);
+  if (!raw) return [];
+  const entries = JSON.parse(raw);
+  if (!Array.isArray(entries)) throw new Error("Invalid openai-suite asset manifest");
+  return entries.filter(isRecord);
+}
+
+export async function saveAssetManifestEntry(entry) {
+  if (!isRecord(entry)) throw new TypeError("Expected an asset manifest entry");
+  // Match the dashboard's registerImageAsset ID across MCP processes and restarts.
+  const resolvedPath = typeof entry.path === "string" && entry.path ? path.resolve(entry.path) : null;
+  const assetId = entry.asset_id ?? entry.id ?? (resolvedPath ?
+    crypto.createHash("sha256").update(resolvedPath).digest("hex").slice(0, 24) : `asset-${crypto.randomUUID()}`);
+  if (typeof assetId !== "string" || !assetId.trim()) throw new TypeError("Invalid asset_id");
+  return withStoreLock(ASSETS_MANIFEST_PATH, async () => {
+    const entries = await readAssetManifest();
+    const previous = entries.find((item) => item.asset_id === assetId);
+    const saved = { created_at: nowIso(), ...previous, ...entry, asset_id: assetId };
+    if (resolvedPath) saved.path = resolvedPath;
+    atomicWriteFileSync(ASSETS_MANIFEST_PATH, JSON.stringify([saved,
+      ...entries.filter((item) => item.asset_id !== assetId)], null, 2));
+    return saved;
+  });
+}
+
+export async function getAssetManifestEntry(assetId) {
+  return (await readAssetManifest()).find((entry) => entry.asset_id === assetId) || null;
+}
+
+export async function listAssetManifest(limit = 30) {
+  return (await readAssetManifest()).slice(0, pageSize(limit));
 }

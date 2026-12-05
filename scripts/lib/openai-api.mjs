@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -10,7 +11,28 @@ import {
   resolvePathFrom
 } from "./config.mjs";
 import { clipOutputText, emitProgress } from "./codex-runner.mjs";
-import { appendUsageRecord, saveOutputArtifact } from "./jobs-store.mjs";
+import * as jobsStore from "./jobs-store.mjs";
+
+const pricing = await import("./pricing.mjs").catch((err) => {
+  if (err.code === "ERR_MODULE_NOT_FOUND" && err.url === new URL("./pricing.mjs", import.meta.url).href) {
+    return {};
+  }
+  throw err;
+});
+
+const MAX_PREVIEW_BYTES = 512 * 1024;
+const MODELS_TTL_MS = 5 * 60 * 1000;
+const modelCache = new Map();
+const shutdownDates = new Map([
+  ["gpt-image-1.5", "2026-12-01"],
+  ["tts-1", "2027-01-06"],
+  ["tts-1-hd", "2027-01-06"],
+  ["gpt-4o-mini-tts", "2027-01-06"],
+  ["whisper-1", "2027-02-26"],
+  ["gpt-4o-transcribe", "2027-02-26"],
+  ["gpt-4o-transcribe-diarize", "2027-02-26"]
+]);
+const speechFormats = new Set(["mp3", "opus", "aac", "flac", "wav", "pcm"]);
 
 const FORMAT_BY_EXT = new Map([
   [".png", "png"],
@@ -21,17 +43,18 @@ const FORMAT_BY_EXT = new Map([
   [".svg", "svg"]
 ]);
 
+function retryAfterDelay(headerVal) {
+  const value = String(headerVal ?? "").trim();
+  if (!value) return null;
+  if (/^\d+(?:\.\d+)?$/.test(value)) return Math.ceil(Number(value) * 1000);
+  if (!/[a-z]/i.test(value)) return null;
+  const dateMs = Date.parse(value);
+  return Number.isFinite(dateMs) ? Math.max(0, dateMs - Date.now()) : null;
+}
+
 export function parseRetryAfterMs(headerVal) {
-  if (!headerVal) return null;
-  const secs = Number(headerVal);
-  if (Number.isFinite(secs) && secs >= 0) {
-    return Math.min(30000, Math.round(secs * 1000));
-  }
-  const dateMs = Date.parse(headerVal);
-  if (Number.isFinite(dateMs)) {
-    return Math.min(30000, Math.max(0, dateMs - Date.now()));
-  }
-  return null;
+  const delay = retryAfterDelay(headerVal);
+  return delay === null ? null : Math.min(30000, delay);
 }
 
 export async function sleepWithAbort(ms, signal) {
@@ -59,54 +82,48 @@ export async function fetchWithRetry(
   {
     timeoutMs = 120000,
     maxAttempts = 3,
-    retryStatuses = [429, 500, 502, 503, 504],
+    retryStatuses,
     retryOnTimeout = true
   } = {}
 ) {
-  const retrySet = new Set(retryStatuses);
-  let lastError = null;
+  const request = url instanceof Request ? url : null;
+  const method = (init.method || request?.method || "GET").toUpperCase();
+  const isGet = method === "GET";
+  const body = init.body ?? request?.body;
+  const replayable = !(body instanceof ReadableStream) && !body?.[Symbol.asyncIterator];
+  const callerSignal = init.signal ?? request?.signal;
+  const retrySet = retryStatuses && new Set(retryStatuses);
+  let lastError;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    if (init.signal?.aborted) {
-      throw new DOMException("Aborted", "AbortError");
-    }
+    callerSignal?.throwIfAborted();
     const timeoutSignal = AbortSignal.timeout(timeoutMs);
-    const signal = init.signal
-      ? AbortSignal.any([init.signal, timeoutSignal])
+    const signal = callerSignal
+      ? AbortSignal.any([callerSignal, timeoutSignal])
       : timeoutSignal;
 
+    let retryAfter;
     try {
       const res = await fetch(url, { ...init, signal });
-      if (!retrySet.has(res.status) || attempt === maxAttempts) {
+      retryAfter = retryAfterDelay(res.headers.get("retry-after"));
+      const retryStatus = retrySet
+        ? retrySet.has(res.status)
+        : res.status === 429 || (res.status >= 500 && res.status <= 599);
+      // A paid POST is safe to replay only after an explicit rate-limit rejection.
+      const safeRejection = method === "POST" && replayable && res.status === 429 &&
+        retryAfter !== null && retryAfter <= 30000;
+      if (attempt === maxAttempts || !retryStatus || (!isGet && !safeRejection)) {
         return res;
       }
-      const retryAfter = parseRetryAfterMs(res.headers.get("retry-after"));
-      try {
-        await res.body?.cancel();
-      } catch {
-        // ignore body cancel error
-      }
-      const delayMs =
-        retryAfter ??
-        Math.min(
-          30000,
-          1000 * 2 ** (attempt - 1) + Math.floor(Math.random() * 300)
-        );
-      await sleepWithAbort(delayMs, init.signal);
+      await res.body?.cancel().catch(() => {});
     } catch (err) {
-      if (init.signal?.aborted) {
-        throw err;
-      }
       const isTimeout = err?.name === "TimeoutError" || timeoutSignal.aborted;
-      lastError = err;
-      if ((isTimeout && !retryOnTimeout) || attempt === maxAttempts) {
+      if (!isGet || callerSignal?.aborted || (isTimeout && !retryOnTimeout) || attempt === maxAttempts) {
         throw err;
       }
-      const delayMs = Math.min(
-        30000,
-        1000 * 2 ** (attempt - 1) + Math.floor(Math.random() * 300)
-      );
-      await sleepWithAbort(delayMs, init.signal);
+      lastError = err;
     }
+    const backoffMs = 1000 * 2 ** (attempt - 1) + Math.floor(Math.random() * 300);
+    await sleepWithAbort(Math.min(30000, retryAfter ?? backoffMs), callerSignal);
   }
   throw lastError || new Error(`fetchWithRetry failed for ${url}`);
 }
@@ -135,10 +152,14 @@ export function mimeTypeForPath(filePath) {
       return "application/json";
     case ".csv":
       return "text/csv";
+    case ".mpeg":
     case ".mp3":
       return "audio/mpeg";
     case ".wav":
       return "audio/wav";
+    case ".aac":
+      return "audio/aac";
+    case ".mp4":
     case ".m4a":
       return "audio/mp4";
     case ".ogg":
@@ -153,1055 +174,698 @@ export function mimeTypeForPath(filePath) {
   }
 }
 
-export function resolveImageFormatAndPaths(
-  outputPath,
-  count,
-  explicitFormat,
-  cwd
-) {
-  const resolved = resolvePathFrom(cwd, outputPath);
-  const extFromPath = path.extname(resolved).toLowerCase();
-  const inferredFormat = FORMAT_BY_EXT.get(extFromPath) || null;
-
-  if (explicitFormat && inferredFormat && explicitFormat !== inferredFormat) {
-    throw new Error(
-      `Format mismatch: output_path '${outputPath}' has extension '${extFromPath}' (${inferredFormat}) but output_format='${explicitFormat}' was requested. Align the extension or omit output_format.`
-    );
-  }
-
-  const outputFormat = explicitFormat || inferredFormat || "png";
-  const expectedExt = `.${outputFormat === "jpeg" ? "jpg" : outputFormat}`;
-  const baseWithExt = extFromPath ? resolved : `${resolved}${expectedExt}`;
-
-  if (count <= 1) {
-    return { outputFormat, paths: [baseWithExt] };
-  }
-  const dir = path.dirname(baseWithExt);
-  const ext = path.extname(baseWithExt);
-  const stem = path.basename(baseWithExt, ext);
-  const paths = Array.from({ length: count }, (_, idx) =>
-    path.join(dir, `${stem}-${idx + 1}${ext}`)
-  );
-  return { outputFormat, paths };
+function fileError(action, file, err) {
+  const hint = {
+    EISDIR: "Choose a file path instead of a directory.",
+    ENOENT: "Check that the file and its parent directory exist.",
+    ENOTDIR: "A parent path is a file. Choose a directory for the parent.",
+    EACCES: "Check file and directory permissions.",
+    EPERM: "Check file and directory permissions.",
+    EROFS: "Choose a writable output directory."
+  }[err.code];
+  return new Error(`Cannot ${action} '${file}': ${err.message}${hint ? " " + hint : ""}`, { cause: err });
 }
 
-export function extractResponsesOutput(data) {
+function resolveFilePath(cwd, file, label) {
+  if (typeof file !== "string" || !file.trim() || /[\\/]$/.test(file) ||
+      [".", ".."].includes(path.basename(file))) {
+    throw new Error(`${label} requires a filename. Include the filename after the directory.`);
+  }
+  return resolvePathFrom(cwd, file);
+}
+
+function outputFilePath(cwd, outputPath) {
+  const resolved = resolveFilePath(cwd, outputPath, "output_path");
+  let stat;
+  try {
+    stat = fs.statSync(resolved, { throwIfNoEntry: false });
+  } catch (err) {
+    throw fileError("inspect output path", resolved, err);
+  }
+  if (stat?.isDirectory()) {
+    throw new Error(`output_path '${resolved}' is a directory. Include an output filename.`);
+  }
+  return resolved;
+}
+
+async function readLocalFile(file) {
+  try {
+    return await fsp.readFile(file);
+  } catch (err) {
+    throw fileError("read file", file, err);
+  }
+}
+
+async function writeLocalFile(file, bytes) {
+  const dir = path.dirname(file);
+  try {
+    await fsp.mkdir(dir, { recursive: true });
+  } catch (err) {
+    throw fileError("create output directory", dir, err);
+  }
+  try {
+    await fsp.writeFile(file, bytes);
+  } catch (err) {
+    throw fileError("write output file", file, err);
+  }
+}
+
+export function resolveImageFormatAndPaths(outputPath, count, explicitFormat, cwd) {
+  const resolved = outputFilePath(cwd, outputPath);
+  const ext = path.extname(resolved).toLowerCase();
+  const inferred = FORMAT_BY_EXT.get(ext);
+  const outputFormat = explicitFormat || inferred || "png";
+  if (![...FORMAT_BY_EXT.values()].includes(outputFormat)) {
+    throw new Error(`Unsupported output_format '${outputFormat}'. Choose png, webp, jpeg, gif or svg.`);
+  }
+  if ((inferred && inferred !== outputFormat) || /^\.(bmp|tiff?|ico|avif|heic|heif|jxl)$/i.test(ext)) {
+    throw new Error(`Format mismatch: output_path '${outputPath}' has extension '${ext}'. Choose an extension matching '${outputFormat}'.`);
+  }
+  const suffix = inferred ? path.extname(resolved) : `.${outputFormat === "jpeg" ? "jpg" : outputFormat}`;
+  const stem = inferred ? resolved.slice(0, -suffix.length) : resolved;
+  return { outputFormat, paths: imagePaths(stem + suffix, count) };
+}
+
+function imagePaths(file, count) {
+  if (!(count > 1)) return [file];
+  const ext = path.extname(file);
+  const stem = file.slice(0, -ext.length);
+  return Array.from({ length: count }, (_, i) => stem + "-" + (i + 1) + ext);
+}
+
+export function extractResponsesOutput(data, { structured = data?.text?.format?.type === "json_schema" } = {}) {
   const parts = [];
+  const refusals = [];
+  const summaries = [];
   const citations = [];
   const seenUrls = new Set();
 
-  if (Array.isArray(data?.output)) {
-    for (const item of data.output) {
-      if (item.type === "message" && Array.isArray(item.content)) {
-        for (const c of item.content) {
-          if (
-            (c.type === "output_text" || c.type === "text") &&
-            typeof c.text === "string"
-          ) {
-            parts.push(c.text);
-            if (Array.isArray(c.annotations)) {
-              for (const ann of c.annotations) {
-                if (ann.type === "url_citation" && ann.url && !seenUrls.has(ann.url)) {
-                  seenUrls.add(ann.url);
-                  citations.push({
-                    title: ann.title || ann.url,
-                    url: ann.url
-                  });
-                }
-              }
+  for (const item of data?.output || []) {
+    if (item.type === "message") {
+      for (const block of item.content || []) {
+        if (block.type === "refusal" && typeof block.refusal === "string") {
+          refusals.push(block.refusal);
+        } else if (["output_text", "text"].includes(block.type) && typeof block.text === "string") {
+          parts.push(block.text);
+          for (const ann of block.annotations || []) {
+            if (ann.type === "url_citation" && ann.url && !seenUrls.has(ann.url)) {
+              seenUrls.add(ann.url);
+              citations.push({ title: ann.title || ann.url, url: ann.url });
             }
           }
         }
-      } else if (
-        item.type === "code_interpreter_call" &&
-        Array.isArray(item.outputs)
-      ) {
-        for (const out of item.outputs) {
-          if (out.type === "logs" && out.logs) {
-            parts.push(`\`\`\`\n${String(out.logs).trim()}\n\`\`\``);
-          }
+      }
+    } else if (item.type === "reasoning") {
+      for (const summary of item.summary || []) {
+        if (typeof summary.text === "string") summaries.push(summary.text);
+      }
+    } else if (item.type === "code_interpreter_call" && !structured) {
+      for (const out of item.outputs || []) {
+        if (out.type === "logs" && out.logs) {
+          parts.push(["```", String(out.logs).trim(), "```"].join("\n"));
         }
       }
     }
   }
 
-  let text = parts.join("\n\n").trim();
-  if (!text && typeof data?.output_text === "string" && data.output_text.trim()) {
-    text = data.output_text.trim();
+  const refusal = refusals.join("\n\n");
+  const reasoning_summary = summaries.join("\n\n") || data?.reasoning_summary || "";
+  let text = parts.join(structured ? "" : "\n\n").trim() || data?.output_text?.trim() ||
+    (structured ? "" : refusal || reasoning_summary);
+  if (!structured && citations.length) {
+    text += "\n\n### Sources\n" + citations.map((c) => `- [${c.title}](${c.url})`).join("\n");
   }
-
-  if (citations.length > 0) {
-    const citationBlock = [
-      "",
-      "### Sources",
-      ...citations.map((c) => `- [${c.title}](${c.url})`)
-    ].join("\n");
-    text = `${text}${citationBlock}`;
-  }
-
-  return { text, citations };
+  return { text, citations, refusal, reasoning_summary };
 }
 
-async function cancelOpenAiResponseBestEffort(baseUrl, apiKey, responseId) {
-  if (!responseId) return;
-  try {
-    await fetch(`${baseUrl}/responses/${encodeURIComponent(responseId)}/cancel`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${apiKey}` },
-      signal: AbortSignal.timeout(5000)
-    });
-  } catch {
-    // best-effort cancel
-  }
+function toolError(message, details = {}) {
+  return {
+    isError: true,
+    content: [{ type: "text", text: message }],
+    structuredContent: { ok: false, error: { message }, ...details }
+  };
 }
 
-export async function handleOpenAiResponses(params, extra) {
+function toolResult(payload) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
+    structuredContent: payload
+  };
+}
+
+async function withOpenAI(extra, operation) {
   const apiKey = getOpenAiApiKey();
   if (!apiKey) return missingApiKeyError();
-
-  const signal = extra?.signal;
-  const model = normalizeModel(params.model) || "gpt-6.2-astra";
-  const cwd = params.cwd ? path.resolve(params.cwd) : process.cwd();
-  let inputPayload = params.input;
-
-  const hasImages =
-    Array.isArray(params.image_paths) && params.image_paths.length > 0;
-  const hasFiles =
-    Array.isArray(params.file_paths) && params.file_paths.length > 0;
-
-  if (hasImages || hasFiles) {
-    const content = [{ type: "input_text", text: params.input }];
-    if (hasImages) {
-      for (const imgPath of params.image_paths) {
-        const resolved = resolvePathFrom(cwd, imgPath);
-        if (!fs.existsSync(resolved)) {
-          return {
-            isError: true,
-            content: [{ type: "text", text: `Image file not found: ${resolved}` }]
-          };
-        }
-        const buf = await fsp.readFile(resolved);
-        const mime = mimeTypeForPath(resolved);
-        content.push({
-          type: "input_image",
-          image_url: `data:${mime};base64,${buf.toString("base64")}`
-        });
-      }
-    }
-    if (hasFiles) {
-      for (const filePath of params.file_paths) {
-        const resolved = resolvePathFrom(cwd, filePath);
-        if (!fs.existsSync(resolved)) {
-          return {
-            isError: true,
-            content: [{ type: "text", text: `Input file not found: ${resolved}` }]
-          };
-        }
-        const buf = await fsp.readFile(resolved);
-        const mime = mimeTypeForPath(resolved);
-        content.push({
-          type: "input_file",
-          filename: path.basename(resolved),
-          file_data: `data:${mime};base64,${buf.toString("base64")}`
-        });
-      }
-    }
-    inputPayload = [{ role: "user", content }];
-  }
-
-  const tools = [];
-  if (params.web_search) tools.push({ type: "web_search" });
-  if (params.code_interpreter) {
-    tools.push({ type: "code_interpreter", container: { type: "auto" } });
-  }
-
-  const useAsyncBg =
-    params.async_background ??
-    (params.reasoning_effort === "xhigh" || params.reasoning_effort === "max");
-
-  const body = {
-    model,
-    input: inputPayload
-  };
-  if (params.instructions) body.instructions = params.instructions;
-  if (params.reasoning_effort) {
-    body.reasoning = { effort: params.reasoning_effort };
-  }
-  if (params.service_tier) body.service_tier = params.service_tier;
-  if (tools.length > 0) body.tools = tools;
-  if (params.previous_response_id) {
-    body.previous_response_id = params.previous_response_id;
-  }
-  if (params.max_output_tokens) {
-    body.max_output_tokens = params.max_output_tokens;
-  }
-  if (params.truncation) {
-    body.truncation = params.truncation;
-  }
-  if (typeof params.store === "boolean") {
-    body.store = params.store;
-  }
-  if (useAsyncBg) {
-    body.background = true;
-    body.store = true;
-  }
-  if (params.output_schema_json) {
-    let parsedSchema;
-    try {
-      parsedSchema = JSON.parse(params.output_schema_json);
-    } catch (err) {
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text: `Invalid output_schema_json: ${err.message}`
-          }
-        ]
-      };
-    }
-    body.text = {
-      format: {
-        type: "json_schema",
-        name: "structured_response",
-        strict: true,
-        schema: parsedSchema
-      }
-    };
-  }
-
-  const baseUrl = getOpenAiBaseUrl();
-  let res;
   try {
-    res = await fetchWithRetry(
-      `${baseUrl}/responses`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`
-        },
-        body: JSON.stringify(body),
-        signal
-      },
-      {
-        timeoutMs: useAsyncBg ? 60000 : 300000,
-        maxAttempts: 3,
-        retryStatuses: [429, 500, 502, 503, 504],
-        retryOnTimeout: useAsyncBg
-      }
-    );
+    extra?.signal?.throwIfAborted();
+    return await operation({ apiKey, baseUrl: getOpenAiBaseUrl(), signal: extra?.signal });
   } catch (err) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: signal?.aborted
-            ? "OpenAI Responses API request cancelled."
-            : `OpenAI Responses API network error: ${err?.message || err}`
-        }
-      ]
-    };
+    return toolError(extra?.signal?.aborted ? "OpenAI request cancelled." : err.message);
   }
+}
 
-  let data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: `OpenAI Responses API error (HTTP ${res.status}): ${JSON.stringify(data, null, 2)}`
-        }
-      ]
-    };
+async function apiRequest(ctx, endpoint, { method = "GET", body, signal = ctx.signal, timeoutMs = 60000 } = {}) {
+  const headers = { Authorization: `Bearer ${ctx.apiKey}` };
+  if (body !== undefined && !(body instanceof FormData)) {
+    headers["Content-Type"] = "application/json";
+    body = JSON.stringify(body);
   }
-
-  // Poll when OpenAI background mode is active
-  if (
-    useAsyncBg &&
-    data.id &&
-    (data.status === "queued" || data.status === "in_progress")
-  ) {
-    const responseId = data.id;
-    const maxPollMs = (params.timeout_sec ?? 900) * 1000;
-    const deadline = Date.now() + maxPollMs;
-    let pollStep = 0;
-
-    while (
-      (data.status === "queued" || data.status === "in_progress") &&
-      Date.now() < deadline
-    ) {
-      pollStep += 1;
-      await emitProgress(
-        extra,
-        pollStep,
-        `OpenAI Response ${responseId.slice(0, 12)} status: ${data.status}...`
-      );
-      try {
-        await sleepWithAbort(Math.min(5000, 1500 + pollStep * 500), signal);
-      } catch {
-        await cancelOpenAiResponseBestEffort(baseUrl, apiKey, responseId);
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: `OpenAI Response ${responseId} cancelled.`
-            }
-          ]
-        };
-      }
-
-      try {
-        const pollRes = await fetchWithRetry(
-          `${baseUrl}/responses/${encodeURIComponent(responseId)}`,
-          {
-            headers: { Authorization: `Bearer ${apiKey}` },
-            signal
-          },
-          { timeoutMs: 30000, maxAttempts: 3 }
-        );
-        if (!pollRes.ok) {
-          const errData = await pollRes.json().catch(() => ({}));
-          return {
-            isError: true,
-            content: [
-              {
-                type: "text",
-                text: `Error polling OpenAI Response ${responseId} (HTTP ${pollRes.status}): ${JSON.stringify(errData)}`
-              }
-            ]
-          };
-        }
-        data = await pollRes.json().catch(() => ({}));
-      } catch (err) {
-        if (signal?.aborted) {
-          await cancelOpenAiResponseBestEffort(baseUrl, apiKey, responseId);
-          return {
-            isError: true,
-            content: [
-              { type: "text", text: `OpenAI Response ${responseId} cancelled.` }
-            ]
-          };
-        }
-        return {
-          isError: true,
-          content: [
-            {
-              type: "text",
-              text: `Network error polling OpenAI Response ${responseId}: ${err?.message || err}`
-            }
-          ]
-        };
-      }
-    }
-
-    if (data.status === "queued" || data.status === "in_progress") {
-      await cancelOpenAiResponseBestEffort(baseUrl, apiKey, responseId);
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text: `OpenAI Response ${responseId} timed out while ${data.status}.`
-          }
-        ]
-      };
-    }
-
-    if (data.status === "failed" || data.status === "cancelled") {
-      return {
-        isError: true,
-        content: [
-          {
-            type: "text",
-            text: `OpenAI Response ${responseId} ${data.status}: ${JSON.stringify(data.error || data, null, 2)}`
-          }
-        ]
-      };
-    }
-  }
-
-  const { text: extractedText, citations } = extractResponsesOutput(data);
-  const text = extractedText || JSON.stringify(data, null, 2);
-  const maxChars = params.max_output_chars ?? 8000;
-  const outFile =
-    maxChars > 0 && text.length > maxChars
-      ? saveOutputArtifact(data.id || `resp-${Date.now().toString(36)}`, text)
-      : null;
-
-  await appendUsageRecord({
-    tool: "openai_responses",
-    pool: "openai_platform_api",
-    model: data.model || model,
-    service_tier: data.service_tier || params.service_tier || "default",
-    status: data.status || "completed",
-    input_tokens: data.usage?.input_tokens || 0,
-    cached_input_tokens: data.usage?.input_tokens_details?.cached_tokens || 0,
-    output_tokens: data.usage?.output_tokens || 0,
-    reasoning_output_tokens:
-      data.usage?.output_tokens_details?.reasoning_tokens || 0
+  const res = await fetchWithRetry(`${ctx.baseUrl}${endpoint}`, { method, headers, body, signal }, {
+    timeoutMs,
+    retryOnTimeout: method === "GET"
   });
+  if (!res.ok) {
+    const details = (await res.text()).slice(0, 4000);
+    throw new Error(`OpenAI ${endpoint} error (HTTP ${res.status}): ${details || res.statusText}`);
+  }
+  return res;
+}
 
+async function readJson(res) {
+  let data;
+  try {
+    data = await res.json();
+  } catch (err) {
+    if (!(err instanceof SyntaxError)) throw err;
+    throw new Error(`OpenAI returned invalid JSON (HTTP ${res.status}).`, { cause: err });
+  }
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error(`OpenAI returned an invalid JSON payload (HTTP ${res.status}): expected an object.`);
+  }
+  return data;
+}
+
+async function recordApiUsage(entry, usage) {
+  const record = {
+    pool: "openai_platform_api",
+    service_tier: "api",
+    status: "completed",
+    input_tokens: usage?.input_tokens ?? 0,
+    cached_input_tokens: usage?.input_tokens_details?.cached_tokens ?? 0,
+    cache_write_input_tokens: usage?.input_tokens_details?.cache_write_tokens ?? usage?.cache_write_input_tokens ?? 0,
+    output_tokens: usage?.output_tokens ?? 0,
+    reasoning_output_tokens: usage?.output_tokens_details?.reasoning_tokens ?? 0,
+    ...entry
+  };
+  let estimate;
+  try {
+    estimate = pricing.estimateTokenCostUsd?.(record);
+  } catch {
+    // The API operation and raw usage remain available if pricing is unavailable.
+  }
+  const cost = {
+    estimated_usd: estimate?.estimated_usd ?? null,
+    cache_savings_usd: estimate?.cache_savings_usd ?? null,
+    priced: estimate?.priced ?? false
+  };
+  const recordUsage = jobsStore.recordUsage ?? jobsStore.appendUsageRecord;
+  await recordUsage({ ...record, ...cost });
+  return cost;
+}
+
+function progressReporter(extra, onProgress) {
+  let lastPhase;
+  let lastTime = 0;
+  let step = 0;
+  return (phase, responseId, detail = "") => {
+    const now = Date.now();
+    if (phase === lastPhase && now - lastTime < 2500) return;
+    lastTime = now;
+    lastPhase = phase;
+    const message = `OpenAI Response ${responseId || "(pending)"}: ${phase}${detail ? " · " + detail : ""}`.slice(0, 240);
+    if (typeof onProgress === "function") {
+      // A stalled progress sink must not block reading the paid response.
+      Promise.resolve().then(() => onProgress({ response_id: responseId, phase, message })).catch(() => {});
+    }
+    void emitProgress(extra, ++step, message);
+  };
+}
+
+// A UTF-8 character, line terminator or complete event may span transport chunks.
+async function* sseEvents(body) {
+  let pending = "";
+  let skipLF = false;
+  let event = "";
+  let fields = [];
+  for await (let chunk of body.pipeThrough(new TextDecoderStream())) {
+    if (!chunk) continue;
+    if (skipLF && chunk.startsWith("\n")) chunk = chunk.slice(1);
+    skipLF = chunk.endsWith("\r");
+    const lines = chunk.split(/\r\n|[\r\n]/);
+    lines[0] = pending + lines[0];
+    pending = lines.pop();
+    for (const line of lines) {
+      if (!line) {
+        if (fields.length) yield { event, data: fields.join("\n") };
+        fields = [];
+        event = "";
+        continue;
+      }
+      const colon = line.indexOf(":");
+      const key = colon < 0 ? line : line.slice(0, colon);
+      const value = colon < 0 ? "" : line.slice(colon + 1).replace(/^ /, "");
+      if (key === "data") fields.push(value);
+      if (key === "event") event = value;
+    }
+  }
+}
+
+const failedStatuses = new Set(["failed", "cancelled", "incomplete", "timed_out"]);
+const pendingStatuses = new Set(["queued", "in_progress"]);
+
+async function readResponseStream(res, progress) {
+  let snapshot = {};
+  let outputText = "";
+  let summary = "";
+  try {
+    for await (const { event, data } of sseEvents(res.body)) {
+      if (data === "[DONE]") break;
+      const frame = JSON.parse(data);
+      const type = frame.type || event;
+      if (frame.response) snapshot = { ...snapshot, ...frame.response, usage: frame.response.usage ?? snapshot.usage };
+      const id = snapshot.id;
+      if (type === "response.created" || type === "response.in_progress") {
+        progress(type.slice("response.".length), id);
+      } else if (type === "response.output_text.delta") {
+        outputText += frame.delta || "";
+        progress("output_text", id, frame.delta?.slice(-120));
+      } else if (type === "response.reasoning_summary_text.delta") {
+        summary += frame.delta || "";
+        progress("reasoning_summary", id, frame.delta?.slice(-120));
+      } else if (["response.completed", "response.failed", "response.incomplete", "response.cancelled", "error"].includes(type)) {
+        const status = type === "error" ? "failed" : type.slice("response.".length);
+        progress(status, id);
+        return {
+          ...snapshot,
+          status,
+          output_text: snapshot.output_text || outputText,
+          reasoning_summary: summary,
+          error: type === "error" ? frame.error || { code: frame.code, message: frame.message } : snapshot.error
+        };
+      }
+    }
+    throw new Error("OpenAI response stream ended before a terminal event.");
+  } catch (err) {
+    const status = err.name === "TimeoutError" ? "timed_out" : err.name === "AbortError" ? "cancelled" : "failed";
+    return { ...snapshot, status, error: { message: err.message }, output_text: outputText, reasoning_summary: summary };
+  }
+}
+
+async function pollResponse(ctx, initial, timeoutMs, progress) {
+  const endpoint = `/responses/${encodeURIComponent(initial.id)}`;
+  const deadline = AbortSignal.timeout(timeoutMs);
+  const signal = ctx.signal ? AbortSignal.any([ctx.signal, deadline]) : deadline;
+  let latest = initial;
+  let delayMs = 2000;
+  try {
+    while (pendingStatuses.has(latest.status)) {
+      progress(latest.status, initial.id);
+      await sleepWithAbort(delayMs, signal);
+      const next = await readJson(await apiRequest(ctx, endpoint, { signal, timeoutMs: 30000 }));
+      if (!next.status) throw new Error("OpenAI poll response is missing its status.");
+      latest = { ...next, id: next.id || initial.id, usage: next.usage ?? latest.usage };
+      delayMs = Math.min(5000, delayMs + 500);
+    }
+    return latest;
+  } catch (err) {
+    if (!signal.aborted) {
+      return { ...latest, status: "failed", error: { message: err.message } };
+    }
+    const status = ctx.signal?.aborted ? "cancelled" : "timed_out";
+    try {
+      // Cancellation needs its own live signal. It can include the final usage.
+      const cancelled = await readJson(await apiRequest(ctx, endpoint + "/cancel", {
+        method: "POST", signal: AbortSignal.timeout(5000), timeoutMs: 5000
+      }));
+      latest = { ...latest, usage: cancelled.usage ?? latest.usage };
+    } catch {
+      // The response ID is still available for manual retrieval or cancellation.
+    }
+    return { ...latest, status, error: { message: `Polling ${status} while response was ${latest.status}.` } };
+  }
+}
+
+function responseResult(data, params, cost) {
+  const structured = Boolean(params.output_schema_json || data.text?.format?.type === "json_schema");
+  const { text, citations, refusal, reasoning_summary } = extractResponsesOutput(data, { structured });
+  const status = data.status || "completed";
+  const failed = failedStatuses.has(status);
+  const maxChars = params.max_output_chars ?? 8000;
+  const display = text || refusal || reasoning_summary || JSON.stringify(data, null, 2);
+  const outFile = maxChars > 0 && display.length > maxChars
+    ? jobsStore.saveOutputArtifact(data.id || `resp-${Date.now().toString(36)}`, display)
+    : null;
+  const clipped = clipOutputText(display, maxChars, outFile);
+  const details = {
+    response_id: data.id || null,
+    model: data.model || params.model,
+    service_tier: data.service_tier || null,
+    status,
+    usage: data.usage || null,
+    ...cost,
+    output_text: structured ? text : clipOutputText(text, maxChars, outFile),
+    refusal,
+    reasoning_summary,
+    sources: citations,
+    citations,
+    output_file: outFile
+  };
+  if (failed) {
+    const error = data.error || data.incomplete_details || { message: status };
+    return toolError(`OpenAI Response ${data.id || "(unknown)"} ${status}: ${JSON.stringify(error)}`, {
+      ...details, error, incomplete_details: data.incomplete_details ?? null
+    });
+  }
   const header = [
     `Response ID: ${data.id || "unknown"}`,
-    `Model: ${data.model || model}`,
+    `Model: ${details.model || "unknown"}`,
     data.service_tier ? `Service Tier: ${data.service_tier}` : null,
     data.usage
       ? `Tokens: input=${data.usage.input_tokens ?? "?"} (cached=${data.usage.input_tokens_details?.cached_tokens ?? 0}), output=${data.usage.output_tokens ?? "?"} (reasoning=${data.usage.output_tokens_details?.reasoning_tokens ?? 0})`
       : null,
     "",
     "--- Output ---",
-    clipOutputText(text, maxChars, outFile)
-  ]
-    .filter((x) => x !== null)
-    .join("\n");
-
-  return {
-    content: [{ type: "text", text: header }],
-    structuredContent: {
-      response_id: data.id || null,
-      model: data.model || model,
-      service_tier: data.service_tier || null,
-      status: data.status || "completed",
-      usage: data.usage || null,
-      citations,
-      output_file: outFile
-    }
-  };
+    clipped
+  ].filter((line) => line !== null).join("\n");
+  return { content: [{ type: "text", text: header }], structuredContent: { ok: true, ...details } };
 }
 
-async function saveGeneratedImageItems({
-  items,
-  paths,
-  outputFormat,
-  returnPreview,
-  signal
-}) {
+async function responsesInput(params) {
+  if (!params.image_paths?.length && !params.file_paths?.length) return params.input;
+  const structured = Array.isArray(params.input);
+  const content = structured ? [] : [{ type: "input_text", text: params.input }];
+  for (const [field, type] of [["image_paths", "input_image"], ["file_paths", "input_file"]]) {
+    for (const file of params[field] || []) {
+      const resolved = resolveFilePath(params.cwd, file, field);
+      const bytes = await readLocalFile(resolved);
+      const url = `data:${mimeTypeForPath(resolved)};base64,${bytes.toString("base64")}`;
+      content.push(type === "input_image"
+        ? { type, image_url: url }
+        : { type, filename: path.basename(resolved), file_data: url });
+    }
+  }
+  const message = { role: "user", content };
+  return structured ? [...params.input, message] : [message];
+}
+
+export async function runOpenAIResponses(params, extra) {
+  return withOpenAI(extra, async (ctx) => {
+    const background = params.background ?? params.async_background;
+    if (background === true && params.store === false) {
+      return toolError("background: true requires store: true; pass store: true or background: false");
+    }
+    const useAsyncBg = background ?? (params.store !== false && ["xhigh", "max"].includes(params.reasoning_effort));
+    const onProgress = extra?.onProgress ?? params.onProgress;
+    const hasProgress = typeof onProgress === "function" ||
+      (extra?._meta?.progressToken != null && typeof extra?.sendNotification === "function");
+    const stream = !useAsyncBg && (params.stream ?? hasProgress);
+    const model = normalizeModel(params.model) || "gpt-6.2-astra";
+    const body = { model, input: await responsesInput(params) };
+    for (const key of ["instructions", "service_tier", "previous_response_id", "max_output_tokens", "truncation", "store"]) {
+      if (params[key] !== undefined) body[key] = params[key];
+    }
+    if (params.reasoning_effort) body.reasoning = { effort: params.reasoning_effort };
+    if (useAsyncBg) {
+      body.background = true;
+      body.store = true;
+    }
+    if (stream) body.stream = true;
+    const tools = [];
+    if (params.web_search) tools.push({ type: "web_search" });
+    if (params.code_interpreter) tools.push({ type: "code_interpreter", container: { type: "auto" } });
+    if (tools.length) body.tools = tools;
+    if (params.output_schema_json !== undefined) {
+      try {
+        body.text = { format: {
+          type: "json_schema", name: "structured_response", strict: true, schema: JSON.parse(params.output_schema_json)
+        } };
+      } catch (err) {
+        return toolError(`Invalid output_schema_json: ${err.message}`);
+      }
+    }
+
+    const progress = progressReporter(extra, onProgress);
+    const timeoutMs = (params.timeout_sec ?? (useAsyncBg ? 900 : 300)) * 1000;
+    const createMs = useAsyncBg ? Math.min(60000, timeoutMs) : timeoutMs;
+    const deadline = AbortSignal.timeout(createMs);
+    const signal = ctx.signal ? AbortSignal.any([ctx.signal, deadline]) : deadline;
+    const res = await apiRequest(ctx, "/responses", { method: "POST", body, signal, timeoutMs: createMs });
+    let data = /^text\/event-stream\b/i.test(res.headers.get("content-type") || "")
+      ? await readResponseStream(res, progress)
+      : await readJson(res);
+    if (useAsyncBg && pendingStatuses.has(data.status)) {
+      if (!data.id) return toolError("OpenAI background response is missing its response ID.");
+      data = await pollResponse(ctx, data, timeoutMs, progress);
+    }
+    if (!data.id && !data.status && !data.output && typeof data.output_text !== "string") {
+      return toolError("OpenAI returned a JSON object without response data.", { error: data.error || { message: "Missing response data" } });
+    }
+    const cost = await recordApiUsage({
+      tool: "openai_responses",
+      response_id: data.id,
+      model: data.model || model,
+      service_tier: data.service_tier || params.service_tier || "default",
+      status: data.status || "completed"
+    }, data.usage);
+    return responseResult(data, { ...params, model }, cost);
+  });
+}
+
+export { runOpenAIResponses as handleOpenAiResponses };
+
+function responseEndpoint(id) {
+  if (typeof id !== "string" || !id.trim() || id === "." || id === "..") {
+    throw new Error("Provide a valid response_id.");
+  }
+  return `/responses/${encodeURIComponent(id)}`;
+}
+
+export async function getOpenAIResponse({ response_id, timeout_sec }, extra) {
+  return withOpenAI(extra, async (ctx) => {
+    const res = await apiRequest(ctx, responseEndpoint(response_id), { timeoutMs: (timeout_sec ?? 60) * 1000 });
+    const data = await readJson(res);
+    const result = responseResult(data, {});
+    // Lifecycle callers can reuse tool calls and other non-text output items.
+    result.structuredContent = { ...data, ...result.structuredContent };
+    return result;
+  });
+}
+
+export async function cancelOpenAIResponse({ response_id, timeout_sec }, extra) {
+  return withOpenAI(extra, async (ctx) => {
+    const res = await apiRequest(ctx, responseEndpoint(response_id) + "/cancel", {
+      method: "POST", timeoutMs: (timeout_sec ?? 60) * 1000
+    });
+    const data = await readJson(res);
+    return toolResult({ ...data, response_id: data.id || response_id });
+  });
+}
+
+export async function compactOpenAIResponse({ model, input, previous_response_id, instructions, timeout_sec }, extra) {
+  return withOpenAI(extra, async (ctx) => {
+    const body = { model: normalizeModel(model) || "gpt-6.2-astra", input, previous_response_id, instructions };
+    const res = await apiRequest(ctx, "/responses/compact", { method: "POST", body, timeoutMs: (timeout_sec ?? 300) * 1000 });
+    const data = await readJson(res);
+    const cost = await recordApiUsage({ tool: "openai_response_compact", model: data.model || body.model }, data.usage);
+    return toolResult({ ...data, ...cost });
+  });
+}
+
+async function saveGeneratedImageItems(items, paths, outputFormat, returnPreview, signal, metadata) {
   const saved = [];
   const previewBlocks = [];
   const downloadErrors = [];
-
-  for (let i = 0; i < items.length; i++) {
+  let previewBytes = 0;
+  let previewOmittedReason;
+  for (const [i, item] of items.entries()) {
     const dest = paths[i];
-    await fsp.mkdir(path.dirname(dest), { recursive: true });
-    let buf;
     try {
-      if (items[i].b64_json) {
-        buf = Buffer.from(items[i].b64_json, "base64");
-      } else if (items[i].url) {
-        const imgRes = await fetchWithRetry(
-          items[i].url,
-          { signal },
-          { timeoutMs: 120000, maxAttempts: 3 }
-        );
-        if (!imgRes.ok) {
-          downloadErrors.push(
-            `Image #${i + 1} download failed: HTTP ${imgRes.status}`
-          );
-          continue;
+      let buf;
+      if (item.b64_json) {
+        buf = Buffer.from(item.b64_json, "base64");
+      } else if (item.url) {
+        const res = await fetchWithRetry(item.url, { signal });
+        if (!res.ok) {
+          await res.body?.cancel();
+          throw new Error(`Download failed (HTTP ${res.status}).`);
         }
-        buf = Buffer.from(await imgRes.arrayBuffer());
+        buf = Buffer.from(await res.arrayBuffer());
       } else {
-        downloadErrors.push(`Image #${i + 1} had neither b64_json nor url.`);
-        continue;
+        throw new Error("The API returned neither b64_json nor a download URL.");
       }
-      await fsp.writeFile(dest, buf);
-      saved.push({ path: dest, bytes: buf.length, format: outputFormat });
-
-      if (
-        returnPreview &&
-        outputFormat !== "svg" &&
-        buf.length <= 4 * 1024 * 1024 &&
-        previewBlocks.length < 2
-      ) {
-        previewBlocks.push({
-          type: "image",
-          data: buf.toString("base64"),
-          mimeType: mimeTypeForPath(dest)
+      await writeLocalFile(dest, buf);
+      const file = { path: dest, bytes: buf.length, format: outputFormat };
+      if (metadata.source_image_path) file.source_image_path = metadata.source_image_path;
+      saved.push(file);
+      try {
+        const entry = await jobsStore.saveAssetManifestEntry?.({
+          ...metadata, ...file, mime: mimeTypeForPath(dest), created_at: new Date().toISOString()
         });
+        if (entry?.asset_id) file.asset_id = entry.asset_id;
+      } catch {
+        // A manifest failure must not invalidate an image already saved to disk.
+      }
+      if (returnPreview && outputFormat !== "svg") {
+        const encodedBytes = 4 * Math.ceil(buf.length / 3);
+        if (previewBytes + encodedBytes > MAX_PREVIEW_BYTES) {
+          previewOmittedReason = "exceeded_512kb_cap";
+        } else {
+          previewBytes += encodedBytes;
+          previewBlocks.push({ type: "image", data: buf.toString("base64"), mimeType: mimeTypeForPath(dest) });
+        }
       }
     } catch (err) {
-      downloadErrors.push(
-        `Image #${i + 1} save/download error: ${err?.message || err}`
-      );
+      downloadErrors.push(`Image #${i + 1} ('${dest}'): ${err.message}`);
     }
   }
+  return { saved, previewBlocks, downloadErrors, previewOmittedReason };
+}
 
-  return { saved, previewBlocks, downloadErrors };
+async function editForm(params, fields) {
+  const form = new FormData();
+  for (const [key, value] of Object.entries(fields)) form.append(key, String(value));
+  if (params.input_fidelity) form.append("input_fidelity", params.input_fidelity);
+  if (!params.image_paths?.length) throw new Error("Provide at least one image in image_paths.");
+  const imageField = params.image_paths.length > 1 ? "image[]" : "image";
+  for (const file of params.image_paths) {
+    const resolved = resolveFilePath(params.cwd, file, "image_paths");
+    form.append(imageField, new Blob([await readLocalFile(resolved)], { type: mimeTypeForPath(resolved) }), path.basename(resolved));
+  }
+  if (params.mask_path) {
+    const mask = resolveFilePath(params.cwd, params.mask_path, "mask_path");
+    form.append("mask", new Blob([await readLocalFile(mask)], { type: "image/png" }), path.basename(mask));
+  }
+  return form;
+}
+
+async function imageOperation(params, extra, operation) {
+  return withOpenAI(extra, async (ctx) => {
+    const { outputFormat, paths: [outputFile] } = resolveImageFormatAndPaths(
+      params.output_path, 1, params.output_format, params.cwd
+    );
+    const model = normalizeModel(params.model) || "gpt-image-2.6-sunburst";
+    const fields = {
+      model, prompt: params.prompt, n: outputFormat === "svg" ? 1 : (params.n ?? 1), output_format: outputFormat
+    };
+    for (const key of ["size", "quality", "background", "moderation"]) {
+      if (params[key]) fields[key] = params[key];
+    }
+    if (typeof params.output_compression === "number" && ["jpeg", "webp"].includes(outputFormat)) {
+      fields.output_compression = params.output_compression;
+    }
+    const edit = operation === "edit";
+    const body = edit ? await editForm(params, fields) : fields;
+    const endpoint = edit ? "/images/edits" : "/images/generations";
+    const data = await readJson(await apiRequest(ctx, endpoint, { method: "POST", body, timeoutMs: 300000 }));
+    const items = data.data;
+    if (!Array.isArray(items) || !items.length) return toolError("OpenAI returned no images.");
+    const metadata = { operation, model, prompt: params.prompt, quality: data.quality || params.quality, size: data.size || params.size };
+    if (edit) metadata.source_image_path = resolvePathFrom(params.cwd, params.image_paths[0]);
+    const { saved, previewBlocks, downloadErrors, previewOmittedReason } = await saveGeneratedImageItems(
+      items, imagePaths(outputFile, items.length), outputFormat, params.return_preview, ctx.signal, metadata
+    );
+    const cost = await recordApiUsage({
+      tool: `openai_image_${operation}`, model, status: saved.length ? "completed" : "failed",
+      images_generated: items.length, image_quality: metadata.quality
+    }, data.usage);
+    const result = toolResult({
+      view: "image_preview", ...metadata, output_format: outputFormat, saved_files: saved,
+      images_generated: items.length, preview_omitted_reason: previewOmittedReason,
+      download_errors: downloadErrors.length ? downloadErrors : undefined, usage: data.usage ?? null, ...cost
+    });
+    result.content.push(...previewBlocks);
+    result.isError = !saved.length;
+    return result;
+  });
 }
 
 export async function handleOpenAiImageGenerate(params, extra) {
-  const apiKey = getOpenAiApiKey();
-  if (!apiKey) return missingApiKeyError();
-
-  const signal = extra?.signal;
-  const model = normalizeModel(params.model) || "gpt-image-2.6-sunburst";
-  const cwd = params.cwd ? path.resolve(params.cwd) : process.cwd();
-
-  let outputFormat;
-  let previewPaths;
-  try {
-    const pre = resolveImageFormatAndPaths(
-      params.output_path,
-      params.n ?? 1,
-      params.output_format,
-      cwd
-    );
-    outputFormat = pre.outputFormat;
-    previewPaths = pre.paths;
-  } catch (err) {
-    return {
-      isError: true,
-      content: [{ type: "text", text: err.message }]
-    };
-  }
-
-  const n = outputFormat === "svg" ? 1 : (params.n ?? 1);
-  const body = {
-    model,
-    prompt: params.prompt,
-    n,
-    output_format: outputFormat
-  };
-  if (params.size) body.size = params.size;
-  if (params.quality) body.quality = params.quality;
-  if (params.background) body.background = params.background;
-  if (params.moderation) body.moderation = params.moderation;
-  if (
-    typeof params.output_compression === "number" &&
-    (outputFormat === "jpeg" || outputFormat === "webp")
-  ) {
-    body.output_compression = params.output_compression;
-  }
-
-  let res;
-  try {
-    res = await fetchWithRetry(
-      `${getOpenAiBaseUrl()}/images/generations`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`
-        },
-        body: JSON.stringify(body),
-        signal
-      },
-      // Paid non-idempotent endpoint: only retry 429/503, never timeout/500
-      {
-        timeoutMs: 300000,
-        maxAttempts: 3,
-        retryStatuses: [429, 503],
-        retryOnTimeout: false
-      }
-    );
-  } catch (err) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: signal?.aborted
-            ? "OpenAI Images API request cancelled."
-            : `OpenAI Images API network error: ${err?.message || err}`
-        }
-      ]
-    };
-  }
-
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: `OpenAI Images API error (HTTP ${res.status}): ${JSON.stringify(data, null, 2)}`
-        }
-      ]
-    };
-  }
-
-  const items = Array.isArray(data.data) ? data.data : [];
-  if (items.length === 0) {
-    return {
-      isError: true,
-      content: [
-        { type: "text", text: `No images returned: ${JSON.stringify(data)}` }
-      ]
-    };
-  }
-
-  const { paths } =
-    items.length === previewPaths.length
-      ? { paths: previewPaths }
-      : resolveImageFormatAndPaths(
-          params.output_path,
-          items.length,
-          outputFormat,
-          cwd
-        );
-
-  const { saved, previewBlocks, downloadErrors } =
-    await saveGeneratedImageItems({
-      items,
-      paths,
-      outputFormat,
-      returnPreview: Boolean(params.return_preview),
-      signal
-    });
-
-  await appendUsageRecord({
-    tool: "openai_image_generate",
-    pool: "openai_platform_api",
-    model,
-    service_tier: "api",
-    status: saved.length > 0 ? "completed" : "failed",
-    input_tokens: data.usage?.input_tokens || 0,
-    output_tokens: data.usage?.output_tokens || 0,
-    images_generated: saved.length
-  });
-
-  const payload = {
-    view: "image_preview",
-    operation: "generate",
-    model,
-    prompt: params.prompt,
-    output_format: outputFormat,
-    saved_files: saved,
-    download_errors: downloadErrors.length ? downloadErrors : undefined,
-    usage: data.usage ?? null
-  };
-
-  return {
-    isError: saved.length === 0,
-    content: [
-      { type: "text", text: JSON.stringify(payload, null, 2) },
-      ...previewBlocks
-    ],
-    structuredContent: payload
-  };
+  return imageOperation(params, extra, "generate");
 }
 
 export async function handleOpenAiImageEdit(params, extra) {
-  const apiKey = getOpenAiApiKey();
-  if (!apiKey) return missingApiKeyError();
-
-  const signal = extra?.signal;
-  const model = normalizeModel(params.model) || "gpt-image-2.6-sunburst";
-  const cwd = params.cwd ? path.resolve(params.cwd) : process.cwd();
-
-  let outputFormat;
-  try {
-    const pre = resolveImageFormatAndPaths(
-      params.output_path,
-      params.n ?? 1,
-      params.output_format,
-      cwd
-    );
-    outputFormat = pre.outputFormat;
-  } catch (err) {
-    return {
-      isError: true,
-      content: [{ type: "text", text: err.message }]
-    };
-  }
-
-  const n = outputFormat === "svg" ? 1 : (params.n ?? 1);
-  const form = new FormData();
-  form.append("model", model);
-  form.append("prompt", params.prompt);
-  form.append("n", String(n));
-  form.append("output_format", outputFormat);
-  if (params.size) form.append("size", params.size);
-  if (params.quality) form.append("quality", params.quality);
-  if (params.background) form.append("background", params.background);
-  if (params.moderation) form.append("moderation", params.moderation);
-  if (params.input_fidelity) {
-    form.append("input_fidelity", params.input_fidelity);
-  }
-  if (
-    typeof params.output_compression === "number" &&
-    (outputFormat === "jpeg" || outputFormat === "webp")
-  ) {
-    form.append("output_compression", String(params.output_compression));
-  }
-
-  const imageField = params.image_paths.length > 1 ? "image[]" : "image";
-  for (const p of params.image_paths) {
-    const resolved = resolvePathFrom(cwd, p);
-    if (!fs.existsSync(resolved)) {
-      return {
-        isError: true,
-        content: [{ type: "text", text: `Input image not found: ${resolved}` }]
-      };
-    }
-    const buf = await fsp.readFile(resolved);
-    form.append(
-      imageField,
-      new Blob([buf], { type: mimeTypeForPath(resolved) }),
-      path.basename(resolved)
-    );
-  }
-
-  if (params.mask_path) {
-    const resolvedMask = resolvePathFrom(cwd, params.mask_path);
-    if (!fs.existsSync(resolvedMask)) {
-      return {
-        isError: true,
-        content: [
-          { type: "text", text: `Mask image not found: ${resolvedMask}` }
-        ]
-      };
-    }
-    const maskBuf = await fsp.readFile(resolvedMask);
-    form.append(
-      "mask",
-      new Blob([maskBuf], { type: "image/png" }),
-      path.basename(resolvedMask)
-    );
-  }
-
-  let res;
-  try {
-    res = await fetchWithRetry(
-      `${getOpenAiBaseUrl()}/images/edits`,
-      {
-        method: "POST",
-        headers: { Authorization: `Bearer ${apiKey}` },
-        body: form,
-        signal
-      },
-      {
-        timeoutMs: 300000,
-        maxAttempts: 3,
-        retryStatuses: [429, 503],
-        retryOnTimeout: false
-      }
-    );
-  } catch (err) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: signal?.aborted
-            ? "OpenAI Image Edit API request cancelled."
-            : `OpenAI Image Edit API network error: ${err?.message || err}`
-        }
-      ]
-    };
-  }
-
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: `OpenAI Image Edit API error (HTTP ${res.status}): ${JSON.stringify(data, null, 2)}`
-        }
-      ]
-    };
-  }
-
-  const items = Array.isArray(data.data) ? data.data : [];
-  if (items.length === 0) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: `No edited images returned: ${JSON.stringify(data)}`
-        }
-      ]
-    };
-  }
-
-  const { paths } = resolveImageFormatAndPaths(
-    params.output_path,
-    items.length,
-    outputFormat,
-    cwd
-  );
-
-  const { saved, previewBlocks, downloadErrors } =
-    await saveGeneratedImageItems({
-      items,
-      paths,
-      outputFormat,
-      returnPreview: Boolean(params.return_preview),
-      signal
-    });
-
-  await appendUsageRecord({
-    tool: "openai_image_edit",
-    pool: "openai_platform_api",
-    model,
-    service_tier: "api",
-    status: saved.length > 0 ? "completed" : "failed",
-    input_tokens: data.usage?.input_tokens || 0,
-    output_tokens: data.usage?.output_tokens || 0,
-    images_generated: saved.length
-  });
-
-  const payload = {
-    view: "image_preview",
-    operation: "edit",
-    model,
-    prompt: params.prompt,
-    output_format: outputFormat,
-    saved_files: saved,
-    download_errors: downloadErrors.length ? downloadErrors : undefined,
-    usage: data.usage ?? null
-  };
-
-  return {
-    isError: saved.length === 0,
-    content: [
-      { type: "text", text: JSON.stringify(payload, null, 2) },
-      ...previewBlocks
-    ],
-    structuredContent: payload
-  };
+  return imageOperation(params, extra, "edit");
 }
 
 export async function handleOpenAiAudioTranscribe(params, extra) {
-  const apiKey = getOpenAiApiKey();
-  if (!apiKey) return missingApiKeyError();
-
-  const signal = extra?.signal;
-  const cwd = params.cwd ? path.resolve(params.cwd) : process.cwd();
-  const resolved = resolvePathFrom(cwd, params.audio_path);
-  if (!fs.existsSync(resolved)) {
+  return withOpenAI(extra, async (ctx) => {
+    const file = resolveFilePath(params.cwd, params.audio_path, "audio_path");
+    const model = params.model || "gpt-4o-transcribe";
+    const responseFormat = params.response_format || "json";
+    const form = new FormData();
+    form.append("file", new Blob([await readLocalFile(file)], { type: mimeTypeForPath(file) }), path.basename(file));
+    form.append("model", model);
+    form.append("response_format", responseFormat);
+    if (params.language) form.append("language", params.language);
+    if (params.prompt) form.append("prompt", params.prompt);
+    const res = await apiRequest(ctx, "/audio/transcriptions", { method: "POST", body: form, timeoutMs: 300000 });
+    const json = ["json", "verbose_json", "diarized_json"].includes(responseFormat);
+    const parsed = json ? await readJson(res) : null;
+    const text = parsed ? parsed.text : await res.text();
+    if (typeof text !== "string") return toolError("OpenAI transcription is missing its text field.");
+    const cost = await recordApiUsage({
+      tool: "openai_audio_transcribe", model, audio_seconds: parsed?.duration ?? parsed?.usage?.seconds
+    }, parsed?.usage);
     return {
-      isError: true,
-      content: [{ type: "text", text: `Audio file not found: ${resolved}` }]
+      content: [{ type: "text", text }],
+      structuredContent: { ...(parsed || { model, file, text }), ...cost }
     };
-  }
-
-  const model = params.model || "gpt-4o-transcribe";
-  const responseFormat = params.response_format || "json";
-  const buf = await fsp.readFile(resolved);
-  const form = new FormData();
-  form.append(
-    "file",
-    new Blob([buf], { type: mimeTypeForPath(resolved) }),
-    path.basename(resolved)
-  );
-  form.append("model", model);
-  form.append("response_format", responseFormat);
-  if (params.language) form.append("language", params.language);
-  if (params.prompt) form.append("prompt", params.prompt);
-
-  let res;
-  try {
-    res = await fetchWithRetry(
-      `${getOpenAiBaseUrl()}/audio/transcriptions`,
-      {
-        method: "POST",
-        headers: { Authorization: `Bearer ${apiKey}` },
-        body: form,
-        signal
-      },
-      { timeoutMs: 300000, maxAttempts: 3, retryStatuses: [429, 503] }
-    );
-  } catch (err) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: signal?.aborted
-            ? "Audio transcription cancelled."
-            : `OpenAI Audio Transcription error: ${err?.message || err}`
-        }
-      ]
-    };
-  }
-
-  const rawText = await res.text();
-  if (!res.ok) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: `OpenAI Audio API error (HTTP ${res.status}): ${rawText}`
-        }
-      ]
-    };
-  }
-
-  let text = rawText;
-  let parsed = null;
-  if (responseFormat === "json" || responseFormat === "verbose_json") {
-    try {
-      parsed = JSON.parse(rawText);
-      if (typeof parsed.text === "string") text = parsed.text;
-    } catch {
-      // keep raw
-    }
-  }
-
-  await appendUsageRecord({
-    tool: "openai_audio_transcribe",
-    pool: "openai_platform_api",
-    model,
-    service_tier: "api",
-    status: "completed"
   });
-
-  return {
-    content: [{ type: "text", text }],
-    structuredContent: parsed || { model, file: resolved, text }
-  };
 }
 
 export async function handleOpenAiAudioSpeech(params, extra) {
-  const apiKey = getOpenAiApiKey();
-  if (!apiKey) return missingApiKeyError();
-
-  const signal = extra?.signal;
-  const cwd = params.cwd ? path.resolve(params.cwd) : process.cwd();
-  const model = params.model || "gpt-4o-mini-tts";
-  const voice = params.voice || "alloy";
-  const responseFormat = params.response_format || "mp3";
-  const resolvedOut = resolvePathFrom(cwd, params.output_path);
-
-  const body = {
-    model,
-    voice,
-    input: params.input,
-    response_format: responseFormat
-  };
-  if (params.instructions) body.instructions = params.instructions;
-  if (typeof params.speed === "number") body.speed = params.speed;
-
-  let res;
-  try {
-    res = await fetchWithRetry(
-      `${getOpenAiBaseUrl()}/audio/speech`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`
-        },
-        body: JSON.stringify(body),
-        signal
-      },
-      {
-        timeoutMs: 180000,
-        maxAttempts: 3,
-        retryStatuses: [429, 503],
-        retryOnTimeout: false
-      }
-    );
-  } catch (err) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: signal?.aborted
-            ? "Audio speech generation cancelled."
-            : `OpenAI TTS API error: ${err?.message || err}`
-        }
-      ]
-    };
-  }
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "");
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: `OpenAI TTS API error (HTTP ${res.status}): ${errText}`
-        }
-      ]
-    };
-  }
-
-  const audioBuf = Buffer.from(await res.arrayBuffer());
-  await fsp.mkdir(path.dirname(resolvedOut), { recursive: true });
-  await fsp.writeFile(resolvedOut, audioBuf);
-
-  await appendUsageRecord({
-    tool: "openai_audio_speech",
-    pool: "openai_platform_api",
-    model,
-    service_tier: "api",
-    status: "completed"
+  return withOpenAI(extra, async (ctx) => {
+    const text = params.input;
+    if (typeof text !== "string" || !text.length || text.length > 4096) {
+      return toolError("Speech input must contain between 1 and 4096 characters.");
+    }
+    const output = outputFilePath(params.cwd, params.output_path);
+    const ext = path.extname(output).slice(1).toLowerCase();
+    const responseFormat = params.response_format || ext || "mp3";
+    if (!speechFormats.has(responseFormat) || (ext && ext !== responseFormat)) {
+      return toolError(`Format mismatch: use a speech output extension matching response_format (mp3, opus, aac, flac, wav or pcm).`);
+    }
+    const file = ext ? output : `${output}.${responseFormat}`;
+    const model = params.model || "gpt-4o-mini-tts";
+    const voice = params.voice || "alloy";
+    const body = { model, voice, input: text, response_format: responseFormat };
+    if (params.instructions) body.instructions = params.instructions;
+    if (typeof params.speed === "number") body.speed = params.speed;
+    const res = await apiRequest(ctx, "/audio/speech", { method: "POST", body, timeoutMs: 180000 });
+    const entry = { tool: "openai_audio_speech", model, tts_characters: text.length };
+    let bytes;
+    try {
+      bytes = Buffer.from(await res.arrayBuffer());
+      await writeLocalFile(file, bytes);
+    } catch (err) {
+      const cost = await recordApiUsage({ ...entry, status: "failed" });
+      return toolError(err.message, cost);
+    }
+    const cost = await recordApiUsage(entry);
+    return toolResult({ model, voice, response_format: responseFormat, output_path: file, bytes: bytes.length, ...cost });
   });
-
-  const payload = {
-    model,
-    voice,
-    response_format: responseFormat,
-    output_path: resolvedOut,
-    bytes: audioBuf.length
-  };
-  return {
-    content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-    structuredContent: payload
-  };
 }
 
-export async function handleOpenAiListModels(params, extra) {
-  const apiKey = getOpenAiApiKey();
-  if (!apiKey) return missingApiKeyError();
-
-  let res;
-  try {
-    res = await fetchWithRetry(
-      `${getOpenAiBaseUrl()}/models`,
-      {
-        headers: { Authorization: `Bearer ${apiKey}` },
-        signal: extra?.signal
-      },
-      { timeoutMs: 60000, maxAttempts: 3 }
-    );
-  } catch (err) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: `OpenAI Models API network error: ${err?.message || err}`
-        }
-      ]
-    };
-  }
-
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    return {
-      isError: true,
-      content: [
-        {
-          type: "text",
-          text: `OpenAI Models API error (HTTP ${res.status}): ${JSON.stringify(data, null, 2)}`
-        }
-      ]
-    };
-  }
-
-  const q = (params?.filter || "").trim().toLowerCase();
-  const ids = (Array.isArray(data.data) ? data.data : [])
-    .map((m) => m.id)
-    .filter((id) => !q || String(id).toLowerCase().includes(q))
-    .sort();
-
-  const payload = { count: ids.length, models: ids };
-  return {
-    content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
-    structuredContent: payload
-  };
+export async function listOpenAIModels(params, extra) {
+  return withOpenAI(extra, async (ctx) => {
+    let cached = modelCache.get(ctx.baseUrl);
+    const credential = createHash("sha256").update(ctx.apiKey).digest("hex");
+    if (!cached || cached.expires <= Date.now() || cached.credential !== credential) {
+      const data = await readJson(await apiRequest(ctx, "/models"));
+      if (!Array.isArray(data.data)) return toolError("OpenAI models response is missing its model list.");
+      const ids = data.data.map((m) => m.id).filter((id) => typeof id === "string").sort();
+      cached = { ids, credential, expires: Date.now() + MODELS_TTL_MS };
+      modelCache.set(ctx.baseUrl, cached);
+    }
+    const filter = (params?.filter || "").trim().toLowerCase();
+    const models = cached.ids.filter((id) => id.toLowerCase().includes(filter));
+    const model_details = models.map((id) => {
+      const shutdown_date = shutdownDates.get(id);
+      if (!shutdown_date) return { id };
+      return { id, shutdown_date, deprecation_note: `Model shutdown date: ${shutdown_date}.` };
+    });
+    return toolResult({ count: models.length, models, model_details });
+  });
 }
+
+export { listOpenAIModels as handleOpenAiListModels };

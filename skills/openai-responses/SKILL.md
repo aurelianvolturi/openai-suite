@@ -1,0 +1,12 @@
+---
+name: openai-responses
+description: Use the OpenAI Responses API for reasoning, streaming, and continued conversations.
+metadata:
+  icon: 💬
+---
+
+# OpenAI Responses
+
+Use `openai-suite_api` with OpenAI Platform API credentials. Prefer `invoke_subagent(TypeName="codex-worker", Model="flash_lite")` for delegated calls. Send `input` and requested model/options to `openai_responses`; SSE streaming can deliver incremental output. Continue a stored response with `previous_response_id`; use `openai_responses_get` to retrieve, `openai_responses_cancel` to cancel an eligible background response, and `openai_responses_compact` to compact context.
+
+Use `store: false` when privacy requires responses not be stored. Stored response retrieval, continuation and background operation can depend on storage; do not promise retrieval or continuation of an unstored response. Report the response ID and any sources or saved output returned.

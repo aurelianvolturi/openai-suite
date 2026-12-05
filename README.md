@@ -1,56 +1,14 @@
 <div align="center">
   <img src="assets/logo.svg" alt="OpenAI & Codex Suite" width="96" height="96" />
   <h1>OpenAI &amp; Codex Suite for Antigravity</h1>
-  <p>
-    <strong>Dual-engine Antigravity plugin &amp; interactive MCP App bridging local Codex CLI (any ChatGPT subscription: Plus / Pro) and OpenAI Platform API (GPT-Image, Responses, Audio) — built for Antigravity and <code>/swarm</code>.</strong>
-  </p>
-  <p>
-    <a href="https://github.com/aurelianvolturi/openai-suite/actions/workflows/ci.yml"><img src="https://github.com/aurelianvolturi/openai-suite/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-    <img src="https://img.shields.io/badge/version-2.0.0-10A37F" alt="Version 2.0.0" />
-    <img src="https://img.shields.io/badge/node-%3E%3D20-2563EB" alt="Node >= 20" />
-    <img src="https://img.shields.io/badge/MCP_Apps-SEP--1865-6366F1" alt="MCP Apps SEP-1865" />
-    <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="MIT License" /></a>
-  </p>
+  <p>Codex CLI and OpenAI Platform API tools, a low-quota worker, and an interactive dashboard.</p>
+  <img src="https://img.shields.io/badge/version-2.1.0-10A37F" alt="Version 2.1.0" />
+  <img src="https://img.shields.io/badge/node-%3E%3D20.3-2563EB" alt="Node >= 20.3" />
 </div>
 
----
+## Quick start
 
-## Overview
-
-**OpenAI & Codex Suite** connects **both** OpenAI billing pools cleanly into [Google Antigravity](https://antigravity.google) without mixing quotas or bloating agent context:
-
-1. **ChatGPT Subscription Pool (`codex login`)** — works with **any** ChatGPT subscription (**Plus**, **Pro 100**, **Pro 200**, **Pro 500**) via your local Codex CLI:
-   - Coding, debugging, refactoring, thread continuation (`codex_resume`), warm-context session branching (`codex_fork`), managed Git worktrees (`worktree: true`), and multi-mode read-only code reviews (`standard`, `adversarial`, `design`, and parallel `two-pass`).
-2. **OpenAI Platform API Pool (`OPENAI_API_KEY`)** — optional, uses your OpenAI Platform API credits:
-   - **Responses API** with automatic async background polling for deep `xhigh`/`max` reasoning, structured JSON Schema outputs, `web_search` with extracted citations, sandboxed `code_interpreter`, vision, and PDF/document inputs.
-   - **GPT-Image API** (`gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, `gpt-image-1.5`) for transparent PNG/WEBP, JPEG, GIF, and scalable SVG generation & editing.
-   - **Audio API** for transcription (`gpt-4o-transcribe` / `whisper-1`) and speech synthesis (`gpt-4o-mini-tts`).
-
-```mermaid
-flowchart LR
-    AGY["Antigravity / /swarm"] --> Guard["hooks.json PreToolUse Guard"]
-    AGY --> Worker["codex-worker (flash_lite)"]
-    AGY --> MCP["openai-suite_bridge MCP Server"]
-    Worker --> MCP
-    MCP --> Codex["Local Codex CLI (ChatGPT Plus / Pro)"]
-    MCP --> OAI["OpenAI Platform API (Responses / GPT-Image / Audio)"]
-    MCP --> UI["Interactive MCP App UI (ui://openai-suite/app.html)"]
-    MCP --> Store["PLUGIN_DATA (jobs + usage.jsonl)"]
-```
-
----
-
-## Quick Start
-
-### Prerequisites
-
-- **Node.js `>= 20`**
-- **Codex CLI** authenticated with your ChatGPT account (`codex login`) — required for `codex_*` tools
-- **OpenAI API Key** *(optional)* — only needed for `openai_*` Platform API tools (`Responses`, `GPT-Image`, `Audio`) or `use_api_key: true`
-
-### Install into Antigravity
-
-Clone directly into Antigravity's global plugins folder and install production dependencies:
+Install Node.js 20.3.0 or later and, for Codex tools, install the Codex CLI and authenticate with `codex login` using your ChatGPT account. Then:
 
 ```bash
 git clone https://github.com/aurelianvolturi/openai-suite.git ~/.gemini/config/plugins/openai-suite
@@ -58,103 +16,76 @@ cd ~/.gemini/config/plugins/openai-suite
 npm ci --omit=dev
 ```
 
-Antigravity automatically discovers plugins placed under `~/.gemini/config/plugins/<name>/` (no manual registration needed). The prebuilt MCP App UI bundle (`ui/dist/app.html`) is included so the interactive dashboard works immediately after `npm ci --omit=dev`.
+Antigravity discovers the plugin in its global plugins directory. Open `customization://openai-suite`, or use **Customizations → Installed → OpenAI & Codex Suite**. In the `api` server's **OpenAI API Key (for OpenAI Platform API)** field, enter your Platform API key, `env` to inherit a shell-exported `OPENAI_API_KEY`, or `skip` for Codex-only use. Antigravity may leave a newly installed plugin disabled until you fill the field and toggle the plugin on. Codex calls use the local ChatGPT subscription login by default.
 
-> **Optional API Key:** Open Antigravity **Customizations → Installed → OpenAI & Codex Suite** and enter your `OPENAI_API_KEY` (or leave it as `skip` if you only want local Codex CLI tools).
-
-### Updating
+After an update, reinstall dependencies and restart `openai-suite_codex` and `openai-suite_api` in MCP Servers settings or reload Antigravity:
 
 ```bash
-cd ~/.gemini/config/plugins/openai-suite
-git pull && npm ci --omit=dev
+git pull
+npm ci --omit=dev
 ```
 
-Then restart `openai-suite_bridge` from **MCP Servers** settings (or reload Antigravity).
+## Two independent MCP servers
 
----
+| Server | Authentication / billing | Tools and loading |
+| --- | --- | --- |
+| `openai-suite_codex` | Local Codex CLI and ChatGPT subscription by default | `codex_run` and `codex_review` eager; `codex_resume`, `codex_fork`, queue, status and worktree tools lazy. Long run, review, resume and fork calls run in the background. |
+| `openai-suite_api` | Optional OpenAI Platform API key | Responses, image, audio and model tools all lazy. Responses, image and audio operations run in the background. |
 
-## Tools Reference
+The split avoids sending API tool schemas to the main model on every turn. Both servers use Node stdio and a 1,800-second timeout.
 
-### ChatGPT Subscription Tools (Local Codex CLI)
+For new coding or investigation tasks use `codex_run`; pass an explicit `cwd`, an appropriate `sandbox`, and optionally `model`, `effort`, `service_tier`, `approval_policy` and `approvals_reviewer`. Use `codex_resume` with the returned `thread_id` for follow-up, or `codex_fork` to branch its context. `worktree: true` requests a managed Git worktree. `codex_queue` supports queue management and `codex_worktrees` worktree inspection. `codex_review` supports standard, adversarial, design and two-pass reviews, including `scope: "files"` with `files` for static file review. It defaults to `service_tier: "fast"`.
 
-| Tool | Loading | Background | Description |
-| :--- | :---: | :---: | :--- |
-| `codex_run` | Eager | Always | Run coding, debugging, or research with dynamic family aliases (`sol`, `astra`, `terra`, `luna`), `effort`, `service_tier`, `sandbox`, `worktree` path/branch surfacing, `lightweight`, `ignore_user_config`, `output_schema_json`, and opt-in `trust`. |
-| `codex_resume` | Eager | Always | Continue an existing Codex thread by `thread_id` or `last: true` (`all: true` to ignore `cwd`), with `sandbox`, `output_schema_json`, `worktree`, and `ignore_user_config`. |
-| `codex_fork` | Lazy | Always | Fork an existing `thread_id` (`codex exec fork`) into an independent branch preserving warm context & prompt cache — ideal for parallel `/swarm` fan-out after a scout pass. |
-| `codex_review` | Eager | Always | Read-only `standard`, `adversarial`, `design`, or parallel `two-pass` (`pass1_mode`: `standard`/`adversarial` + Pass 2 `design`) code review with risk signals, sensitive untracked file exclusion, finding deduplication, and inline Review Viewer UI. |
-| `codex_status` | Lazy | Sync | Async health check: Codex CLI version, auth status, cached models, resolved aliases, API key status, usage telemetry, recent jobs, and optional `diagnose: true` (`codex doctor --json`). |
-| `codex_job_status` | Lazy | Sync | Inspect a recorded job by `job_id` or list recent jobs. |
-| `codex_job_cancel` | Lazy | Sync | Cleanly terminate a running Codex process tree. |
+## Low-quota delegation and swarms
 
-### OpenAI Platform API & Dashboard Tools
+To keep main-model usage small, pass the task, exact `cwd` and options to:
 
-| Tool | Loading | Background | Description |
-| :--- | :---: | :---: | :--- |
-| `openai_suite_dashboard` | Lazy | Sync | Opens the interactive **OpenAI & Codex** MCP App panel in the side pane (`+` menu) or left sidebar (`global` view). |
-| `openai_usage` | Lazy | Sync | Usage telemetry split by ChatGPT subscription vs OpenAI Platform API (`today` / `7d` / `30d` / `all`), with optional `prune_jobs: true`. |
-| `openai_responses` | Lazy | Always | Responses API with automatic async `background` polling + cancel-on-abort for `xhigh`/`max`, strict `output_schema_json`, `web_search` with extracted citations, `code_interpreter`, vision, and PDF/document `file_paths`. |
-| `openai_image_generate` | Lazy | Always | Generate PNG, WEBP, JPEG, GIF, or SVG assets (`gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, `gpt-image-1.5`) with format validation, optional `return_preview`, and inline Asset Preview UI. |
-| `openai_image_edit` | Lazy | Always | Edit, inpaint, or composite local images with optional `mask_path`, `input_fidelity`, `output_compression`, and inline Asset Preview UI. |
-| `openai_audio_transcribe` | Lazy | Sync | Transcribe audio/video files (`gpt-4o-transcribe`, `gpt-4o-mini-transcribe`, `whisper-1`). |
-| `openai_audio_speech` | Lazy | Sync | Synthesize speech audio (`gpt-4o-mini-tts`, `tts-1`, `tts-1-hd`) directly to disk. |
-| `openai_list_models` | Lazy | Sync | List models enabled on your OpenAI Platform API organization. |
+```text
+invoke_subagent(TypeName="codex-worker", Model="flash_lite")
+```
 
-> **App-only UI helpers** (`app_get_dashboard_state`, `app_get_job_detail`, `app_cancel_job`, `app_prune_jobs`, `app_get_image_preview`) are declared with `visibility: ["app"]` — hidden from the model so they add **zero** context-window overhead.
+Always supply `Model="flash_lite"` explicitly. The worker forwards the task to the appropriate inherited MCP server and returns a compact result. Background tools report completion; avoid redundant `codex_status` or `codex_job_status` polling. Use parallel workers or parallel direct `codex_run` calls for parallel Codex work. `/swarm` uses Antigravity workers, defaulting to the coordinator's model, and does not provide native GPT workers; do not override `/swarm` worker models unless the user asks. `workspace: "share"` shares Antigravity directory storage; Codex's `worktree: true` requests a Git worktree. `swarm add{fork}` forks Antigravity worker context, while `codex_fork` forks a Codex thread. A swarm worker without MCP can fall back to local `codex exec`; its sessions are indexed into the dashboard.
 
----
+The guardrail normally asks before `service_tier: "ultrafast"`. Opt out with `OPENAI_SUITE_ALLOW_ULTRAFAST=1` or set `{"allow_ultrafast": true}` in `PLUGIN_DATA/guardrails.json`. `run_workflow` automatically denies `ask` hook decisions, so plan for that when using guarded options. Respect other approval and sandbox settings.
 
-## Interactive MCP App UI
+## OpenAI API
 
-Served from `ui://openai-suite/app.html` (`text/html;profile=mcp-app`) as a single self-contained CSP-compliant HTML bundle that automatically adapts to Antigravity's light/dark theme:
+The `api` server declares the native `OPENAI_API_KEY` setup variable. Antigravity substitutes the form value into `OPENAI_SUITE_API_KEY`, preserving any shell-exported `OPENAI_API_KEY`. The API server uses the first usable key from `OPENAI_SUITE_API_KEY`, the inherited `OPENAI_API_KEY`, or `openai_api_key` in `PLUGIN_DATA/api-config.json`. Set `OPENAI_SUITE_DISABLE_API=1` to disable API functionality. OpenAI Platform API calls are billed separately from ChatGPT subscriptions.
 
-- **Control Panel & Usage Dashboard** (`aux_pane` & `global` sidebar): monitor CLI/API readiness, active & historical jobs, inspect unclipped outputs without extra `read_file` calls, run `codex doctor`, cancel running jobs, prune old logs, and launch `Resume` / `Fork` prompts directly into chat.
-- **Code Review Viewer** (inline on `codex_review`): verdict banner, risk-signal badges, `P0`/`P1`/`P2` severity filters, pass filters (`bugs` / `adversarial` / `design`), live text search, clickable `file:line` jumps into Antigravity's side pane, and one-click **Ask to Fix** handoff.
-- **Visual Asset Preview** (inline on `openai_image_*`): renders generated PNG/WEBP/JPEG/GIF/SVG assets with `checker` / `light` / `dark` backdrop toggles and one-click **Iterate / Edit**.
+`openai_responses` supports SSE streaming, reasoning, structured output and continuation with `previous_response_id`; `openai_responses_get`, `openai_responses_cancel` and `openai_responses_compact` manage response lifecycles. Set `store: false` for privacy when storage is not needed; retrieval, continuation and background operation can depend on stored responses.
 
----
+Use `openai_image_generate` and `openai_image_edit` with `gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, or `gpt-image-1` where available. Supply an output path and the appropriate format and transparency options. Use `openai_audio_transcribe` for speech to text and `openai_audio_speech` for speech output. Plan for the announced January–February 2027 sunsets of `tts-1`, `whisper-1` and `gpt-4o-transcribe*`: migrate transcription to `gpt-transcribe` where available and select a supported TTS model. `openai_list_models` shows models available to your API account.
 
-## Bundled Customizations
+## Dashboard
 
-| Component | Path | Purpose |
-| :--- | :--- | :--- |
-| **Skills** | `skills/codex-rescue/SKILL.md` | Task delegation, debugging, `codex_fork`, and worktree workflows |
-| | `skills/codex-review/SKILL.md` | Cross-model `standard`, `adversarial`, `design`, and `two-pass` reviews |
-| | `skills/codex-swarm/SKILL.md` | Multi-agent `/swarm` orchestration, warm-context forking, and quota discipline across Plus / Pro plans |
-| | `skills/openai-image/SKILL.md` | GPT-Image generation, transparent UI assets, SVG/GIF, and editing |
-| **Subagent** | `agents/codex-worker.md` | Thin `flash_lite` forwarding bridge keeping Antigravity token spend minimal |
-| **Rule** | `rules/AGENTS.md` | Compact always-on billing & tier discipline rule |
-| **Hook** | `hooks.json` + `hooks/pre-tool-guard.mjs` | `PreToolUse` safety guardrail prompting confirmation on `danger-full-access`, `ultrafast`, `use_api_key: true`, or `trust: true` |
+Open `customization://openai-suite` or `openai_suite_dashboard` to view the tabbed OpenAI & Codex Dashboard. It combines live MCP jobs with local Codex CLI jobs indexed from `~/.codex/sessions`, token counts, and an API-equivalent USD cost estimator. For subscription-backed Codex jobs, the estimator is a comparison with API pricing, not the actual ChatGPT subscription bill. The MCP App also provides a review viewer and image preview.
 
----
+## Slash commands
 
-## Security, Reliability & Configuration
+| Command | Purpose |
+| --- | --- |
+| `/codex-rescue` | Delegate coding, debugging and investigation to Codex. |
+| `/codex-review` | Review changes, commits or static files. |
+| `/codex-swarm` | Coordinate parallel Codex and Antigravity workers. |
+| `/openai-image` | Generate or edit image assets. |
+| `/openai-responses` | Use Responses, streaming and conversation continuation. |
+| `/openai-audio` | Transcribe audio or generate speech. |
+| `/openai-dashboard` | Open the jobs and usage dashboard. |
 
-- **Cancellation & Progress:** Honors MCP `extra.signal` (immediately terminating Codex process trees or calling OpenAI `/responses/{id}/cancel`) and streams `notifications/progress` updates.
-- **Non-blocking Event Loop:** All Git, Codex status, and job-list operations are asynchronous; Codex binary resolution is memoized.
-- **Secret & Disk Hygiene:** Untracked sensitive files (`.env*`, `*.pem`, `*.key`, `id_ed25519`, `*credentials*.json`) are excluded from inline review prompts; `PLUGIN_DATA` directories and files use `0700`/`0600` permissions, atomic writes, orphaned `running`-job reconciliation on startup, SHA-256 API-key rotation detection, and automatic log pruning.
-- **Guardrail Hook:** To disable the `PreToolUse` confirmation prompt, set `"enabled": false` in `hooks.json`.
+The plugin also includes the `codex-worker` subagent, a concise always-on rule, and a pre-tool guardrail hook.
 
-### Optional Environment Variables
-
-| Variable | Default | Description |
-| :--- | :--- | :--- |
-| `CODEX_BIN` | Auto-detected | Explicit path to the `codex` binary |
-| `OPENAI_BASE_URL` | `https://api.openai.com/v1` | Custom OpenAI-compatible API base URL |
-| `OPENAI_SUITE_MAX_JOBS` | `100` | Maximum historical job records kept in `PLUGIN_DATA/jobs` |
-| `OPENAI_SUITE_RETENTION_DAYS` | `14` | Maximum age (days) of retained job artifacts |
-| `OPENAI_SUITE_UI_HTML` | `ui/dist/app.html` | Override path to MCP App HTML for rapid UI iteration |
-
----
-
-## Development & Testing
+## Development
 
 ```bash
-npm ci              # Install runtime + devDependencies (esbuild, @modelcontextprotocol/ext-apps)
-npm run build:ui    # Rebuild self-contained ui/dist/app.html
-npm test            # Run unit & MCP protocol integration tests (node --test)
-npm run check       # Syntax checks + full test suite
+npm ci
+npm run start:codex  # stdio MCP server
+npm run start:api    # stdio MCP server
+npm run check:syntax # all scripts/**/*.mjs and hooks/*.mjs
+npm run check:ui     # rebuild and verify the committed UI bundle
+npm test
 ```
+
+CI checks Ubuntu, macOS and Windows with Node 20 and 22; it verifies JSON, syntax, the UI bundle, tests, and both servers' MCP initialization and tool discovery after `npm ci --omit=dev`.
 
 ## License
 

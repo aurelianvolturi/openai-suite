@@ -9,8 +9,11 @@ import { promisify } from "node:util";
 
 import {
   API_CODEX_HOME,
+  API_CONFIG_PATH,
   CODEX_FAMILIES,
-  MODEL_ALIASES
+  GUARDRAILS_CONFIG_PATH,
+  MODEL_ALIASES,
+  PLUGIN_DATA_DIR
 } from "./constants.mjs";
 
 const execFileAsync = promisify(execFile);
@@ -40,8 +43,8 @@ export function compareVersionDesc(aSlug, bSlug) {
   return 0;
 }
 
-export function readModelsCache() {
-  const cachePath = path.join(getCodexHome(), "models_cache.json");
+export function readModelsCache(codexHome = getCodexHome()) {
+  const cachePath = path.join(codexHome, "models_cache.json");
   try {
     const stat = fs.statSync(cachePath);
     const key = `${cachePath}:${stat.mtimeMs}`;
@@ -129,6 +132,9 @@ export async function resolveCodexBinary({ forceRefresh = false } = {}) {
   const home = os.homedir();
   const candidates = [];
   if (process.platform === "win32") {
+    for (const dir of (process.env.PATH || "").split(path.delimiter).filter(Boolean)) {
+      candidates.push(path.join(dir, "codex.exe"), path.join(dir, "codex.cmd"));
+    }
     candidates.push(
       path.join(
         home,
@@ -186,18 +192,32 @@ export async function resolveCodexBinary({ forceRefresh = false } = {}) {
   return "codex";
 }
 
+export function resolveCodexInvocation(bin, args) {
+  if (process.platform === "win32" && /^cmd(?:\.exe)?$/i.test(path.basename(bin))) {
+    throw new Error("Specify the Codex executable or its npm shim.");
+  }
+  if (!/\.(?:cmd|bat)$/i.test(bin)) return { command: bin, args };
+
+  // npm's cmd-shim emits a quoted, literal path relative to %dp0% or %~dp0.
+  // Only extract the JS entry point. Batch commands and expansions never run.
+  const shim = fs.readFileSync(bin, "utf8");
+  const target = shim.match(/"%(?:dp0%|~dp0)[\\/]?([^"%\r\n!]+\.(?:[cm]?js))"\s+%\*/i);
+  if (!target) throw new Error(`Unsupported Windows npm shim: ${bin}`);
+  const script = path.resolve(path.dirname(bin), target[1].replace(/\\/g, path.sep));
+  if (!fs.statSync(script).isFile()) throw new Error(`Invalid npm shim target: ${script}`);
+  return { command: process.execPath, args: [script, ...args] };
+}
+
 export async function runQuickCommand(bin, args, options = {}) {
   try {
-    const needsShell =
-      process.platform === "win32" && /\.(cmd|bat)$/i.test(bin);
-    const { stdout, stderr } = await execFileAsync(bin, args, {
+    const invocation = resolveCodexInvocation(bin, args);
+    const { stdout, stderr } = await execFileAsync(invocation.command, invocation.args, {
       encoding: "utf8",
       windowsHide: true,
       timeout: options.timeout ?? 10000,
       maxBuffer: options.maxBuffer ?? 4 * 1024 * 1024,
       cwd: options.cwd,
       env: options.env,
-      shell: needsShell,
       signal: options.signal
     });
     return {
@@ -216,17 +236,44 @@ export async function runQuickCommand(bin, args, options = {}) {
   }
 }
 
-export function getOpenAiApiKey() {
-  const raw = (process.env.OPENAI_API_KEY || "").trim();
+function usableApiKey(value) {
+  const raw = typeof value === "string" ? value.trim() : "";
   if (
     !raw ||
     raw.startsWith("${") ||
     raw.toLowerCase() === "skip" ||
+    raw.toLowerCase() === "env" ||
     raw.toLowerCase() === "none"
   ) {
     return null;
   }
   return raw;
+}
+
+function readPluginConfig(file) {
+  try {
+    const dir = fs.lstatSync(path.dirname(file));
+    if (!dir.isDirectory() || (process.getuid && dir.uid !== process.getuid())) return null;
+    if (!fs.lstatSync(file).isFile()) return null;
+    return JSON.parse(fs.readFileSync(file, "utf8"));
+  } catch {
+    return null;
+  }
+}
+
+export function getOpenAiApiKey() {
+  // Antigravity puts the setup field in OPENAI_SUITE_API_KEY to preserve the shell key.
+  return usableApiKey(process.env.OPENAI_SUITE_API_KEY) ||
+    usableApiKey(process.env.OPENAI_API_KEY) ||
+    usableApiKey(readPluginConfig(API_CONFIG_PATH)?.openai_api_key);
+}
+
+export function loadGuardrailsConfig({ env = process.env, pluginDataDir = env.PLUGIN_DATA } = {}) {
+  const configPath = pluginDataDir ? path.join(pluginDataDir, "guardrails.json") : GUARDRAILS_CONFIG_PATH;
+  const allowed = /^(?:1|true|yes)$/i.test(String(env.OPENAI_SUITE_ALLOW_ULTRAFAST ?? "").trim()) ||
+    String(env.OPENAI_SUITE_GUARD_ALLOW ?? "").split(",").some(value => value.trim().toLowerCase() === "ultrafast") ||
+    readPluginConfig(configPath)?.allow_ultrafast === true;
+  return { allow_ultrafast: allowed };
 }
 
 export function getOpenAiBaseUrl() {
@@ -243,8 +290,8 @@ export function missingApiKeyError() {
       {
         type: "text",
         text: [
-          "OPENAI_API_KEY is not configured (empty or 'skip').",
-          "Set OPENAI_API_KEY in Antigravity Customizations > Installed > openai-suite to use OpenAI Platform API tools.",
+          "Configure an OpenAI API key for openai-suite to use OpenAI Platform API tools.",
+          "Set the api server's OPENAI_API_KEY field in customization://openai-suite, export OPENAI_API_KEY in your shell before starting Antigravity, or set openai_api_key in PLUGIN_DATA/api-config.json.",
           "Codex CLI tools (codex_run, codex_review, codex_resume, codex_fork) use your local ChatGPT subscription login (Plus / Pro) without an API key."
         ].join("\n")
       }
@@ -252,20 +299,48 @@ export function missingApiKeyError() {
   };
 }
 
-export async function ensurePrivateDir(dirPath) {
-  await fsp.mkdir(dirPath, { recursive: true, mode: 0o700 });
-  try {
-    await fsp.chmod(dirPath, 0o700);
-  } catch {
-    // ignore on platforms without POSIX chmod
+function secureDirectory(dirPath) {
+  fs.mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  if (!fs.lstatSync(dirPath).isDirectory()) {
+    throw new Error(`Expected a private directory, refusing symlink or file: ${dirPath}`);
   }
+  if (process.platform === "win32") return;
+  const fd = fs.openSync(dirPath, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    const stat = fs.fstatSync(fd);
+    if (stat.uid !== process.getuid()) throw new Error(`Private directory has another owner: ${dirPath}`);
+    if ((stat.mode & 0o7777) !== 0o700) fs.fchmodSync(fd, 0o700);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function ensurePrivateDirSync(dirPath) {
+  const root = path.resolve(PLUGIN_DATA_DIR);
+  const resolved = path.resolve(dirPath);
+  const relative = path.relative(root, resolved);
+  if (!relative || relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
+    secureDirectory(resolved);
+    return;
+  }
+  // Secure the shared-host root before creating or following any descendants.
+  let current = root;
+  secureDirectory(current);
+  for (const name of relative.split(path.sep)) {
+    current = path.join(current, name);
+    secureDirectory(current);
+  }
+}
+
+export async function ensurePrivateDir(dirPath) {
+  ensurePrivateDirSync(dirPath);
 }
 
 export async function ensureApiCodexEnv(codexBin) {
   const apiKey = getOpenAiApiKey();
   if (!apiKey) {
     throw new Error(
-      "use_api_key=true requires OPENAI_API_KEY to be configured in openai-suite plugin settings."
+      "use_api_key=true requires an API key in customization://openai-suite or PLUGIN_DATA/api-config.json."
     );
   }
 
@@ -273,6 +348,7 @@ export async function ensureApiCodexEnv(codexBin) {
   const env = {
     ...process.env,
     CODEX_HOME: API_CODEX_HOME,
+    CODEX_API_KEY: apiKey,
     OPENAI_API_KEY: apiKey
   };
 
@@ -292,15 +368,15 @@ export async function ensureApiCodexEnv(codexBin) {
       return env;
     }
 
-    const needsShell =
-      process.platform === "win32" && /\.(cmd|bat)$/i.test(codexBin);
+    const invocation = resolveCodexInvocation(codexBin, [
+      "-c", 'cli_auth_credentials_store="file"', "login", "--with-api-key"
+    ]);
     await new Promise((resolve, reject) => {
       const child = spawn(
-        codexBin,
-        ["-c", 'cli_auth_credentials_store="file"', "login", "--with-api-key"],
+        invocation.command,
+        invocation.args,
         {
           env,
-          shell: needsShell,
           windowsHide: true,
           stdio: ["pipe", "pipe", "pipe"]
         }
@@ -336,8 +412,9 @@ export async function ensureApiCodexEnv(codexBin) {
           );
         }
       });
-      child.stdin.write(`${apiKey}\n`, "utf8");
-      child.stdin.end();
+      child.stdin.on("error", reject);
+      child.stdout.resume();
+      child.stdin.end(`${apiKey}\n`, "utf8");
     });
 
     try {
@@ -352,12 +429,16 @@ export async function ensureApiCodexEnv(codexBin) {
     return env;
   };
 
-  if (!apiCodexInitPromise) {
-    apiCodexInitPromise = initTask().finally(() => {
-      apiCodexInitPromise = null;
-    });
+  // Serialize profile updates, including a key rotation during another login.
+  const pending = apiCodexInitPromise
+    ? apiCodexInitPromise.catch(() => {}).then(initTask)
+    : initTask();
+  apiCodexInitPromise = pending;
+  try {
+    return await pending;
+  } finally {
+    if (apiCodexInitPromise === pending) apiCodexInitPromise = null;
   }
-  return apiCodexInitPromise;
 }
 
 export function parseConfiguredMcpServerNames(tomlContent) {
@@ -433,20 +514,22 @@ export function readConfiguredMcpServerNames() {
   }
 }
 
-export function readCodexConfigSummary() {
-  const codexHome = getCodexHome();
+export function readCodexConfigSummary(codexHome = getCodexHome()) {
   const configPath = path.join(codexHome, "config.toml");
 
   const defaults = {};
-  if (fs.existsSync(configPath)) {
+  try {
     const content = fs.readFileSync(configPath, "utf8");
-    for (const key of ["model", "model_reasoning_effort", "service_tier"]) {
-      const m = content.match(new RegExp(`^\\s*${key}\\s*=\\s*"([^"]+)"`, "m"));
-      if (m) defaults[key] = m[1];
+    for (const line of content.split(/\r?\n/)) {
+      if (/^\s*\[/.test(line)) break;
+      const m = /^\s*(model|model_reasoning_effort|service_tier)\s*=\s*(["'])([^"']+)\2\s*(?:#.*)?$/.exec(line);
+      if (m) defaults[m[1]] = m[3];
     }
+  } catch {
+    // A profile may have no readable config file.
   }
 
-  const models = readModelsCache().map((m) => ({
+  const models = readModelsCache(codexHome).map((m) => ({
     slug: m.slug,
     display_name: m.display_name,
     efforts: Array.isArray(m.supported_reasoning_levels)

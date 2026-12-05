@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import * as esbuild from "esbuild";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pluginRoot = path.resolve(__dirname, "..");
@@ -12,51 +12,21 @@ const srcCss = path.join(__dirname, "src", "styles.css");
 const distDir = path.join(__dirname, "dist");
 const outHtml = path.join(distDir, "app.html");
 
-function resolveEsbuildBinary() {
-  const archMap = { x64: "x64", arm64: "arm64" };
-  const platMap = { linux: "linux", darwin: "darwin", win32: "win32" };
-  const plat = platMap[process.platform];
-  const arch = archMap[process.arch];
-  const exe = process.platform === "win32" ? "esbuild.exe" : "esbuild";
-
-  const candidates = [
-    plat && arch
-      ? path.join(
-          pluginRoot,
-          "node_modules",
-          "@esbuild",
-          `${plat}-${arch}`,
-          "bin",
-          exe
-        )
-      : null,
-    path.join(pluginRoot, "node_modules", ".bin", exe)
-  ].filter(Boolean);
-
-  for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
-  }
-  return "esbuild";
-}
-
-const esbuildBin = resolveEsbuildBinary();
-const bundledJs = execFileSync(
-  esbuildBin,
-  [
-    srcJs,
-    "--bundle",
-    "--format=iife",
-    "--platform=browser",
-    "--target=es2022",
-    "--minify"
-  ],
-  { cwd: pluginRoot, encoding: "utf8", maxBuffer: 10 * 1024 * 1024 }
-);
+const { outputFiles } = await esbuild.build({
+  absWorkingDir: pluginRoot,
+  entryPoints: [srcJs],
+  bundle: true,
+  format: "iife",
+  platform: "browser",
+  target: "es2022",
+  minify: true,
+  write: false
+});
 
 const css = fs.readFileSync(srcCss, "utf8");
 
 // Escape closing </script> tags safely inside inline script
-const safeJs = bundledJs.replace(/<\/script/gi, "<\\/script");
+const safeJs = outputFiles[0].text.replace(/<\/script/gi, "<\\/script");
 
 const html = `<!doctype html>
 <html lang="en">

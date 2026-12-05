@@ -1,9 +1,9 @@
 {
   "mcpServers": {
-    "bridge": {
+    "codex": {
       "command": "node",
       "args": [
-        "${PLUGIN_ROOT}/scripts/mcp-server.mjs"
+        "${PLUGIN_ROOT}/scripts/mcp-codex-server.mjs"
       ],
       "timeoutSeconds": 1800,
       "tools": {
@@ -16,12 +16,31 @@
           "background": "always"
         },
         "codex_resume": {
-          "eager": true,
           "background": "always"
         },
         "codex_fork": {
           "background": "always"
-        },
+        }
+      }
+    },
+    "api": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/scripts/mcp-api-server.mjs"
+      ],
+      "env": {
+        "OPENAI_SUITE_API_KEY": "${OPENAI_API_KEY}"
+      },
+      "variables": [
+        {
+          "name": "OPENAI_API_KEY",
+          "title": "OpenAI API Key (for OpenAI Platform API)",
+          "description": "Used by GPT-Image, Responses API, and Audio tools on the optional api server. Codex CLI tools use your ChatGPT subscription without it. Enter 'env' to inherit shell OPENAI_API_KEY or 'skip' if you only use Codex CLI.",
+          "link": "https://platform.openai.com/api-keys"
+        }
+      ],
+      "timeoutSeconds": 1800,
+      "tools": {
         "openai_responses": {
           "background": "always"
         },
@@ -30,19 +49,14 @@
         },
         "openai_image_edit": {
           "background": "always"
+        },
+        "openai_audio_transcribe": {
+          "background": "always"
+        },
+        "openai_audio_speech": {
+          "background": "always"
         }
-      },
-      "env": {
-        "OPENAI_API_KEY": "${OPENAI_API_KEY}"
-      },
-      "variables": [
-        {
-          "name": "OPENAI_API_KEY",
-          "title": "OpenAI API Key (for OpenAI Platform API)",
-          "description": "Used by GPT-Image generation/editing, OpenAI Responses API, and Audio tools. Codex CLI tools use your local ChatGPT subscription login (Plus / Pro) and work without it — enter 'skip' if you only want Codex CLI right now.",
-          "link": "https://platform.openai.com/api-keys"
-        }
-      ]
+      }
     }
   }
 }

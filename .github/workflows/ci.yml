@@ -7,39 +7,67 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions: { contents: read }
+
 jobs:
   verify:
-    name: Build UI & Run Tests (Node ${{ matrix.node-version }})
-    runs-on: ubuntu-latest
+    name: ${{ matrix.os }} / Node ${{ matrix.node }}
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        node-version: [22, 24]
-
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [20, 22]
+    defaults:
+      run:
+        shell: bash
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: ${{ matrix.node-version }}
+          node-version: ${{ matrix.node }}
           cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
+      - run: npm ci
       - name: Validate JSON manifests
+        run: node -e "for(const f of ['plugin.json','package.json','mcp_config.json','hooks.json']) JSON.parse(require('node:fs').readFileSync(f,'utf8'))"
+      - run: npm run check:syntax
+      - run: npm run check:ui
+      - run: npm test
+      - name: Install production dependencies
+        run: npm ci --omit=dev
+      - name: Smoke test both stdio servers
         run: |
-          node -e '
-            const fs = require("node:fs");
-            for (const f of ["plugin.json", "package.json", "mcp_config.json", "hooks.json"]) {
-              JSON.parse(fs.readFileSync(f, "utf8"));
-              console.log("Valid JSON:", f);
-            }
-          '
-
-      - name: Build MCP App UI bundle
-        run: npm run build:ui
-
-      - name: Run syntax checks & test suite
-        run: npm run check
+          node <<'NODE'
+          const { spawn } = require('node:child_process');
+          async function check(server, expected) {
+            await new Promise((resolve, reject) => {
+              const child = spawn(process.execPath, [`scripts/mcp-${server}-server.mjs`], { stdio: ['pipe', 'pipe', 'pipe'] });
+              let buffer = '', stderr = '', done = false;
+              const timer = setTimeout(() => finish(new Error(`${server}: timed out`)), 15000);
+              function finish(err) { if (done) return; done = true; clearTimeout(timer); child.kill(); err ? reject(err) : resolve(); }
+              function send(id, method, params) { child.stdin.write(JSON.stringify({jsonrpc:'2.0', id, method, params}) + '\n'); }
+              child.on('error', finish);
+              child.on('exit', code => { if (!done) finish(new Error(`${server}: exited ${code}: ${stderr}`)); });
+              child.stderr.on('data', data => { stderr += data; });
+              child.stdout.on('data', data => {
+                buffer += data;
+                let newline;
+                while ((newline = buffer.indexOf('\n')) >= 0) {
+                  const line = buffer.slice(0, newline); buffer = buffer.slice(newline + 1);
+                  if (!line.trim()) continue;
+                  let msg; try { msg = JSON.parse(line); } catch { return finish(new Error(`${server}: invalid protocol output`)); }
+                  if (msg.error) return finish(new Error(`${server}: ${JSON.stringify(msg.error)}`));
+                  if (msg.id === 1) {
+                    child.stdin.write(JSON.stringify({jsonrpc:'2.0',method:'notifications/initialized'}) + '\n');
+                    send(2, 'tools/list', {});
+                  } else if (msg.id === 2) {
+                    if (!msg.result?.tools?.some(tool => tool.name === expected)) return finish(new Error(`${server}: missing ${expected}`));
+                    finish();
+                  }
+                }
+              });
+              send(1, 'initialize', {protocolVersion:'2025-03-26',capabilities:{},clientInfo:{name:'ci-smoke',version:'1.0.0'}});
+            });
+          }
+          Promise.all([check('codex','codex_run'), check('api','openai_responses')]).catch(err => { console.error(err); process.exitCode = 1; });
+          NODE

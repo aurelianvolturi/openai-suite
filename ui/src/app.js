@@ -7,783 +7,1237 @@ import {
 import { z } from "zod";
 
 const root = document.getElementById("root");
-const app = new App(
-  { name: "openai-suite-ui", version: "2.0.0" },
-  {}
-);
+const app = new App({ name: "openai-suite-ui", version: "2.1.0" }, {});
+const views = { dashboard: "Dashboard", code_review: "Review", image_preview: "Images" };
+const periods = ["today", "7d", "30d", "all"];
+const PAGE_SIZE = 30;
+const MAX_PAGE_SIZE = 100;
+const POLL_DELAY = 3500;
 
 const state = {
-  view: "loading", // "loading" | "dashboard" | "code_review" | "image_preview"
+  view: "dashboard",
+  connected: false,
   period: "30d",
+  includeLocalSessions: true,
   dashboard: null,
+  jobsLoadedTarget: PAGE_SIZE,
+  dashboardBusy: false,
+  dashboardError: "",
+  dashboardUnavailable: false,
   review: null,
+  severity: "ALL",
+  pass: "ALL",
+  search: "",
+  selectedFindings: new Set(),
   imagePreview: null,
-  imageUrls: new Map(), // path -> { data_url, loading, error }
-  imageBackdrop: "checker", // "checker" | "dark" | "light"
-  expandedJobId: null,
-  jobDetails: new Map(), // job_id -> detail object
-  sevFilter: "ALL",
-  passFilter: "ALL",
-  searchQuery: "",
-  busy: false,
-  toast: null
+  imageUrls: new Map(),
+  imageBackdrop: "checker",
+  drafts: new Map(),
+  comparisons: new Map(),
+  notices: new Map(),
+  job: null
 };
 
-let toastTimer = null;
+let toolArguments;
+let toolEventSeen = false;
+let toolView;
+let fallbackTimer;
+let dashboardGeneration = 0;
+let dashboardRequest;
+let pollTimer;
+let polling = false;
+let pageInactive = false;
+let toastTimer;
+let jobTriggerId;
 
-function showToast(msg) {
-  state.toast = msg;
-  render();
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => {
-    state.toast = null;
-    render();
-  }, 2600);
+root.innerHTML = `
+  <div class="app-shell">
+    <header class="app-header">
+      <h1>OpenAI &amp; Codex Suite</h1>
+      <div class="tabs" role="tablist" aria-label="Suite views">
+        ${Object.entries(views).map(([view, label]) => `
+          <button type="button" class="tab" id="tab-${view}" role="tab" aria-controls="panel-${view}"
+            data-action="switch-view" data-view="${view}">${label}</button>`).join("")}
+      </div>
+    </header>
+    ${Object.keys(views).map((view) => `
+      <section id="panel-${view}" role="tabpanel" aria-labelledby="tab-${view}" tabindex="0" hidden></section>
+    `).join("")}
+  </div>
+  <dialog class="job-dialog" aria-labelledby="job-dialog-title"></dialog>
+  <div class="toast" role="status" hidden></div>`;
+
+const dialog = root.querySelector("dialog");
+const toast = root.querySelector(".toast");
+const viewTabs = [...root.querySelectorAll(".tab")];
+
+function esc(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
-function esc(str) {
-  return String(str ?? "")
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
+function list(value) {
+  return Array.isArray(value) ? value : [];
 }
 
-function fmtNum(n) {
-  const num = Number(n || 0);
-  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(2)}M`;
-  if (num >= 1_000) return `${(num / 1_000).toFixed(1)}k`;
-  return String(num);
+function string(value) {
+  return typeof value === "string" ? value : "";
+}
+
+const numbers = new Intl.NumberFormat();
+const dollars = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" });
+const percentages = new Intl.NumberFormat(undefined, { style: "percent", maximumFractionDigits: 1 });
+
+function fmtNum(value) {
+  return numbers.format(Number(value) || 0);
+}
+
+function fmtUsd(value) {
+  return value == null || !Number.isFinite(Number(value)) ? "—" : dollars.format(Number(value));
+}
+
+function fmtCache({ input_tokens, cached_input_tokens, cache_hit_ratio, cache_hit_pct } = {}) {
+  const ratio = cache_hit_ratio ?? (cache_hit_pct != null ? cache_hit_pct / 100 :
+    Number(cached_input_tokens || 0) / Number(input_tokens || 0));
+  return percentages.format(Number.isFinite(ratio) ? ratio : 0);
+}
+
+function tokenCount(usage) {
+  return Number(usage?.total_tokens ?? 0) ||
+    Number(usage?.input_tokens || 0) + Number(usage?.output_tokens || 0);
 }
 
 function fmtBytes(bytes) {
-  const b = Number(bytes || 0);
-  if (b >= 1024 * 1024) return `${(b / (1024 * 1024)).toFixed(2)} MB`;
-  if (b >= 1024) return `${(b / 1024).toFixed(1)} KB`;
-  return `${b} B`;
+  if (bytes == null) return "—";
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${bytes} B`;
 }
 
 function fmtTime(iso) {
-  if (!iso) return "";
-  try {
-    const d = new Date(iso);
-    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
-  } catch {
-    return iso;
-  }
+  if (!iso || !Number.isFinite(Date.parse(iso))) return "";
+  return new Date(iso).toLocaleString([], {
+    month: "short", day: "numeric", hour: "2-digit", minute: "2-digit"
+  });
 }
 
-function statusPillClass(status) {
-  switch (status) {
-    case "completed":
-      return "pill-ok";
-    case "running":
-      return "pill-info";
-    case "cancelled":
-    case "timed_out":
-    case "interrupted":
-      return "pill-warn";
-    default:
-      return "pill-err";
-  }
+function fmtDuration(job) {
+  const end = job.finished_at ? Date.parse(job.finished_at) : job.status === "running" ? Date.now() : NaN;
+  const seconds = Math.max(0, Math.floor((end - Date.parse(job.started_at)) / 1000));
+  if (!Number.isFinite(seconds)) return "";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+  return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
 }
 
-function sevPillClass(sev) {
-  if (sev === "P0") return "pill-err";
-  if (sev === "P1") return "pill-warn";
-  return "pill-info";
+function showToast(message) {
+  toast.textContent = message;
+  toast.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { toast.hidden = true; }, 2800);
 }
 
-function canSendMessage() {
-  return Boolean(app.getHostCapabilities()?.message);
+function resultText(result) {
+  return list(result?.content).filter((block) => block?.type === "text")
+    .map((block) => string(block.text)).filter(Boolean).join("\n");
 }
 
 function canCallTools() {
-  return Boolean(app.getHostCapabilities()?.serverTools);
+  return state.connected && Boolean(app.getHostCapabilities()?.serverTools);
 }
 
-async function openFileInAuxPane(absOrRelPath, cwd) {
-  if (!absOrRelPath) return;
-  let fullPath = absOrRelPath;
-  if (!fullPath.startsWith("/") && cwd) {
-    fullPath = `${cwd.replace(/\/+$/, "")}/${fullPath.replace(/^\.\//, "")}`;
+function canRefreshDashboard() {
+  return canCallTools() && !state.dashboardUnavailable;
+}
+
+function canManageJobs() {
+  return canCallTools() && state.dashboard && state.dashboard.can_manage_jobs !== false;
+}
+
+function canSendMessage() {
+  return state.connected && Boolean(app.getHostCapabilities()?.message);
+}
+
+function canAttachContext() {
+  return state.connected && Boolean(app.getHostCapabilities()?.updateModelContext);
+}
+
+async function callTool(name, args, options) {
+  const res = await app.callServerTool({ name, arguments: args }, options);
+  if (res?.isError) throw new Error(resultText(res) || "The server reported an error.");
+  return res?.structuredContent;
+}
+
+function encodePathname(pathname, alreadyEncoded = false) {
+  return pathname.split("/").map((segment, index) => {
+    if (index <= 1 && /^[a-z]:$/i.test(segment)) return segment;
+    const encoded = encodeURIComponent(segment);
+    return alreadyEncoded ? encoded.replace(/%25([\da-f]{2})/gi, "%$1") : encoded;
+  }).join("/");
+}
+
+function fileUri(filename, cwd) {
+  if (/^file:\/\//i.test(filename)) {
+    const [, authority, pathname = "/"] = /^file:\/\/([^/]*)(\/.*)?$/is.exec(filename);
+    return new URL(`file://${authority}${encodePathname(pathname, true)}`).href;
   }
-  const uri = fullPath.startsWith("file://")
-    ? fullPath
-    : `file://${encodeURI(fullPath)}`;
+  if (/^[a-z]:[\\/]/i.test(filename)) {
+    return `file:///${encodePathname(filename.replace(/\\/g, "/"))}`;
+  }
+  if (/^(?:\\\\|\/\/)[^\\/]+[\\/]/.test(filename)) {
+    const [host, ...segments] = filename.slice(2).replace(/\\/g, "/").split("/");
+    return new URL(`file://${host}/${encodePathname(segments.join("/"))}`).href;
+  }
+  if (filename.startsWith("/")) return `file://${encodePathname(filename)}`;
+  if (!cwd) throw new Error("A working directory is required for this relative path.");
+  const base = fileUri(cwd);
+  const relative = /^[a-z]:[\\/]|^file:\/\/\/\w:|^(?:\\\\|\/\/)/i.test(cwd)
+    ? filename.replace(/\\/g, "/") : filename;
+  return new URL(encodePathname(relative), `${base.replace(/\/$/, "")}/`).href;
+}
+
+async function openFileInAuxPane(filename, cwd) {
   try {
-    const res = await app.request(
-      {
-        method: "com.google.antigravity/toggle-aux-pane",
-        params: { tabType: "fileView", uri }
-      },
-      z.object({ isError: z.boolean().optional() }).passthrough()
-    );
-    if (res?.isError) {
-      showToast(`Could not open ${absOrRelPath} in side pane`);
-    }
-  } catch {
-    showToast(`File: ${fullPath}`);
+    const uri = fileUri(filename, cwd);
+    const res = await app.request({
+      method: "com.google.antigravity/toggle-aux-pane",
+      params: { tabType: "fileView", uri }
+    }, z.object({ isError: z.boolean().optional() }).passthrough());
+    if (res?.isError) throw new Error("The host could not open this file.");
+  } catch (error) {
+    showToast(`${error.message} ${filename}`);
   }
 }
 
-async function sendChatPrompt(text) {
-  if (!canSendMessage()) return;
+async function sendChatPrompt(text, { background = false } = {}) {
+  if (!canSendMessage()) return false;
   try {
-    await app.sendMessage({
+    const res = await app.sendMessage({
       role: "user",
-      content: [{ type: "text", text }]
+      content: [{ type: "text", text }],
+      ...(background ? { _meta: { "com.google.antigravity/message": { target: "new" } } } : {})
     });
-    showToast("Sent to conversation");
-  } catch (err) {
-    showToast(`Failed to send: ${err?.message || err}`);
+    if (res?.isError) throw new Error(resultText(res) || "The host rejected the message.");
+    showToast(background ? "Sent to a new conversation" : "Sent to conversation");
+    return true;
+  } catch (error) {
+    showToast(`Send failed. ${error.message}`);
+    return false;
   }
 }
 
-async function refreshDashboard({ diagnose = false } = {}) {
-  if (!canCallTools()) return;
-  state.busy = true;
-  render();
+async function attachContext(text, title) {
+  if (!canAttachContext()) return;
   try {
-    const res = await app.callServerTool({
-      name: "app_get_dashboard_state",
-      arguments: { period: state.period, diagnose }
+    const res = await app.updateModelContext({
+      content: [{ type: "text", text, _meta: { "openai/title": title } }]
     });
-    if (res?.structuredContent) {
-      state.dashboard = res.structuredContent;
-      state.view = "dashboard";
-    }
-  } catch (err) {
-    showToast(`Refresh failed: ${err?.message || err}`);
-  } finally {
-    state.busy = false;
-    render();
+    if (res?.isError) throw new Error(resultText(res) || "The host rejected the context update.");
+    showToast("Attached to context");
+  } catch (error) {
+    showToast(`Context attachment failed. ${error.message}`);
   }
 }
 
-async function loadJobDetail(jobId) {
-  if (state.expandedJobId === jobId) {
-    state.expandedJobId = null;
-    render();
+function invalidateDashboard() {
+  dashboardGeneration += 1;
+  dashboardRequest?.abort();
+  dashboardRequest = null;
+  state.dashboardBusy = false;
+}
+
+function updateDashboard(snapshot) {
+  const previous = new Map(list(state.dashboard?.recent_assets).filter(Boolean).map((asset) =>
+    [imageKey(asset), asset.created_at]));
+  for (const asset of list(snapshot.recent_assets)) {
+    if (asset && previous.has(imageKey(asset)) && previous.get(imageKey(asset)) !== asset.created_at) {
+      invalidateImage(asset);
+    }
+  }
+  state.dashboard = snapshot;
+}
+
+function mergeJobs(pages) {
+  const byId = new Map();
+  for (const jobs of pages) {
+    for (const job of list(jobs)) if (job?.job_id) byId.set(job.job_id, job);
+  }
+  return [...byId.values()].sort((a, b) =>
+    Number(b.status === "running") - Number(a.status === "running") ||
+    string(b.updated_at || b.finished_at || b.started_at)
+      .localeCompare(string(a.updated_at || a.finished_at || a.started_at))
+  );
+}
+
+async function refreshDashboard({ diagnose = false, more = false, quiet = false } = {}) {
+  if (!canRefreshDashboard()) return;
+  invalidateDashboard();
+  const generation = dashboardGeneration;
+  const request = new AbortController();
+  dashboardRequest = request;
+  state.dashboardBusy = !quiet;
+  state.dashboardError = "";
+  if (state.view === "dashboard" && !quiet) render();
+  const previous = state.dashboard;
+  try {
+    const args = { period: state.period, include_local_sessions: state.includeLocalSessions, diagnose };
+    const getPage = async (limit, offset, includeDiagnostics = false) => {
+      const page = await callTool("app_refresh_dashboard",
+        { ...args, diagnose: includeDiagnostics && diagnose, limit, offset }, { signal: request.signal });
+      if (!Array.isArray(page?.recent_jobs)) throw new Error("No dashboard data was returned.");
+      return page;
+    };
+    const shown = list(previous?.recent_jobs).length;
+    const target = more ? shown + PAGE_SIZE : state.jobsLoadedTarget;
+    let snapshot = await getPage(more ? PAGE_SIZE : Math.min(target, MAX_PAGE_SIZE), more ? shown : 0, true);
+    let jobs = mergeJobs(more ? [previous?.recent_jobs, snapshot.recent_jobs] : [snapshot.recent_jobs]);
+    if (more && jobs.length < Math.min(target, snapshot.total_jobs_count)) {
+      snapshot = await getPage(Math.min(target, MAX_PAGE_SIZE), 0);
+      jobs = mergeJobs([snapshot.recent_jobs]);
+    }
+    let offset = jobs.length;
+    while (offset < Math.min(target, snapshot.total_jobs_count)) {
+      const page = await getPage(Math.min(MAX_PAGE_SIZE, target - offset), offset);
+      if (!page.recent_jobs.length) break;
+      jobs = mergeJobs([jobs, page.recent_jobs]);
+      offset += page.recent_jobs.length;
+    }
+    if (generation !== dashboardGeneration) return;
+    updateDashboard({
+      ...snapshot,
+      recent_jobs: jobs,
+      doctor: snapshot.doctor ?? previous?.doctor
+    });
+    state.jobsLoadedTarget = target;
+  } catch (error) {
+    if (generation !== dashboardGeneration) return;
+    if (/^(?:MCP error -32602: )?Tool app_refresh_dashboard (?:not found|disabled)[.!]?$/i.test(error.message.trim())) {
+      state.dashboardUnavailable = true;
+    } else {
+      state.dashboardError = error.message;
+    }
+  } finally {
+    if (generation === dashboardGeneration) {
+      state.dashboardBusy = false;
+      dashboardRequest = null;
+      if (state.view === "dashboard" || state.view === "image_preview") render();
+      schedulePoll();
+    }
+  }
+}
+
+function schedulePoll() {
+  const active = (canRefreshDashboard() && Number(state.dashboard?.active_job_count) > 0) ||
+    state.job?.job.status === "running";
+  if (!active || document.hidden || pageInactive || !canCallTools()) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
     return;
   }
-  state.expandedJobId = jobId;
-  render();
-  if (!canCallTools()) return;
-  try {
-    const res = await app.callServerTool({
-      name: "app_get_job_detail",
-      arguments: { job_id: jobId }
-    });
-    if (res?.structuredContent?.job) {
-      state.jobDetails.set(jobId, res.structuredContent.job);
-      render();
+  if (pollTimer || polling) return;
+  pollTimer = setTimeout(async () => {
+    pollTimer = null;
+    polling = true;
+    try {
+      await Promise.all([
+        dashboardRequest || !canRefreshDashboard() ? null : refreshDashboard({ quiet: true }),
+        state.job?.job.status === "running" ? refreshJob(state.job, { live: true }) : null
+      ]);
+    } finally {
+      polling = false;
+      schedulePoll();
     }
-  } catch (err) {
-    showToast(`Failed to load job: ${err?.message || err}`);
+  }, POLL_DELAY);
+}
+
+function stopPolling() {
+  clearTimeout(pollTimer);
+  pollTimer = null;
+}
+
+function hidePage() {
+  pageInactive = true;
+  clearTimeout(fallbackTimer);
+  stopPolling();
+  invalidateDashboard();
+}
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    stopPolling();
+    return;
+  }
+  schedulePoll();
+});
+window.addEventListener("pagehide", hidePage);
+window.addEventListener("beforeunload", hidePage);
+window.addEventListener("pageshow", () => {
+  pageInactive = false;
+  schedulePoll();
+});
+
+function selectView(view) {
+  if (!Object.hasOwn(views, view) || view === state.view) return;
+  invalidateDashboard();
+  state.view = view;
+  if (state.job) closeJob();
+  render();
+  if (view === "dashboard" || view === "image_preview" && !Array.isArray(state.dashboard?.recent_assets)) {
+    void refreshDashboard({ quiet: Boolean(state.dashboard) });
   }
 }
 
-async function cancelJob(jobId) {
-  if (!canCallTools()) return;
+function openJob(jobId) {
+  const summary = list(state.dashboard?.recent_jobs).find((job) => job.job_id === jobId);
+  if (!summary) return;
+  const current = { job: summary, loading: true };
+  state.job = current;
+  jobTriggerId = jobId;
+  renderJobDialog();
+  dialog.showModal();
+  void refreshJob(current);
+  schedulePoll();
+}
+
+function closeJob() {
+  if (dialog.open) dialog.close();
+  state.job = null;
+  schedulePoll();
+}
+
+dialog.addEventListener("close", () => {
+  if (dialog.open) return;
+  state.job = null;
+  const trigger = root.querySelector(`[data-focus="${CSS.escape(`job-${jobTriggerId}`)}"]`);
+  if (state.view === "dashboard") trigger?.focus({ preventScroll: true });
+  schedulePoll();
+});
+
+async function refreshJob(current, { live = false } = {}) {
+  if (current.refreshing) return;
+  current.refreshing = true;
+  const jobId = current.job.job_id;
+  const loadTail = async () => {
+    try {
+      const tail = await callTool("app_tail_job_log", { job_id: jobId, tail_lines: 80, max_chars: 16000 });
+      if (!tail) throw new Error("No log data was returned.");
+      current.tail = tail;
+      current.tailError = "";
+    } catch (error) {
+      current.tailError = error.message;
+    }
+    if (state.job === current) renderJobDialog();
+  };
+  const loadDetail = async () => {
+    try {
+      if (!canCallTools()) throw new Error("Job details are unavailable in this host.");
+      const result = await callTool("app_get_job_detail", { job_id: jobId });
+      if (!result?.job) throw new Error("No job details were returned.");
+      const status = current.job.status === "cancelled" ? "cancelled" : result.job.status;
+      current.job = { ...current.job, ...result.job, status };
+      current.error = "";
+    } catch (error) {
+      current.error = error.message;
+    } finally {
+      current.loading = false;
+      if (state.job === current) renderJobDialog();
+    }
+  };
   try {
-    await app.callServerTool({
-      name: "app_cancel_job",
-      arguments: { job_id: jobId }
-    });
-    showToast(`Cancelled ${jobId}`);
-    await refreshDashboard();
-  } catch (err) {
-    showToast(`Cancel failed: ${err?.message || err}`);
+    await Promise.all([loadDetail(), canCallTools() ? loadTail() : null]);
+  } finally {
+    current.refreshing = false;
+    if (state.job === current && live) schedulePoll();
+  }
+}
+
+async function cancelJob() {
+  const current = state.job;
+  if (!current || current.cancelling) return;
+  current.cancelling = true;
+  renderJobDialog();
+  try {
+    const result = await callTool("app_cancel_job", { job_id: current.job.job_id });
+    if (result?.cancelled === true) {
+      current.job = { ...current.job, status: "cancelled", finished_at: new Date().toISOString() };
+      current.cancelNotice = { title: "Job cancelled", tone: "info" };
+      showToast("Job cancelled");
+    } else {
+      current.cancelNotice = { title: "The job is no longer running.", tone: "warning" };
+      showToast("The job is no longer running.");
+    }
+    if (state.job === current) renderJobDialog();
+    await Promise.all([refreshJob(current), refreshDashboard({ quiet: true })]);
+  } catch (error) {
+    current.cancelNotice = { title: "Cancel failed", text: error.message, tone: "error" };
+    showToast(`Cancel failed. ${error.message}`);
+  } finally {
+    current.cancelling = false;
+    if (state.job === current) renderJobDialog();
   }
 }
 
 async function pruneOldJobs() {
-  if (!canCallTools()) return;
   try {
-    const res = await app.callServerTool({
-      name: "app_prune_jobs",
-      arguments: {}
-    });
-    const info = res?.structuredContent;
-    showToast(
-      `Pruned ${info?.removed_jobs ?? 0} jobs (${info?.removed_files ?? 0} files)`
-    );
+    const result = await callTool("app_prune_jobs", {});
+    if (!result) throw new Error("No prune result was returned.");
+    showToast(`Pruned ${fmtNum(result.removed_jobs)} jobs and ${fmtNum(result.removed_files)} files`);
     await refreshDashboard();
-  } catch (err) {
-    showToast(`Prune failed: ${err?.message || err}`);
+  } catch (error) {
+    showToast(`Prune failed. ${error.message}`);
   }
 }
 
-async function loadImagePreviews(savedFiles) {
-  if (!canCallTools()) return;
-  for (const item of savedFiles || []) {
-    if (!item?.path || state.imageUrls.has(item.path)) continue;
-    state.imageUrls.set(item.path, { loading: true });
-    render();
-    try {
-      const res = await app.callServerTool({
-        name: "app_get_image_preview",
-        arguments: { file_path: item.path }
-      });
-      if (res?.structuredContent?.data_url) {
-        state.imageUrls.set(item.path, {
-          loading: false,
-          data_url: res.structuredContent.data_url,
-          mime: res.structuredContent.mime
-        });
-      } else {
-        state.imageUrls.set(item.path, {
-          loading: false,
-          error: res?.content?.[0]?.text || "Preview unavailable"
-        });
-      }
-    } catch (err) {
-      state.imageUrls.set(item.path, {
-        loading: false,
-        error: err?.message || "Failed to load preview"
-      });
-    }
-    render();
-  }
+function statusPill(status) {
+  const styles = { running: "pill-info live", completed: "pill-ok", cancelled: "pill-warn",
+    timed_out: "pill-warn", interrupted: "pill-warn", failed: "pill-err" };
+  return `<span class="pill ${styles[status] || ""}">${esc(string(status).replaceAll("_", " ") || "unknown")}</span>`;
 }
 
-function ingestStructuredPayload(sc) {
-  if (!sc || typeof sc !== "object") return;
-  if (sc.view === "code_review") {
-    state.review = sc;
-    state.view = "code_review";
-    render();
-  } else if (sc.view === "image_preview") {
-    state.imagePreview = sc;
-    state.view = "image_preview";
-    render();
-    loadImagePreviews(sc.saved_files);
-  } else if (sc.view === "dashboard" || sc.codex_binary || sc.recent_jobs) {
-    state.dashboard = sc;
-    if (sc.usage_summary?.period) state.period = sc.usage_summary.period;
-    state.view = "dashboard";
-    render();
-  }
+function kv(label, value) {
+  return `<div class="kv-row"><span class="k">${esc(label)}</span><span class="v">${esc(value)}</span></div>`;
+}
+
+function dashboardControls() {
+  return `<div class="toolbar">
+    <button class="btn" data-action="refresh" data-focus="refresh" ${state.dashboardBusy ? "disabled" : ""}>Refresh</button>
+    <button class="btn" data-action="doctor" data-focus="doctor" ${state.dashboardBusy ? "disabled" : ""}>Doctor</button>
+    ${canManageJobs() ? `<button class="btn" data-action="prune" data-focus="prune" ${state.dashboardBusy ? "disabled" : ""}>Prune old jobs</button>` : ""}
+  </div>`;
+}
+
+function renderUsage(summary) {
+  const sub = summary?.pools?.chatgpt_subscription || {};
+  const api = summary?.pools?.openai_platform_api || {};
+  const totals = summary?.totals || {};
+  const breakdown = list(summary?.by_model_costs);
+  return `
+    <div class="section-header">
+      <h2>Token usage and estimated costs</h2>
+      <div class="toolbar usage-toolbar">
+        <label>Period <select class="select" data-action="period" data-focus="period" ${canRefreshDashboard() ? "" : "disabled"}>
+          ${periods.map((period) => `<option value="${period}" ${state.period === period ? "selected" : ""}>${period}</option>`).join("")}
+        </select></label>
+        <label class="check"><input type="checkbox" data-action="include-cli" data-focus="include-cli"
+          ${state.includeLocalSessions ? "checked" : ""} ${canRefreshDashboard() ? "" : "disabled"}> Include local CLI sessions</label>
+      </div>
+    </div>
+    <div class="grid usage-grid">
+      <div class="card usage-card">
+        <h3 class="card-title">ChatGPT Subscription (Codex)</h3>
+        <div class="cost-label">Est. API-equivalent</div>
+        <div class="metric-big">${fmtUsd(sub.estimated_api_usd ?? totals.subscription_api_equivalent_usd)}</div>
+        ${kv("Calls", `${fmtNum(sub.calls)} (${fmtNum(sub.mcp_calls ?? sub.calls)} MCP + ${fmtNum(sub.local_cli_calls)} CLI)`)}
+        ${kv("Total tokens", fmtNum(tokenCount(sub)))}
+        ${kv("Input / Cached tokens", `${fmtNum(sub.input_tokens)} / ${fmtNum(sub.cached_input_tokens)}`)}
+        ${kv("Output / Reasoning tokens", `${fmtNum(sub.output_tokens)} / ${fmtNum(sub.reasoning_output_tokens)}`)}
+        ${kv("Cache hit", fmtCache(sub))}
+        ${kv("Cache savings", fmtUsd(sub.cache_savings_usd))}
+      </div>
+      <div class="card usage-card">
+        <h3 class="card-title">OpenAI Platform API</h3>
+        <div class="cost-label">Est. API spend</div>
+        <div class="metric-big">${fmtUsd(api.estimated_usd ?? totals.platform_api_usd)}</div>
+        ${kv("Calls", fmtNum(api.calls))}
+        ${kv("Total tokens", fmtNum(tokenCount(api)))}
+        ${kv("Input / Output tokens", `${fmtNum(api.input_tokens)} / ${fmtNum(api.output_tokens)}`)}
+        ${kv("Images generated", fmtNum(api.images_generated))}
+        ${kv("Audio calls", fmtNum(api.audio_calls))}
+      </div>
+    </div>
+    <p class="sub pricing-note">Estimated using configurable API pricing table</p>
+    <div class="table-wrap" role="region" aria-label="Cost by model" tabindex="0" data-focus="model-table">
+      <table class="cost-table">
+        <caption>Cost by model</caption>
+        <thead><tr><th scope="col">Model</th><th scope="col">Pool</th><th scope="col">Calls</th>
+          <th scope="col">Tokens</th><th scope="col">Cache %</th><th scope="col">Est. $</th></tr></thead>
+        <tbody>
+          ${breakdown.length ? breakdown.map((model) => `<tr>
+            <th scope="row">${esc(model.model)}</th>
+            <td>${esc(({ chatgpt_subscription: "Subscription", openai_platform_api: "Platform API" })[model.pool] || model.pool)}</td>
+            <td>${fmtNum(model.calls)}</td><td>${fmtNum(tokenCount(model))}</td>
+            <td>${fmtCache(model)}</td><td>${fmtUsd(model.estimated_api_usd ?? model.estimated_usd)}</td>
+          </tr>`).join("") : '<tr><td colspan="6">No model usage in this period.</td></tr>'}
+        </tbody>
+      </table>
+    </div>`;
 }
 
 function renderDashboard() {
   const d = state.dashboard;
-  if (!d) {
-    return `<div class="empty">Loading OpenAI &amp; Codex Suite status...</div>`;
-  }
-  const sub = d.usage_summary?.pools?.chatgpt_subscription || {};
-  const api = d.usage_summary?.pools?.openai_platform_api || {};
+  const commands = canRefreshDashboard() ? dashboardControls() : "";
+  const error = state.dashboardError ? notice("Refresh failed", state.dashboardError, "error") : "";
+  if (!d) return `${commands}${error}${!error && !state.notices.has("dashboard") ?
+    `<div class="empty">${state.dashboardUnavailable ? "Dashboard tools are unavailable in this host."
+      : state.connected ? "Loading OpenAI &amp; Codex Suite status…" : "Connecting to OpenAI &amp; Codex Suite…"}</div>` : ""}`;
+  const jobs = list(d.recent_jobs);
+  const total = d.total_jobs_count ?? jobs.length;
+  const ready = d.codex_installed && d.codex_authenticated;
   const families = d.resolved_family_models || {};
-  const jobs = d.recent_jobs || [];
-
-  const subTiers = Object.entries(sub.by_tier || {})
-    .map(([k, v]) => `${k}: ${v}`)
-    .join(" · ");
-
-  const jobsHtml =
-    jobs.length === 0
-      ? `<div class="empty">No Codex jobs recorded yet.</div>`
-      : jobs
-          .map((j) => {
-            const isExp = state.expandedJobId === j.job_id;
-            const detail = state.jobDetails.get(j.job_id);
-            const totTok =
-              (j.usage?.input_tokens || 0) + (j.usage?.output_tokens || 0);
-            return `
-              <div class="job-row" data-action="toggle-job" data-job-id="${esc(j.job_id)}">
-                <div class="job-row-top">
-                  <div class="job-row-left">
-                    <span class="pill ${statusPillClass(j.status)}">${esc(j.status)}</span>
-                    <strong>${esc(j.subcommand)}</strong>
-                    <span class="mono">${esc(j.model)}</span>
-                    ${j.service_tier && j.service_tier !== "(codex config default)" ? `<span class="pill">${esc(j.service_tier)}</span>` : ""}
-                    ${j.retries_429 > 0 ? `<span class="pill pill-warn">429×${j.retries_429}</span>` : ""}
-                  </div>
-                  <div class="toolbar">
-                    <span class="sub">${esc(fmtTime(j.started_at))}</span>
-                    ${
-                      j.status === "running"
-                        ? `<button class="btn btn-danger btn-sm" data-action="cancel-job" data-job-id="${esc(j.job_id)}">Cancel</button>`
-                        : ""
-                    }
-                  </div>
-                </div>
-                <div class="job-row-meta">
-                  <span class="mono">${esc(j.job_id)}</span>
-                  ${j.thread_id ? `<span class="mono">thread: ${esc(j.thread_id.slice(0, 12))}</span>` : ""}
-                  ${totTok > 0 ? `<span>${fmtNum(totTok)} tok (${fmtNum(j.usage?.cached_input_tokens)} cached)</span>` : ""}
-                  ${j.files_changed_count > 0 ? `<span>${j.files_changed_count} file(s)</span>` : ""}
-                  ${j.worktree_path ? `<span class="pill pill-info">worktree</span>` : ""}
-                </div>
-                ${isExp ? renderJobDetail(j, detail) : ""}
-              </div>`;
-          })
-          .join("");
-
   return `
-    <div class="header">
-      <div class="brand">
-        <div class="brand-mark">OS</div>
-        <div>
-          <h1>OpenAI &amp; Codex Suite</h1>
-          <div class="sub">ChatGPT Subscription (Plus / Pro) + OpenAI Platform API</div>
-        </div>
-      </div>
-      <div class="toolbar">
-        <select class="select" data-action="change-period">
-          ${["today", "7d", "30d", "all"]
-            .map(
-              (p) =>
-                `<option value="${p}" ${state.period === p ? "selected" : ""}>${p}</option>`
-            )
-            .join("")}
-        </select>
-        <button class="btn" data-action="refresh" ${state.busy ? "disabled" : ""}>Refresh</button>
-        <button class="btn" data-action="doctor" ${state.busy ? "disabled" : ""}>Doctor</button>
-        <button class="btn" data-action="prune" ${state.busy ? "disabled" : ""}>Prune Old</button>
-      </div>
-    </div>
-
-    <div class="grid">
-      <div class="card">
-        <div class="card-title">
-          <span>Codex CLI (ChatGPT Subscription)</span>
-          <span class="pill ${d.codex_version ? "pill-ok" : "pill-err"}">${d.codex_version ? "Ready" : "Missing"}</span>
-        </div>
-        <div class="kv-row"><span class="k">Version</span><span class="v">${esc(d.codex_version || "not found")}</span></div>
-        <div class="kv-row"><span class="k">Auth</span><span class="v">${esc(d.codex_auth_status || "unknown")}</span></div>
-        <div class="kv-row"><span class="k">Defaults</span><span class="v">${esc(d.codex_defaults?.model || "default")} / ${esc(d.codex_defaults?.model_reasoning_effort || "-")}</span></div>
-        <div class="kv-row"><span class="k">Families</span><span class="v">sol→${esc(families.sol)} · astra→${esc(families.astra)}</span></div>
-      </div>
-
-      <div class="card">
-        <div class="card-title">
-          <span>Subscription Usage (${esc(state.period)})</span>
-          <span class="pill pill-info">${sub.calls || 0} calls</span>
-        </div>
-        <div class="metric-big">${fmtNum((sub.input_tokens || 0) + (sub.output_tokens || 0))} <span class="sub">tokens</span></div>
-        <div class="kv-row"><span class="k">Input / Cached</span><span class="v">${fmtNum(sub.input_tokens)} / ${fmtNum(sub.cached_input_tokens)}</span></div>
-        <div class="kv-row"><span class="k">Output / Reason</span><span class="v">${fmtNum(sub.output_tokens)} / ${fmtNum(sub.reasoning_output_tokens)}</span></div>
-        ${subTiers ? `<div class="kv-row"><span class="k">Tiers</span><span class="v">${esc(subTiers)}</span></div>` : ""}
-      </div>
-
-      <div class="card">
-        <div class="card-title">
-          <span>OpenAI Platform API (${esc(state.period)})</span>
-          <span class="pill ${d.openai_api_key_configured ? "pill-ok" : "pill-warn"}">${d.openai_api_key_configured ? "Key Set" : "No Key"}</span>
-        </div>
-        <div class="metric-big">${api.calls || 0} <span class="sub">calls · ${api.images_generated || 0} img</span></div>
-        <div class="kv-row"><span class="k">Input / Output</span><span class="v">${fmtNum(api.input_tokens)} / ${fmtNum(api.output_tokens)}</span></div>
-        <div class="kv-row"><span class="k">Audio Calls</span><span class="v">${api.audio_calls || 0}</span></div>
-        <div class="kv-row"><span class="k">Endpoint</span><span class="v">${esc(d.openai_base_url || "")}</span></div>
-      </div>
-    </div>
-
-    ${
-      d.doctor
-        ? `<div class="card" style="margin-bottom:14px">
-            <div class="card-title"><span>Codex Doctor Diagnostics</span></div>
-            <pre class="pre-box">${esc(JSON.stringify(d.doctor, null, 2))}</pre>
-          </div>`
-        : ""
-    }
-
     <div class="section-header">
-      <h2>Recent Codex Jobs (${jobs.length})</h2>
-      <span class="sub">${d.active_job_count || 0} running</span>
+      <h2>Connection status</h2>${commands}
     </div>
-    <div class="list">${jobsHtml}</div>
-  `;
-}
-
-function renderJobDetail(summary, detail) {
-  if (!detail) {
-    return `<div class="detail-panel"><span class="sub">Loading job details...</span></div>`;
-  }
-  const files = (detail.files_changed || []).slice(0, 12);
-  return `
-    <div class="detail-panel" data-stop-prop="true">
-      <div class="kv-row"><span class="k">Working Dir</span><span class="v">${esc(detail.cwd)}</span></div>
-      ${detail.thread_id ? `<div class="kv-row"><span class="k">Thread ID</span><span class="v">${esc(detail.thread_id)}</span></div>` : ""}
-      ${detail.parent_thread_id ? `<div class="kv-row"><span class="k">Forked From</span><span class="v">${esc(detail.parent_thread_id)}</span></div>` : ""}
-      ${detail.worktree_path ? `<div class="kv-row"><span class="k">Worktree</span><span class="v">${esc(detail.worktree_path)} ${detail.worktree_branch ? `(${esc(detail.worktree_branch)})` : ""}</span></div>` : ""}
-      ${files.length ? `<div class="kv-row"><span class="k">Files Touched</span><span class="v">${esc(files.join(", "))}</span></div>` : ""}
-      <div class="toolbar" style="margin-top:8px">
-        ${
-          canSendMessage() && detail.thread_id
-            ? `<button class="btn btn-sm" data-action="resume-thread" data-thread-id="${esc(detail.thread_id)}" data-cwd="${esc(detail.cwd || "")}">Resume in Chat</button>
-               <button class="btn btn-sm" data-action="fork-thread" data-thread-id="${esc(detail.thread_id)}" data-cwd="${esc(detail.cwd || "")}">Fork Thread</button>`
-            : ""
-        }
-        ${
-          detail.output_file
-            ? `<button class="btn btn-sm" data-action="open-file" data-file="${esc(detail.output_file)}">Open Output File</button>`
-            : ""
-        }
-      </div>
-      ${
-        detail.final_message
-          ? `<pre class="pre-box">${esc(detail.final_message)}</pre>`
-          : detail.errors?.length
-            ? `<pre class="pre-box">${esc(detail.errors.join("\n"))}</pre>`
-            : ""
-      }
-    </div>`;
-}
-
-function renderCodeReview() {
-  const r = state.review;
-  if (!r) return `<div class="empty">No review data loaded.</div>`;
-
-  const allFindings = Array.isArray(r.findings) ? r.findings : [];
-  const passes = [
-    ...new Set(allFindings.map((f) => f.pass).filter(Boolean))
-  ];
-  const q = state.searchQuery.trim().toLowerCase();
-
-  const filtered = allFindings.filter((f) => {
-    if (state.sevFilter !== "ALL" && f.severity !== state.sevFilter) return false;
-    if (state.passFilter !== "ALL" && f.pass !== state.passFilter) return false;
-    if (q) {
-      const hay = `${f.file} ${f.title} ${f.detail} ${f.fix}`.toLowerCase();
-      if (!hay.includes(q)) return false;
-    }
-    return true;
-  });
-
-  const primaryThread = r.thread_id || r.jobs?.[0]?.thread_id || "";
-
-  return `
-    <div class="header">
-      <div class="brand">
-        <div class="brand-mark">CR</div>
-        <div>
-          <h1>Codex Code Review (${esc(r.mode || "standard")})</h1>
-          <div class="sub mono">${esc(r.cwd || "")}</div>
-        </div>
-      </div>
+    ${error}
+    <div class="card status-card">
       <div class="toolbar">
-        ${canCallTools() ? `<button class="btn" data-action="open-dashboard">Dashboard</button>` : ""}
+        <span class="pill ${ready ? "pill-ok" : d.codex_installed ? "pill-warn" : "pill-err"}">
+          ${ready ? "Ready" : d.codex_installed ? "Sign-in required" : "Codex unavailable"}
+        </span>
+        <span class="pill ${d.openai_api_key_configured ? "pill-ok" : "pill-warn"}">
+          ${d.openai_api_key_configured ? "API key configured" : "No API key"}
+        </span>
       </div>
+      ${kv("Codex version", d.codex_version || "Unavailable")}
+      ${kv("Authentication", d.codex_auth_status || "Unknown")}
+      ${kv("Codex defaults", [d.codex_defaults?.model, d.codex_defaults?.model_reasoning_effort].filter(Boolean).join(" / ") || "Default")}
+      ${families.sol || families.astra ? kv("Model families", [families.sol, families.astra].filter(Boolean).join(" · ")) : ""}
+      ${d.openai_base_url ? kv("API endpoint", d.openai_base_url) : ""}
     </div>
-
-    <div class="verdict-banner verdict-${esc(r.verdict || "NEEDS_CHANGES")}">
-      <div class="verdict-title">
-        <span>${esc(r.verdict || "REVIEW")}</span>
-        <span class="pill">${allFindings.length} finding(s)</span>
-        ${(r.risk_signals || []).map((s) => `<span class="pill pill-warn">${esc(s)}</span>`).join("")}
-      </div>
-      <div style="margin-top:6px;white-space:pre-wrap">${esc(r.summary || "")}</div>
-      ${
-        r.usage
-          ? `<div class="sub" style="margin-top:6px">Tokens: ${fmtNum(r.usage.input_tokens)} in (${fmtNum(r.usage.cached_input_tokens)} cached) · ${fmtNum(r.usage.output_tokens)} out</div>`
-          : ""
-      }
+    ${d.doctor ? `<details class="card section-gap"><summary>Codex Doctor diagnostics</summary>
+      <pre class="pre-box">${esc(JSON.stringify(d.doctor, null, 2))}</pre></details>` : ""}
+    ${renderUsage(d.usage_summary)}
+    <div class="section-header">
+      <h2>Recent Codex Jobs <span class="sub">(showing ${fmtNum(jobs.length)} of ${fmtNum(total)} · ${fmtNum(d.active_job_count)} running)</span></h2>
     </div>
-
-    <div class="filter-bar">
-      ${["ALL", "P0", "P1", "P2"]
-        .map(
-          (sev) =>
-            `<button class="btn btn-sm ${state.sevFilter === sev ? "btn-active" : ""}" data-action="filter-sev" data-sev="${sev}">${sev}</button>`
-        )
-        .join("")}
-      ${
-        passes.length > 1
-          ? ["ALL", ...passes]
-              .map(
-                (p) =>
-                  `<button class="btn btn-sm ${state.passFilter === p ? "btn-active" : ""}" data-action="filter-pass" data-pass="${esc(p)}">${esc(p)}</button>`
-              )
-              .join("")
-          : ""
-      }
-      <input class="search-input" type="search" placeholder="Filter by file, title, or detail..." value="${esc(state.searchQuery)}" data-action="search-findings" />
-    </div>
-
     <div class="list">
-      ${
-        filtered.length === 0
-          ? `<div class="empty">No findings match the current filter.</div>`
-          : filtered
-              .map((f, idx) => {
-                const loc = f.file
-                  ? `${f.file}${f.line ? `:${f.line}` : ""}`
-                  : "?";
-                return `
-                  <div class="finding-card">
-                    <div class="finding-head">
-                      <div class="job-row-left">
-                        <span class="pill ${sevPillClass(f.severity)}">${esc(f.severity || "P2")}</span>
-                        ${f.pass ? `<span class="pill">${esc(f.pass)}</span>` : ""}
-                        <button class="finding-loc" data-action="open-file" data-file="${esc(f.file || "")}" data-cwd="${esc(r.cwd || "")}">${esc(loc)}</button>
-                      </div>
-                      ${
-                        canSendMessage()
-                          ? `<button class="btn btn-sm btn-primary" data-action="fix-finding" data-idx="${idx}" data-thread="${esc(primaryThread)}">Ask to Fix</button>`
-                          : ""
-                      }
-                    </div>
-                    <div class="finding-title">${esc(f.title || "")}</div>
-                    <div style="margin-top:4px;color:var(--tx-2)">${esc(f.detail || "")}</div>
-                    ${f.fix ? `<div class="finding-fix"><strong>Fix:</strong> ${esc(f.fix)}</div>` : ""}
-                  </div>`;
-              })
-              .join("")
-      }
+      ${jobs.length ? jobs.map((job) => `
+        <button type="button" class="job-row" data-action="open-job" data-job-id="${esc(job.job_id)}"
+          data-focus="job-${esc(job.job_id)}" aria-haspopup="dialog">
+          <span class="job-row-top">
+            <span class="job-row-left">
+              ${statusPill(job.status)}
+              <span class="pill source-pill">${job.source === "codex-cli" ? "CLI" : "MCP"}</span>
+              <strong>${esc(job.model || "Codex")}</strong>
+              ${job.subcommand ? `<span class="sub">${esc(job.subcommand)}</span>` : ""}
+            </span>
+          </span>
+          <span class="job-row-meta">
+            <span>${esc([job.effort, job.service_tier].filter(Boolean).join(" · ") || "Default settings")}</span>
+            <span>${job.usage ? fmtNum(tokenCount(job.usage)) : "—"} tokens</span>
+            <span>Est. ${fmtUsd(job.estimated_api_usd)}</span>
+            ${job.retries_429 > 0 ? `<span class="pill pill-warn">${fmtNum(job.retries_429)} retries</span>` : ""}
+          </span>
+          <span class="job-row-meta">
+            <span class="mono">${esc(job.job_id)}</span>
+            <span>${esc([fmtTime(job.started_at), fmtDuration(job)].filter(Boolean).join(" · "))}</span>
+          </span>
+        </button>`).join("") : '<div class="empty">No Codex jobs recorded yet.</div>'}
     </div>
-
-    ${
-      Array.isArray(r.next_steps) && r.next_steps.length > 0
-        ? `<div class="card" style="margin-top:12px">
-            <div class="card-title"><span>Next Steps</span></div>
-            <ul style="margin:0;padding-left:18px">
-              ${r.next_steps.map((s) => `<li>${esc(s)}</li>`).join("")}
-            </ul>
-          </div>`
-        : ""
-    }
-  `;
+    ${jobs.length < total && canRefreshDashboard() ? `<button class="btn section-gap" data-action="load-more"
+      data-focus="load-more" ${state.dashboardBusy ? "disabled" : ""}>Load more</button>` : ""}`;
 }
 
-function renderImagePreview() {
-  const img = state.imagePreview;
-  if (!img) return `<div class="empty">No generated assets loaded.</div>`;
-  const files = img.saved_files || [];
-  const stageClass =
-    state.imageBackdrop === "dark"
-      ? "stage-dark"
-      : state.imageBackdrop === "light"
-        ? "stage-light"
-        : "stage-checker";
-
-  return `
-    <div class="header">
-      <div class="brand">
-        <div class="brand-mark">AI</div>
-        <div>
-          <h1>GPT-Image ${img.operation === "edit" ? "Edit" : "Generation"}</h1>
-          <div class="sub">${esc(img.model)} · ${esc(img.output_format)}</div>
-        </div>
+function renderJobDialog() {
+  const current = state.job;
+  if (!current) return;
+  const detail = current.job;
+  const files = list(detail.files_changed).slice(0, 12);
+  const errors = Array.isArray(detail.errors) ? detail.errors.join("\n") : string(detail.errors);
+  const tail = current.tail;
+  const tailText = tail?.text || list(tail?.lines).join("\n");
+  const live = detail.status === "running";
+  const log = dialog.querySelector(".log-tail");
+  const keepScroll = log && log.scrollHeight - log.clientHeight - log.scrollTop > 12;
+  const logScroll = log?.scrollTop;
+  redraw(dialog, `
+    <div class="dialog-header">
+      <div><h2 id="job-dialog-title">Codex job details</h2><div class="sub mono">${esc(detail.job_id)}</div></div>
+      <button class="btn" data-action="close-job" data-focus="close-job" autofocus>Close</button>
+    </div>
+    <div class="dialog-body">
+      <div class="toolbar">${statusPill(detail.status)}
+        <span class="pill source-pill">${detail.source === "codex-cli" ? "CLI" : "MCP"}</span>
       </div>
-      <div class="toolbar">
-        ${["checker", "light", "dark"]
-          .map(
-            (b) =>
-              `<button class="btn btn-sm ${state.imageBackdrop === b ? "btn-active" : ""}" data-action="set-backdrop" data-backdrop="${b}">${b}</button>`
-          )
-          .join("")}
-        ${canCallTools() ? `<button class="btn btn-sm" data-action="open-dashboard">Dashboard</button>` : ""}
+      ${current.loading ? '<p class="sub" role="status">Loading job details…</p>' : ""}
+      ${current.error ? notice("Job details unavailable", current.error, "error") : ""}
+      ${current.cancelNotice ? notice(current.cancelNotice.title, current.cancelNotice.text, current.cancelNotice.tone) : ""}
+      ${detail.cwd ? kv("Working directory", detail.cwd) : ""}
+      ${detail.thread_id ? kv("Thread ID", detail.thread_id) : ""}
+      ${detail.parent_thread_id ? kv("Forked from", detail.parent_thread_id) : ""}
+      ${detail.worktree_path ? kv("Worktree", [detail.worktree_path, detail.worktree_branch].filter(Boolean).join(" · ")) : ""}
+      ${detail.model ? kv("Model", detail.model) : ""}
+      ${detail.usage ? kv("Tokens", fmtNum(tokenCount(detail.usage))) : ""}
+      ${kv("Est. API-equivalent", fmtUsd(detail.estimated_api_usd))}
+      ${files.length ? kv("Files touched", files.join(", ")) : ""}
+      <div class="toolbar section-gap">
+        ${live && detail.source !== "codex-cli" && canManageJobs() ?
+          `<button class="btn btn-danger" data-action="cancel-job" data-focus="cancel-job" ${current.cancelling ? "disabled" : ""}>Cancel</button>` : ""}
+        ${canSendMessage() && detail.thread_id ? `
+          <button class="btn btn-primary" data-action="resume-thread" data-focus="resume-thread">Resume in chat</button>
+          <button class="btn" data-action="fork-thread" data-focus="fork-thread">Fork thread</button>` : ""}
+        ${detail.output_file ? `<button class="btn" data-action="open-file" data-file="${esc(detail.output_file)}">Open output file</button>` : ""}
       </div>
-    </div>
-
-    <div class="card" style="margin-bottom:12px">
-      <div class="card-title"><span>Prompt</span></div>
-      <div>${esc(img.prompt || "")}</div>
-    </div>
-
-    <div class="asset-grid">
-      ${files
-        .map((f) => {
-          const entry = state.imageUrls.get(f.path);
-          return `
-            <div class="card">
-              <div class="asset-stage ${stageClass}">
-                ${
-                  entry?.data_url
-                    ? `<img src="${entry.data_url}" alt="${esc(f.path)}" />`
-                    : entry?.error
-                      ? `<span class="sub">${esc(entry.error)}</span>`
-                      : `<span class="sub">Loading preview...</span>`
-                }
-              </div>
-              <div class="kv-row" style="margin-top:8px">
-                <span class="k">File</span>
-                <span class="v">${esc(f.path)}</span>
-              </div>
-              <div class="kv-row">
-                <span class="k">Size</span>
-                <span class="v">${fmtBytes(f.bytes)}</span>
-              </div>
-              <div class="toolbar" style="margin-top:8px">
-                <button class="btn btn-sm" data-action="open-file" data-file="${esc(f.path)}">Open File</button>
-                ${
-                  canSendMessage()
-                    ? `<button class="btn btn-sm btn-primary" data-action="iterate-image" data-file="${esc(f.path)}">Iterate / Edit</button>`
-                    : ""
-                }
-              </div>
-            </div>`;
-        })
-        .join("")}
-    </div>
-  `;
+      ${detail.final_message ? `<h3>Final message</h3><pre class="pre-box">${esc(detail.final_message)}</pre>` : ""}
+      ${errors ? `<h3>Errors</h3><pre class="pre-box">${esc(errors)}</pre>` : ""}
+      <h3>Live Log Tail ${tail?.truncated ? '<span class="sub">· latest lines</span>' : ""}</h3>
+      ${current.tailError ? notice("Log unavailable", current.tailError, "error") : ""}
+      <pre class="pre-box log-tail" tabindex="0" data-focus="log-tail" aria-label="Job log">${esc(tailText ||
+        (tail || current.tailError ? "No log lines available." : "Waiting for log…"))}</pre>
+    </div>`, ".dialog-body");
+  const nextLog = dialog.querySelector(".log-tail");
+  nextLog.scrollTop = keepScroll ? logScroll : nextLog.scrollHeight;
 }
 
-function render() {
-  let content = "";
-  if (state.view === "code_review") {
-    content = renderCodeReview();
-  } else if (state.view === "image_preview") {
-    content = renderImagePreview();
-  } else if (state.view === "dashboard") {
-    content = renderDashboard();
-  } else {
-    content = `<div class="empty">Connecting to OpenAI &amp; Codex Suite...</div>`;
-  }
-
-  root.innerHTML = `<div class="app-shell">${content}</div>${
-    state.toast ? `<div class="toast">${esc(state.toast)}</div>` : ""
-  }`;
+function findingPasses(finding) {
+  return [...new Set([string(finding.pass), ...list(finding.passes).map(string)]
+    .flatMap((pass) => pass.split("+")).map((pass) => pass.trim()).filter(Boolean))];
 }
 
-root.addEventListener("click", (e) => {
-  const target = e.target.closest("[data-action]");
-  if (!target) return;
-  const action = target.dataset.action;
-
-  if (action === "cancel-job") {
-    e.stopPropagation();
-    cancelJob(target.dataset.jobId);
-    return;
-  }
-  if (action === "toggle-job") {
-    if (e.target.closest("[data-stop-prop]")) return;
-    loadJobDetail(target.dataset.jobId);
-    return;
-  }
-  if (action === "refresh") {
-    refreshDashboard({ diagnose: false });
-  } else if (action === "doctor") {
-    refreshDashboard({ diagnose: true });
-  } else if (action === "prune") {
-    pruneOldJobs();
-  } else if (action === "open-dashboard") {
-    state.view = "dashboard";
-    refreshDashboard({ diagnose: false });
-  } else if (action === "filter-sev") {
-    state.sevFilter = target.dataset.sev;
-    render();
-  } else if (action === "filter-pass") {
-    state.passFilter = target.dataset.pass;
-    render();
-  } else if (action === "set-backdrop") {
-    state.imageBackdrop = target.dataset.backdrop;
-    render();
-  } else if (action === "open-file") {
-    e.stopPropagation();
-    openFileInAuxPane(target.dataset.file, target.dataset.cwd);
-  } else if (action === "resume-thread") {
-    e.stopPropagation();
-    sendChatPrompt(
-      `Continue Codex thread \`${target.dataset.threadId}\` in \`${target.dataset.cwd}\` via \`codex_resume\`.`
-    );
-  } else if (action === "fork-thread") {
-    e.stopPropagation();
-    sendChatPrompt(
-      `Fork Codex thread \`${target.dataset.threadId}\` in \`${target.dataset.cwd}\` via \`codex_fork\` to explore an alternative approach.`
-    );
-  } else if (action === "iterate-image") {
-    e.stopPropagation();
-    sendChatPrompt(
-      `Edit the generated image at \`${target.dataset.file}\` using \`openai_image_edit\`: `
-    );
-  } else if (action === "fix-finding") {
-    e.stopPropagation();
-    const r = state.review;
-    const allFindings = Array.isArray(r?.findings) ? r.findings : [];
-    const q = state.searchQuery.trim().toLowerCase();
-    const filtered = allFindings.filter((f) => {
-      if (state.sevFilter !== "ALL" && f.severity !== state.sevFilter) return false;
-      if (state.passFilter !== "ALL" && f.pass !== state.passFilter) return false;
-      if (q) {
-        const hay = `${f.file} ${f.title} ${f.detail} ${f.fix}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
+function normalizeReview(review) {
+  const sources = [...list(review.pass_summaries), ...list(review.jobs)].filter(Boolean);
+  const findings = list(review.findings)
+    .filter((finding) => finding && typeof finding === "object" &&
+      [finding.file, finding.title, finding.detail, finding.fix].some(string))
+    .map((finding, index) => {
+      const passes = findingPasses(finding);
+      const passThread = passes.map((pass) => sources.find((source) => source.pass === pass && source.thread_id))
+        .find(Boolean)?.thread_id;
+      return {
+        index, passes, line: finding.line,
+        file: string(finding.file), title: string(finding.title), detail: string(finding.detail),
+        fix: string(finding.fix), severity: string(finding.severity) || "P2",
+        thread_id: string(finding.thread_id) || passThread || (passes.length ? "" : string(review.thread_id))
+      };
     });
-    const finding = filtered[Number(target.dataset.idx)];
-    if (!finding) return;
-    const loc = `${finding.file || "?"}${finding.line ? `:${finding.line}` : ""}`;
-    const threadHint = target.dataset.thread
-      ? ` (you may continue Codex thread \`${target.dataset.thread}\`)`
-      : "";
-    sendChatPrompt(
-      `Please fix this ${finding.severity} review finding at \`${loc}\`${threadHint}:\n- **${finding.title}**: ${finding.detail}\n- Suggested fix: ${finding.fix || "N/A"}`
-    );
+  return { ...review, findings };
+}
+
+function findingLocation(finding) {
+  return finding.file ? `${finding.file}${finding.line ? `:${finding.line}` : ""}` : "";
+}
+
+function findingText(finding) {
+  return [
+    `[${finding.severity}] ${finding.title}`,
+    findingLocation(finding),
+    finding.detail,
+    finding.fix ? `Suggested fix: ${finding.fix}` : "",
+    finding.thread_id ? `Codex thread: ${finding.thread_id}` : ""
+  ].filter(Boolean).join("\n");
+}
+
+function renderReview() {
+  const review = state.review;
+  if (!review) return state.notices.has("code_review") ? "" : '<div class="empty">No review loaded.</div>';
+  const all = review.findings;
+  const passes = [...new Set(all.flatMap((finding) => finding.passes))];
+  const query = state.search.trim().toLowerCase();
+  const findings = all.filter((finding) =>
+    (state.severity === "ALL" || finding.severity === state.severity) &&
+    (state.pass === "ALL" || finding.passes.includes(state.pass)) &&
+    (!query || findingText(finding).toLowerCase().includes(query))
+  );
+  const verdict = ["APPROVE", "NEEDS_CHANGES", "BLOCK"].includes(review.verdict) ? review.verdict : "REVIEW";
+  const risks = list(review.risk_signals).map(string).filter(Boolean);
+  const skipped = list(review.skipped_sensitive_files).map(string).filter(Boolean);
+  const passSummaries = list(review.pass_summaries).filter((pass) => pass && typeof pass === "object");
+  const warnings = list(review.warnings).map(string).filter(Boolean);
+  const next = list(review.next_steps).map(string).filter(Boolean);
+  const count = state.selectedFindings.size;
+  return `
+    <div class="section-header"><div><h2>Codex Code Review</h2><div class="sub mono">${esc(review.cwd)}</div></div></div>
+    ${review.partial ? notice("Partial review", [
+      ...list(review.failed_passes).map((pass) => `Failed pass: ${pass}`), ...warnings
+    ].join("\n"), "warning") : ""}
+    <div class="verdict-banner verdict-${verdict}">
+      <div class="verdict-title">${esc(verdict.replaceAll("_", " "))}
+        <span class="pill">${fmtNum(all.length)} findings</span>
+      </div>
+      ${review.summary ? `<div class="review-summary">${esc(review.summary)}</div>` : ""}
+      ${review.usage ? `<div class="sub">${fmtNum(tokenCount(review.usage))} tokens · ${fmtNum(review.usage.cached_input_tokens)} cached</div>` : ""}
+      ${risks.length ? `<div class="toolbar section-gap"><strong>Risk signals</strong>
+        ${risks.map((risk) => `<span class="pill pill-warn">${esc(risk)}</span>`).join("")}</div>` : ""}
+    </div>
+    ${passSummaries.length ? `<section class="card review-meta"><h3 class="card-title">Pass summaries</h3>
+      ${passSummaries.map((pass) => `<div class="pass-summary">
+        <strong>${esc(pass.pass)}</strong> ${pass.status ? statusPill(pass.status) : ""}
+        <span class="sub">${esc(pass.model)}</span>
+        ${pass.summary ? `<div class="review-summary">${esc(pass.summary)}</div>` : ""}
+      </div>`).join("")}</section>` : ""}
+    ${skipped.length ? `<details class="card review-meta"><summary>Skipped sensitive files (${skipped.length})</summary>
+      <ul>${skipped.map((file) => `<li>${esc(file)}</li>`).join("")}</ul></details>` : ""}
+    <div class="filter-bar">
+      <label>Severity <select class="select" data-action="filter-sev" data-focus="severity">
+        ${["ALL", "P0", "P1", "P2"].map((severity) => `<option value="${severity}"
+          ${state.severity === severity ? "selected" : ""}>${severity === "ALL" ? "All" : severity}</option>`).join("")}
+      </select></label>
+      ${passes.length ? `<label>Pass <select class="select" data-action="filter-pass" data-focus="pass">
+        ${["ALL", ...passes].map((pass) => `<option value="${esc(pass)}"
+          ${state.pass === pass ? "selected" : ""}>${esc(pass === "ALL" ? "All" : pass)}</option>`).join("")}
+      </select></label>` : ""}
+      <input class="search-input" type="search" aria-label="Search findings" placeholder="Search findings"
+        value="${esc(state.search)}" data-action="search-findings" data-focus="search-findings">
+      ${canAttachContext() ? `<button class="btn" data-action="attach-findings" data-focus="attach-findings"
+        ${count ? "" : "disabled"}>Attach to Context${count ? ` (${count})` : ""}</button>` : ""}
+    </div>
+    <div class="list">
+      ${findings.length ? findings.map((finding) => `
+        <article class="finding-card">
+          <div class="finding-head">
+            <div class="job-row-left">
+              ${canAttachContext() ? `<input type="checkbox" aria-label="Select ${esc(finding.title || findingLocation(finding) || "finding")}"
+                data-action="select-finding" data-index="${finding.index}" data-focus="select-${finding.index}"
+                ${state.selectedFindings.has(finding.index) ? "checked" : ""}>` : ""}
+              <span class="pill ${finding.severity === "P0" ? "pill-err" : finding.severity === "P1" ? "pill-warn" : "pill-info"}">${esc(finding.severity)}</span>
+              ${finding.passes.map((pass) => `<span class="pill">${esc(pass)}</span>`).join("")}
+              ${finding.file ? `<button class="finding-loc" data-action="open-file" data-file="${esc(finding.file)}"
+                data-cwd="${esc(review.cwd)}" data-focus="file-${finding.index}">${esc(findingLocation(finding))}</button>` : ""}
+            </div>
+          </div>
+          ${finding.title ? `<h3 class="finding-title">${esc(finding.title)}</h3>` : ""}
+          ${finding.detail ? `<div class="review-summary">${esc(finding.detail)}</div>` : ""}
+          ${finding.fix ? `<div class="finding-fix"><strong>Suggested fix</strong><div>${esc(finding.fix)}</div></div>` : ""}
+          ${canSendMessage() ? `<div class="toolbar section-gap">
+            <button class="btn btn-sm" data-action="fix-finding" data-index="${finding.index}">Ask to Fix</button>
+            <button class="btn btn-sm btn-primary" data-action="fix-background" data-index="${finding.index}">Fix in Background</button>
+          </div>` : ""}
+        </article>`).join("") : `<div class="empty">${all.length ? "No findings match the current filter." : "No findings in this review."}</div>`}
+    </div>
+    ${next.length ? `<div class="card section-gap"><h3 class="card-title">Next steps</h3>
+      <ul>${next.map((step) => `<li>${esc(step)}</li>`).join("")}</ul></div>` : ""}`;
+}
+
+function imageItems() {
+  const image = state.imagePreview;
+  const gallery = list(state.dashboard?.recent_assets).filter((item) => item?.path);
+  const recent = new Map();
+  for (const asset of gallery) if (!recent.has(asset.path)) recent.set(asset.path, asset);
+  const current = list(image?.saved_files).filter((item) => item?.path).map((item) => ({
+    ...recent.get(item.path),
+    operation: image.operation,
+    model: image.model,
+    prompt: image.prompt,
+    source_image_path: image.source_image_path || recent.get(item.path)?.source_image_path,
+    ...item
+  }));
+  const shown = new Set(current.map((item) => item.path));
+  return { current, gallery: [...recent.values()].filter((item) => !shown.has(item.path)) };
+}
+
+function imageSource(asset) {
+  const id = asset.source_asset_id;
+  const path = string(asset.source_image_path);
+  if (!id && (!path || path === asset.path)) return null;
+  if (id) return { asset_id: id, path: path || id, key: `asset:${id}` };
+  const manifestId = asset.asset_id || asset.id;
+  const original = list(state.dashboard?.recent_assets).find((item) => item?.path === path);
+  if (original?.asset_id) return { ...original, key: `asset:${original.asset_id}` };
+  if (manifestId) return { asset_id: manifestId, path, source: true, key: `source:${manifestId}` };
+  return { path, key: path };
+}
+
+function imageKey(asset) {
+  const id = asset.asset_id || asset.id;
+  return id ? `asset:${id}` : asset.path;
+}
+
+function invalidateImage(asset) {
+  const id = asset.asset_id || asset.id;
+  state.imageUrls.delete(imageKey(asset));
+  state.imageUrls.delete(asset.path);
+  if (id) state.imageUrls.delete(`source:${id}`);
+}
+
+function imageDataUrl(data) {
+  return /^data:image\/[a-z\d.+-]+;base64,[a-z\d+/=]+$/i.test(string(data)) ? data : "";
+}
+
+async function loadImage({ key, path, asset_id: id, source }) {
+  if (!canCallTools() || state.imageUrls.has(key)) return;
+  const request = { loading: true };
+  state.imageUrls.set(key, request);
+  let preview;
+  try {
+    const data = id ? await callTool("app_get_image_asset", { asset_id: id, ...(source ? { source: true } : {}) })
+      : await callTool("app_get_image_preview", { file_path: path });
+    const dataUrl = imageDataUrl(data?.data_url);
+    if (!dataUrl) throw new Error("No image preview was returned.");
+    preview = { dataUrl };
+  } catch (error) {
+    preview = { error: error.message };
   }
+  if (state.imageUrls.get(key) !== request) return;
+  state.imageUrls.set(key, preview);
+  if (state.view === "image_preview") render();
+}
+
+const previewObserver = typeof IntersectionObserver === "function" ? new IntersectionObserver((entries) => {
+  for (const { target, isIntersecting } of entries) {
+    if (!isIntersecting) continue;
+    previewObserver.unobserve(target);
+    requestImagePreviews(target);
+  }
+}, { rootMargin: "160px" }) : null;
+
+function requestImagePreviews(target) {
+  const { current, gallery } = imageItems();
+  const asset = [...current, ...gallery].find((item) => imageKey(item) === target.dataset.assetKey);
+  if (!asset) return;
+  void loadImage({ ...asset, asset_id: asset.asset_id || asset.id, key: imageKey(asset) });
+  const source = imageSource(asset);
+  if (source) void loadImage(source);
+}
+
+function renderImageCard(asset) {
+  const key = imageKey(asset);
+  const source = imageSource(asset);
+  const image = state.imageUrls.get(key);
+  const before = state.imageUrls.get(source?.key);
+  const compare = image?.dataUrl && before?.dataUrl;
+  const position = state.comparisons.get(asset.path) ?? 50;
+  const filename = asset.path.split(/[\\/]/).at(-1);
+  return `<article class="card image-card" data-image-path="${esc(asset.path)}">
+    <div class="asset-stage stage-${state.imageBackdrop}" data-asset-key="${esc(key)}">
+      ${compare ? `<div class="compare" style="--split: ${position}%">
+        <div class="compare-images">
+          <img data-image-key="${esc(key)}" alt="After edit">
+          <img class="compare-before" data-image-key="${esc(source.key)}" alt="Before edit">
+          <span class="compare-line" aria-hidden="true"></span>
+          <span class="compare-tag before-tag">Before</span><span class="compare-tag after-tag">After</span>
+        </div>
+        <input type="range" min="0" max="100" value="${position}" aria-label="Before and after comparison"
+          data-action="compare" data-focus="compare-${esc(asset.path)}">
+      </div>` : image?.dataUrl ? `<img data-image-key="${esc(key)}" alt="${esc(filename)}">`
+        : `<span class="sub">${esc(image?.error || (canCallTools() ? "Loading preview…" : "Preview unavailable in this host."))}</span>`}
+    </div>
+    ${source && before?.error ? '<div class="sub section-gap">Source image preview unavailable.</div>' : ""}
+    <h3 class="image-name" title="${esc(asset.path)}">${esc(filename)}</h3>
+    <div class="sub mono image-path">${esc(asset.path)}</div>
+    <div class="sub image-meta">${esc([asset.model, asset.operation === "edit" ? "Edited" : "", fmtBytes(asset.bytes)].filter(Boolean).join(" · "))}</div>
+    ${asset.prompt ? `<details class="image-meta"><summary>Prompt</summary><div class="review-summary">${esc(asset.prompt)}</div></details>` : ""}
+    <form class="image-actions" data-image-edit>
+      ${canSendMessage() ? `<input class="search-input" name="prompt" required aria-label="Edit prompt for ${esc(filename)}"
+        placeholder="Describe an edit" value="${esc(state.drafts.get(asset.path))}"
+        data-action="image-draft" data-focus="draft-${esc(asset.path)}">` : ""}
+      <div class="toolbar">
+        ${canSendMessage() ? '<button class="btn btn-primary" type="submit">Send Edit</button>' : ""}
+        <button class="btn" type="button" data-action="open-file" data-file="${esc(asset.path)}">Open File</button>
+        ${canAttachContext() ? '<button class="btn" type="button" data-action="attach-image">Attach to Context</button>' : ""}
+      </div>
+    </form>
+  </article>`;
+}
+
+function renderImages() {
+  const { current, gallery } = imageItems();
+  const errors = list(state.imagePreview?.download_errors).map(string).filter(Boolean);
+  return `
+    <div class="section-header">
+      <h2>Image gallery</h2>
+      <div class="toolbar" aria-label="Image backdrop">
+        ${["checker", "light", "dark"].map((backdrop) => `<button class="btn btn-sm ${state.imageBackdrop === backdrop ? "btn-active" : ""}"
+          aria-pressed="${state.imageBackdrop === backdrop}" data-action="set-backdrop" data-backdrop="${backdrop}"
+          data-focus="backdrop-${backdrop}">${backdrop === "checker" ? "Checker" : backdrop === "light" ? "Light" : "Dark"}</button>`).join("")}
+      </div>
+    </div>
+    ${errors.length ? notice("Some images could not be saved", errors.join("\n"), "warning") : ""}
+    ${state.dashboardError && !state.dashboard ? notice("Gallery unavailable", state.dashboardError, "error") : ""}
+    ${current.length ? `<div class="asset-grid">${current.map(renderImageCard).join("")}</div>` : ""}
+    ${gallery.length ? `<div class="section-header"><h2>Recent assets</h2></div>
+      <div class="asset-grid">${gallery.map(renderImageCard).join("")}</div>` : ""}
+    ${!current.length && !gallery.length && !state.notices.has("image_preview") && !state.dashboardError
+      ? `<div class="empty">${dashboardRequest ? "Loading recent assets…" : state.dashboardUnavailable
+        ? "The recent image gallery is unavailable in this host." : "No generated assets yet."}</div>` : ""}`;
+}
+
+function notice(title, text, tone) {
+  return `<div class="notice notice-${esc(tone)}" role="${tone === "error" ? "alert" : "status"}">
+    <strong>${esc(title)}</strong>${text ? `<pre>${esc(text)}</pre>` : ""}
+  </div>`;
+}
+
+const markup = new WeakMap();
+function redraw(container, html, scrollSelector) {
+  if (markup.get(container) === html) return;
+  markup.set(container, html);
+  const active = container.contains(document.activeElement) ? document.activeElement : null;
+  const focusKey = active?.dataset.focus;
+  const selection = active instanceof HTMLInputElement ? [active.selectionStart, active.selectionEnd] : [];
+  const scrollTop = scrollSelector ? container.querySelector(scrollSelector)?.scrollTop : null;
+  container.innerHTML = html;
+  if (focusKey) {
+    const replacement = container.querySelector(`[data-focus="${CSS.escape(focusKey)}"]`);
+    replacement?.focus({ preventScroll: true });
+    if (selection[0] != null) replacement?.setSelectionRange(...selection);
+  }
+  if (scrollTop != null) container.querySelector(scrollSelector).scrollTop = scrollTop;
+}
+
+const viewRenderers = { dashboard: renderDashboard, code_review: renderReview, image_preview: renderImages };
+function render() {
+  for (const tab of viewTabs) {
+    const active = tab.dataset.view === state.view;
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+    root.querySelector(`#${tab.getAttribute("aria-controls")}`).hidden = !active;
+  }
+  const panel = root.querySelector(`#panel-${state.view}`);
+  const message = state.notices.get(state.view);
+  redraw(panel, (message ? notice(message.title, message.text, message.tone) : "") + viewRenderers[state.view]());
+  previewObserver?.disconnect();
+  if (state.view === "image_preview") {
+    for (const image of panel.querySelectorAll("[data-image-key]")) {
+      const dataUrl = state.imageUrls.get(image.dataset.imageKey)?.dataUrl;
+      if (dataUrl && image.getAttribute("src") !== dataUrl) image.src = dataUrl;
+    }
+    for (const stage of panel.querySelectorAll("[data-asset-key]")) {
+      if (previewObserver) previewObserver.observe(stage);
+      else requestImagePreviews(stage);
+    }
+  }
+}
+
+root.addEventListener("keydown", (event) => {
+  const index = viewTabs.indexOf(event.target);
+  if (index < 0) return;
+  const tabs = viewTabs.length;
+  const next = { ArrowRight: (index + 1) % tabs, ArrowLeft: (index - 1 + tabs) % tabs, Home: 0, End: tabs - 1 }[event.key];
+  if (next === undefined) return;
+  event.preventDefault();
+  selectView(viewTabs[next].dataset.view);
+  viewTabs[next].focus();
 });
 
-root.addEventListener("change", (e) => {
-  const target = e.target.closest("[data-action='change-period']");
-  if (target) {
-    state.period = target.value;
-    refreshDashboard({ diagnose: false });
-  }
-});
-
-root.addEventListener("input", (e) => {
-  const target = e.target.closest("[data-action='search-findings']");
-  if (target) {
-    state.searchQuery = target.value;
-    render();
-    const el = root.querySelector("[data-action='search-findings']");
-    if (el) {
-      el.focus();
-      el.setSelectionRange(el.value.length, el.value.length);
+root.addEventListener("click", (event) => {
+  const target = event.target.closest("button[data-action]");
+  if (!target) return;
+  const { action, file, cwd, index, view, jobId, backdrop } = target.dataset;
+  switch (action) {
+    case "switch-view": selectView(view); break;
+    case "open-job": openJob(jobId); break;
+    case "close-job": closeJob(); break;
+    case "cancel-job": void cancelJob(); break;
+    case "refresh": void refreshDashboard(); break;
+    case "doctor": void refreshDashboard({ diagnose: true }); break;
+    case "prune": void pruneOldJobs(); break;
+    case "load-more": void refreshDashboard({ more: true }); break;
+    case "open-file": void openFileInAuxPane(file, cwd); break;
+    case "resume-thread":
+    case "fork-thread": {
+      const job = state.job?.job;
+      if (!job?.thread_id) break;
+      const location = job.cwd ? ` in \`${job.cwd}\`` : "";
+      const prompt = action === "resume-thread"
+        ? `Continue Codex thread \`${job.thread_id}\`${location} via \`codex_resume\`.`
+        : `Fork Codex thread \`${job.thread_id}\`${location} via \`codex_fork\` to explore an alternative approach.`;
+      void sendChatPrompt(prompt);
+      break;
+    }
+    case "fix-finding":
+    case "fix-background": {
+      const finding = state.review?.findings[Number(index)];
+      if (finding) void sendChatPrompt(
+        `Please fix this Codex review finding${state.review.cwd ? ` in ${state.review.cwd}` : ""}.\n\n${findingText(finding)}`,
+        { background: action === "fix-background" }
+      );
+      break;
+    }
+    case "attach-findings": {
+      const selected = state.review?.findings.filter((finding) => state.selectedFindings.has(finding.index)) || [];
+      if (selected.length) void attachContext(
+        [state.review.cwd, ...selected.map(findingText)].filter(Boolean).join("\n\n"), "Codex review findings"
+      );
+      break;
+    }
+    case "set-backdrop": state.imageBackdrop = backdrop; render(); break;
+    case "attach-image": {
+      const path = target.closest("[data-image-path]")?.dataset.imagePath;
+      const draft = state.drafts.get(path)?.trim();
+      if (path) void attachContext(`Image file: ${path}${draft ? `\nRequested edit: ${draft}` : ""}`, "Image edit");
+      break;
     }
   }
 });
 
-function applyHostContext(ctx) {
-  if (!ctx) return;
-  if (ctx.theme) {
-    applyDocumentTheme(ctx.theme);
-    document.documentElement.dataset.theme = ctx.theme;
+root.addEventListener("change", (event) => {
+  const target = event.target;
+  switch (target.dataset.action) {
+    case "period":
+      state.period = target.value;
+      void refreshDashboard();
+      break;
+    case "include-cli":
+      state.includeLocalSessions = target.checked;
+      state.jobsLoadedTarget = PAGE_SIZE;
+      void refreshDashboard();
+      break;
+    case "filter-sev": state.severity = target.value; render(); break;
+    case "filter-pass": state.pass = target.value; render(); break;
+    case "select-finding": {
+      const id = Number(target.dataset.index);
+      if (target.checked) state.selectedFindings.add(id);
+      else state.selectedFindings.delete(id);
+      render();
+      break;
+    }
   }
-  if (ctx.styles?.variables) {
-    applyHostStyleVariables(ctx.styles.variables);
+});
+
+root.addEventListener("input", (event) => {
+  const target = event.target;
+  const path = target.closest("[data-image-path]")?.dataset.imagePath;
+  switch (target.dataset.action) {
+    case "search-findings": state.search = target.value; render(); break;
+    case "image-draft": state.drafts.set(path, target.value); break;
+    case "compare":
+      state.comparisons.set(path, Number(target.value));
+      target.closest(".compare").style.setProperty("--split", `${target.value}%`);
+      break;
   }
-  if (ctx.styles?.css?.fonts) {
-    applyHostFonts(ctx.styles.css.fonts);
+});
+
+root.addEventListener("submit", async (event) => {
+  if (!event.target.matches("[data-image-edit]")) return;
+  event.preventDefault();
+  const path = event.target.closest("[data-image-path]").dataset.imagePath;
+  const prompt = state.drafts.get(path)?.trim();
+  if (!prompt) {
+    showToast("Enter an edit prompt.");
+    return;
   }
+  const sent = await sendChatPrompt(`Use openai_image_edit with this source image: ${path}\nSave the edit to a new file beside the source.\n\nEdit prompt: ${prompt}`);
+  if (sent && state.drafts.get(path)?.trim() === prompt) {
+    state.drafts.delete(path);
+    if (state.view === "image_preview") render();
+  }
+});
+
+function applyHostContext(context) {
+  if (context?.theme) {
+    applyDocumentTheme(context.theme);
+    document.documentElement.dataset.theme = context.theme;
+  }
+  if (context?.styles?.variables) applyHostStyleVariables(context.styles.variables);
+  if (context?.styles?.css?.fonts) applyHostFonts(context.styles.css.fonts);
 }
 
-// Register handlers BEFORE app.connect() so no initial notification is missed
-app.ontoolinput = () => {
-  if (state.view === "loading") {
+function viewForTool(toolInfo) {
+  const name = string(toolInfo?.tool?.name);
+  if (name.includes("review")) return "code_review";
+  if (name.includes("image")) return "image_preview";
+  return "dashboard";
+}
+
+function markToolEvent() {
+  toolEventSeen = true;
+  clearTimeout(fallbackTimer);
+  invalidateDashboard();
+}
+
+function trackToolInput(params) {
+  markToolEvent();
+  toolArguments = params?.arguments;
+  showPendingTool(app.getHostContext()?.toolInfo);
+  if (state.job) closeJob();
+  render();
+}
+
+app.ontoolinputpartial = trackToolInput;
+app.ontoolinput = trackToolInput;
+app.ontoolresult = (result) => {
+  markToolEvent();
+  const payload = result?.structuredContent;
+  const view = Object.hasOwn(views, payload?.view) ? payload.view
+    : payload?.codex_binary || Array.isArray(payload?.recent_jobs) ? "dashboard"
+    : toolView || viewForTool(app.getHostContext()?.toolInfo);
+  state.view = view;
+  if (state.job) closeJob();
+  if (payload?.view === "code_review") {
+    state.review = normalizeReview(payload);
+    state.severity = "ALL";
+    state.pass = "ALL";
+    state.search = "";
+    state.selectedFindings.clear();
+  } else if (payload?.view === "image_preview") {
+    for (const asset of list(payload.saved_files)) {
+      if (asset?.path) invalidateImage(asset);
+    }
+    state.imagePreview = {
+      ...payload,
+      source_image_path: payload.source_image_path ||
+        (payload.operation === "edit" ? list(toolArguments?.image_paths)[0] : undefined)
+    };
+  } else if (payload?.view === "dashboard" || payload?.codex_binary || Array.isArray(payload?.recent_jobs)) {
+    updateDashboard(payload);
+    state.dashboardError = "";
+    if (periods.includes(payload.usage_summary?.period)) state.period = payload.usage_summary.period;
+    state.includeLocalSessions = payload.include_local_sessions !== false;
+    state.jobsLoadedTarget = Math.max(PAGE_SIZE, list(payload.recent_jobs).length);
+  }
+  const readableText = resultText(result);
+  const cancelled = payload?.status === "cancelled" || payload?.cancelled === true;
+  if (cancelled || result?.isError || !payload || !Object.hasOwn(views, payload.view)) {
+    state.notices.set(view, {
+      title: cancelled ? "Tool call cancelled" : result?.isError ? "Tool call failed" : "Tool result",
+      text: readableText || (payload ? JSON.stringify(payload, null, 2) : "No text was returned."),
+      tone: cancelled ? "warning" : result?.isError ? "error" : "info"
+    });
+  } else {
+    state.notices.delete(view);
+  }
+  render();
+  if ((view === "image_preview" && payload?.view === "image_preview") ||
+      (view === "dashboard" && state.dashboard && !Array.isArray(state.dashboard.recent_assets))) {
+    void refreshDashboard({ quiet: true });
+  }
+  schedulePoll();
+};
+
+app.ontoolcancelled = (params) => {
+  markToolEvent();
+  const view = toolView || viewForTool(app.getHostContext()?.toolInfo);
+  state.view = view;
+  state.notices.set(view, { title: "Tool call cancelled", text: params?.reason, tone: "warning" });
+  if (state.job) closeJob();
+  render();
+};
+
+app.onhostcontextchanged = (context) => {
+  applyHostContext(context);
+  if (!toolEventSeen && !toolView && context?.toolInfo?.tool?.name) {
+    clearTimeout(fallbackTimer);
+    invalidateDashboard();
+    showPendingTool(context.toolInfo);
     render();
   }
 };
 
-app.ontoolresult = (result) => {
-  if (result?.structuredContent) {
-    ingestStructuredPayload(result.structuredContent);
-  }
-};
-
-app.ontoolcancelled = () => {
-  showToast("Tool call cancelled");
-};
-
-app.onhostcontextchanged = (ctx) => {
-  applyHostContext(ctx);
-};
+function showPendingTool(toolInfo) {
+  toolView = viewForTool(toolInfo);
+  state.view = toolView;
+  state.notices.set(toolView, { title: "Waiting for tool result…", tone: "info" });
+}
 
 async function init() {
   render();
   await app.connect();
-  applyHostContext(app.getHostContext());
-  // If no tool result arrives shortly (e.g. direct entrypoint launch), fetch dashboard state
-  setTimeout(() => {
-    if (state.view === "loading" && canCallTools()) {
-      refreshDashboard({ diagnose: false });
+  state.connected = true;
+  const context = app.getHostContext();
+  applyHostContext(context);
+  if (!toolEventSeen) {
+    if (context?.toolInfo?.tool?.name) {
+      showPendingTool(context.toolInfo);
+    } else {
+      fallbackTimer = setTimeout(() => {
+        if (!toolEventSeen && !app.getHostContext()?.toolInfo?.tool?.name && state.view === "dashboard") {
+          void refreshDashboard();
+        }
+      }, 400);
     }
-  }, 400);
+  } else if ((state.view === "image_preview" && state.imagePreview) ||
+      (state.view === "dashboard" && state.dashboard && !Array.isArray(state.dashboard.recent_assets))) {
+    void refreshDashboard({ quiet: true });
+  }
+  if (!canCallTools() && !context?.toolInfo && !toolEventSeen) {
+    state.notices.set("dashboard", { title: "Dashboard tools are unavailable in this host.", tone: "warning" });
+  }
+  render();
+  schedulePoll();
 }
 
-init().catch((err) => {
-  root.innerHTML = `<div class="app-shell"><div class="empty">Failed to initialize OpenAI &amp; Codex UI: ${esc(err?.message || err)}</div></div>`;
+init().catch((error) => {
+  state.notices.set(state.view, { title: "Could not connect to OpenAI & Codex Suite", text: error.message, tone: "error" });
+  render();
 });

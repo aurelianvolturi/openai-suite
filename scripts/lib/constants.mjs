@@ -4,15 +4,20 @@ import process from "node:process";
 import { z } from "zod";
 
 export const SERVER_NAME = "openai-suite";
-export const SERVER_VERSION = "2.0.0";
+export const SERVER_VERSION = "2.1.0";
 
 export const UI_APP_URI = "ui://openai-suite/app.html";
 export const UI_MIME_TYPE = "text/html;profile=mcp-app";
 
 export const PLUGIN_DATA_DIR =
   process.env.PLUGIN_DATA ||
-  path.join(os.tmpdir(), "antigravity-openai-suite-data");
+  path.join(os.tmpdir(), "antigravity-openai-suite-data-" + (process.getuid?.() ?? os.userInfo().username ?? "user"));
 export const JOBS_DIR = path.join(PLUGIN_DATA_DIR, "jobs");
+export const JOBS_TMP_DIR = path.join(JOBS_DIR, ".tmp");
+export const ASSETS_MANIFEST_PATH = path.join(PLUGIN_DATA_DIR, "assets.json");
+export const GUARDRAILS_CONFIG_PATH = path.join(PLUGIN_DATA_DIR, "guardrails.json");
+export const PRICING_CONFIG_PATH = path.join(PLUGIN_DATA_DIR, "pricing.json");
+export const API_CONFIG_PATH = path.join(PLUGIN_DATA_DIR, "api-config.json");
 export const USAGE_LEDGER_PATH = path.join(PLUGIN_DATA_DIR, "usage.jsonl");
 export const API_CODEX_HOME = path.join(PLUGIN_DATA_DIR, "codex-api-home");
 
@@ -78,6 +83,10 @@ export const SANDBOX_ENUM = z.enum([
   "danger-full-access"
 ]);
 
+// codex-cli 0.174.0 accepts these string policies through --ask-for-approval.
+export const APPROVAL_POLICY_ENUM = z.enum(["on-request", "never"]);
+export const APPROVALS_REVIEWER_ENUM = z.enum(["user", "auto_review", "guardian_subagent"]);
+
 export const IMAGE_QUALITY_ENUM = z.enum([
   "auto",
   "low",
@@ -122,7 +131,7 @@ export const REVIEW_OUTPUT_SCHEMA = {
 export const RISK_PATTERNS = [
   {
     label: "auth/secrets",
-    re: /\b(password|passwd|secret|api_?key|access_?token|auth(?:enticat|oriz)|oauth|jwt|bearer|token|session|is_admin|permission|hmac|signature|encrypt|decrypt)\b/i
+    re: /\b(password|passwd|secret|api_?key|access_?token|auth(?:enticat\w*|oriz\w*)?|oauth|jwt|bearer|token|session|is_admin|permission|hmac|signature|encrypt|decrypt)\b/i
   },
   {
     label: "payments/billing",
@@ -130,15 +139,15 @@ export const RISK_PATTERNS = [
   },
   {
     label: "sql/migrations",
-    re: /\b(sql|migrat|transaction|rollback|drop\s+table|delete\s+from|truncate|insert\s+into|update\s+\w+\s+set|alter\s+table)\b/i
+    re: /\b(sql|migrat\w*|transaction|rollback|drop\s+table|delete\s+from|truncate|insert\s+into|update\s+\w+\s+set|alter\s+table)\b/i
   },
   {
     label: "concurrency/locks",
-    re: /\b(lock|mutex|semaphore|atomic|idempoten|race|asyncio\.lock|threading|weakref)\b/i
+    re: /\b(lock|mutex|semaphore|atomic|idempoten\w*|race|asyncio\.lock|threading|weakref)\b/i
   },
   {
     label: "dangerous-exec",
-    re: /(\beval\s*\(|\bexec\s*\(|shell\s*=\s*true|child_process|spawnSync?\s*\(|innerHTML|dangerouslySetInnerHTML|pickle|yaml\.load)/i
+    re: /(\beval\s*\(|\b(?:spawn|execFile|exec)(?:Sync)?\s*\(|\bshell\s*[:=]\s*true|child_process|innerHTML|dangerouslySetInnerHTML|pickle|yaml\.load)/i
   }
 ];
 
@@ -154,6 +163,7 @@ export const SENSITIVE_FILE_PATTERNS = [
 ];
 
 export const VALID_JOB_ID_RE = /^[a-zA-Z0-9_-]{1,128}$/;
+export const VALID_THREAD_ID_RE = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{2,127}$/;
 
 export function isSensitiveRelativePath(relPath) {
   const normalized = String(relPath || "").replace(/\\/g, "/");

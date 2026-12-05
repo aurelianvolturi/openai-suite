@@ -2,6 +2,22 @@
 
 All notable changes to **OpenAI & Codex Suite** are documented in this file.
 
+## [2.1.0] - 2026-12-04
+
+### Added
+- Independent `openai-suite_codex` and `openai-suite_api` stdio servers. The `api` server declares a native `OPENAI_API_KEY` field at `customization://openai-suite`. Antigravity substitutes the form value into `OPENAI_SUITE_API_KEY`, preserving the shell-exported `OPENAI_API_KEY`. Enter `env` to inherit the shell key or `skip` for Codex-only use. Antigravity may leave a newly installed plugin disabled until you fill the field and toggle the plugin on. The API server also supports `PLUGIN_DATA/api-config.json` and `OPENAI_SUITE_DISABLE_API=1`.
+- `/openai-responses`, `/openai-audio`, and `/openai-dashboard` skills, joining `/codex-rescue`, `/codex-review`, `/codex-swarm`, and `/openai-image`.
+- Responses SSE streaming and response retrieval, cancellation, compaction, continuation, and privacy options; queue and worktree management and static file review support for Codex.
+- Tabbed dashboard available at `customization://openai-suite`, with live MCP jobs, local CLI jobs indexed from `~/.codex/sessions`, token counts and API-equivalent USD cost estimates. Subscription estimates are comparisons, not bills.
+- Node 20/22 CI on Ubuntu, macOS and Windows, full script and hook syntax checks, UI bundle verification, tests, and production-install stdio smoke tests for both servers.
+
+### Changed
+- Only `codex_run` and `codex_review` are eager; all API tools and remaining Codex tools are lazy. Long calls are configured for background execution.
+- `codex-worker` uses inherited MCP tools and valid built-in tool names; delegate explicitly with `invoke_subagent(TypeName="codex-worker", Model="flash_lite")` to conserve main-model quota. Avoid unnecessary status polling.
+- `codex_review` defaults to `fast`; `ultrafast` confirmation can be opted out using `OPENAI_SUITE_ALLOW_ULTRAFAST=1` or `PLUGIN_DATA/guardrails.json`. Documented native `/swarm` model and workspace semantics and the `codex exec` fallback.
+- Node minimum is 20.3.0. Removed the retired image model from current guidance; image choices include `gpt-image-2.6-sunburst`, `gpt-image-2.6-flare` and `gpt-image-1`.
+- Documented January–February 2027 sunsets for `tts-1`, `whisper-1` and `gpt-4o-transcribe*`, with `gpt-transcribe` as the transcription migration target where available.
+
 ## [2.0.0] - 2026-12-02
 
 ### Added

@@ -1,17 +1,14 @@
 {
   "name": "openai-suite",
   "displayName": "OpenAI & Codex Suite",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "Dual-engine Codex CLI (any ChatGPT subscription: Plus / Pro) and OpenAI Platform API (GPT-Image, Responses, Audio) bridge with interactive MCP App UI for Antigravity and /swarm.",
   "author": {
     "name": "aurelianvolturi",
     "url": "https://github.com/aurelianvolturi"
   },
   "homepage": "https://github.com/aurelianvolturi/openai-suite#readme",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/aurelianvolturi/openai-suite.git"
-  },
+  "repository": "https://github.com/aurelianvolturi/openai-suite.git",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Open the OpenAI & Codex dashboard to check CLI status, available models, and usage",
