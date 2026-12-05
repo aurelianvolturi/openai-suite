@@ -4,7 +4,7 @@ import process from "node:process";
 import { z } from "zod";
 
 export const SERVER_NAME = "openai-suite";
-export const SERVER_VERSION = "2.1.0";
+export const SERVER_VERSION = "2.1.1";
 
 export const UI_APP_URI = "ui://openai-suite/app.html";
 export const UI_MIME_TYPE = "text/html;profile=mcp-app";
@@ -18,6 +18,7 @@ export const ASSETS_MANIFEST_PATH = path.join(PLUGIN_DATA_DIR, "assets.json");
 export const GUARDRAILS_CONFIG_PATH = path.join(PLUGIN_DATA_DIR, "guardrails.json");
 export const PRICING_CONFIG_PATH = path.join(PLUGIN_DATA_DIR, "pricing.json");
 export const API_CONFIG_PATH = path.join(PLUGIN_DATA_DIR, "api-config.json");
+export const API_STATUS_PATH = path.join(PLUGIN_DATA_DIR, "api-status.json");
 export const USAGE_LEDGER_PATH = path.join(PLUGIN_DATA_DIR, "usage.jsonl");
 export const API_CODEX_HOME = path.join(PLUGIN_DATA_DIR, "codex-api-home");
 
@@ -67,6 +68,43 @@ export const CODEX_TIER_ENUM = z.enum([
   "ultrafast",
   "flex"
 ]);
+
+export function normalizeSpeedTier(rawTier) {
+  const tier = typeof rawTier === "string" ? rawTier.trim().toLowerCase() : "";
+  switch (tier) {
+    case "priority":
+    case "fast": return { service_tier: "fast", speed_tier_label: "Fast" };
+    case "ultra_fast":
+    case "ultra-fast":
+    case "ultrafast": return { service_tier: "ultrafast", speed_tier_label: "UltraFast" };
+    case "flex": return { service_tier: "flex", speed_tier_label: "Flex" };
+    default: return { service_tier: tier || null, speed_tier_label: null };
+  }
+}
+
+export function jobSpeedTier(rawTier) {
+  const normalized = normalizeSpeedTier(rawTier);
+  if (normalized.speed_tier_label) return normalized;
+  const standard = ["default", "standard"].includes(normalized.service_tier);
+  return { service_tier: standard ? "default" : null, speed_tier_label: null };
+}
+
+export function jobThroughput(usage, durationMs) {
+  const duration = Number.isFinite(durationMs) && durationMs >= 0 ? durationMs : null;
+  function counter(value) {
+    return typeof value === "number" || typeof value === "string" ? Number(value) : 0;
+  }
+  function rate(tokens) {
+    if (duration < 250 || !Number.isFinite(tokens) || tokens <= 0) return null;
+    const perSecond = tokens / (duration / 1000);
+    const rounded = perSecond < 0.1 ? perSecond : Math.round(perSecond * 10) / 10;
+    return Number.isFinite(rounded) ? rounded : null;
+  }
+  // Both reasoning and cached input are subsets of the reported counters.
+  const output = counter(usage?.output_tokens);
+  const total = usage?.total_tokens == null ? counter(usage?.input_tokens) + output : counter(usage.total_tokens);
+  return { duration_ms: duration, output_tokens_per_sec: rate(output), tokens_per_sec: rate(total) };
+}
 
 export const API_TIER_ENUM = z.enum([
   "auto",
@@ -152,6 +190,7 @@ export const RISK_PATTERNS = [
 ];
 
 export const SENSITIVE_FILE_PATTERNS = [
+  /(?:^|\/)(?:api-config\.json|\.api-key\.sha256)$/i,
   /(?:^|\/)\.env(?:\.[^/]+)?$/i,
   /(?:^|\/)\.npmrc$/i,
   /(?:^|\/)\.netrc$/i,

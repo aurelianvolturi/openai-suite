@@ -1,25 +1,33 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 
 import {
   JOBS_DIR,
+  isSensitiveRelativePath,
   PLUGIN_DATA_DIR,
   UI_APP_URI,
   UI_MIME_TYPE
 } from "./constants.mjs";
 import {
-  getOpenAiApiKey,
+  getOpenAiApiKeyStatus,
   getOpenAiBaseUrl,
   getResolvedFamilyModels,
+  isApiServerDisabled,
+  loadGuardrailsConfig,
   readCodexConfigSummary,
   resolveCodexBinary,
-  runQuickCommand
+  runQuickCommand,
+  withoutApiKeys,
+  writeApiKeyStatusReport
 } from "./config.mjs";
 import { activeJobs, terminateChild } from "./codex-runner.mjs";
+import { listLocalCodexSessions } from "./codex-sessions.mjs";
 import {
   isValidJobId,
   listJobRecords,
@@ -35,7 +43,7 @@ import { mimeTypeForPath } from "./openai-api.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DEFAULT_UI_HTML_PATH = path.resolve(__dirname, "../../ui/dist/app.html");
 export const INLINE_UI_META = { ui: { resourceUri: UI_APP_URI } };
-const APP_ONLY_META = { ui: { visibility: ["app"] } };
+export const APP_ONLY_META = { ui: { visibility: ["app"] } };
 
 const ALLOWED_IMAGE_EXTS = new Set([
   ".png",
@@ -90,29 +98,110 @@ function listActiveJobIds() {
 }
 
 async function getJobsPage({ limit, offset, includeLocalSessions }) {
-  if (typeof jobsStore.listUnifiedCodexJobs === "function") {
-    return jobsStore.listUnifiedCodexJobs({
-      limit, offset, includeLocalSessions, activeJobIds: listActiveJobIds()
-    });
-  }
-  const jobs = await listJobRecords(Number.MAX_SAFE_INTEGER);
-  const byId = new Map(jobs.map((job) => [job.job_id, job]));
-  for (const [id, { job }] of activeJobs) byId.set(id, job);
-  const records = [...byId.values()].sort((a, b) =>
-    Number(jobStatus(b) === "running") - Number(jobStatus(a) === "running") ||
-    String(b.started_at || "").localeCompare(String(a.started_at || ""))
-  );
-  return {
-    jobs: records.slice(offset, offset + limit),
-    total_count: records.length,
-    running_count: records.filter((job) => jobStatus(job) === "running").length,
-    mcp_count: records.length,
-    local_cli_count: 0
-  };
+  return jobsStore.listUnifiedCodexJobs({ limit, offset, includeLocalSessions, activeJobIds: listActiveJobIds() });
 }
 
 function appError(message) {
   return { isError: true, content: [{ type: "text", text: message }] };
+}
+
+const LAUNCHER_EXTS = new Set((
+  ".sh .bash .zsh .fish .csh .ksh .bat .cmd .exe .com .msi .msp .ps1 .psm1 .vbs .vbe " +
+  ".js .jse .mjs .cjs .ts .py .pyw .pl .rb .wsf .wsh .wsc .scr .pif .cpl .app .command .desktop .run " +
+  ".appimage .dmg .pkg .deb .rpm .jar .dll .so .dylib .lnk .url .scf .hta .reg .msc .gadget " +
+  ".workflow .action .scpt .applescript .application .appref-ms .settingcontent-ms .msix .appx"
+).split(" "));
+const MEDIA_EXTS = new Set((
+  ".png .jpg .jpeg .webp .gif .svg .bmp .ico .avif .mp3 .wav .opus .flac .aac .m4a .ogg .pcm " +
+  ".mp4 .webm .mov .m4v .mkv .pdf"
+).split(" "));
+const CONTROL_CHAR = /\p{Cc}/u;
+
+function isSensitivePath(filename) {
+  return isSensitiveRelativePath(filename) || filename.split(/[\\/]/).some((part) => part.toLowerCase() === ".git");
+}
+
+async function insideRoot(filename, root) {
+  if (typeof root !== "string" || !path.isAbsolute(root)) return false;
+  const resolvedRoot = await fsp.realpath(root).catch(() => null);
+  if (!resolvedRoot || resolvedRoot === path.parse(resolvedRoot).root) return false;
+  const rel = path.relative(resolvedRoot, filename);
+  return Boolean(rel) && rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
+}
+
+async function canOpenPath(filename, allowedRoots, allowedAssetPaths) {
+  const roots = allowedRoots ?? [PLUGIN_DATA_DIR, path.join(os.homedir(), ".gemini", "antigravity"), process.cwd(), os.tmpdir()];
+  if ((await Promise.all([...roots].map((root) => insideRoot(filename, root)))).some(Boolean)) return true;
+  const assets = allowedAssetPaths ?? (await jobsStore.listAssetManifest(Infinity).catch(() => [])).map((asset) => asset.path);
+  // Match the canonical target to the recorded name. A retargeted asset symlink grants no access.
+  if ([...assets].some((asset) => typeof asset === "string" && path.isAbsolute(asset) && !path.relative(asset, filename))) {
+    return true;
+  }
+  if (allowedRoots !== undefined) return false;
+  const [mcp, local] = await Promise.all([listJobRecords(100), listLocalCodexSessions({ limit: 100 })]);
+  const directories = new Set([...mcp, ...local].map((job) => job.cwd));
+  return (await Promise.all([...directories].map((root) => insideRoot(filename, root)))).some(Boolean);
+}
+
+function launchDetached(command, args, options) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, options);
+    const timer = setTimeout(() => { child.unref(); resolve(); }, 150);
+    child.once("error", (error) => { clearTimeout(timer); reject(error); });
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      if (code === 0 || process.platform === "win32") resolve();
+      else reject(new Error("The operating system could not open this file."));
+    });
+  });
+}
+
+export async function openLocalFileInOs(filePath, {
+  reveal = false, allowedAssetPaths, allowedRoots, launcher = launchDetached
+} = {}) {
+  if (typeof filePath !== "string" || !filePath.trim() || CONTROL_CHAR.test(filePath)) {
+    throw new Error("Provide a file path without control characters.");
+  }
+  if (!path.isAbsolute(filePath)) throw new Error("Provide an absolute file path.");
+  if (process.platform === "win32" && (!/^[a-z]:[\\/]/i.test(filePath) || filePath.slice(2).includes(":"))) {
+    throw new Error("Choose a regular file on a local drive.");
+  }
+  const resolved = await fsp.realpath(filePath);
+  if (CONTROL_CHAR.test(resolved) || isSensitivePath(filePath) || isSensitivePath(resolved)) {
+    throw new Error("Opening or revealing sensitive files is restricted.");
+  }
+  if (process.platform === "win32" && (resolved.startsWith("\\\\") || resolved.slice(2).includes(":"))) {
+    throw new Error("Choose a regular file on a local drive.");
+  }
+  if (!await canOpenPath(resolved, allowedRoots, allowedAssetPaths)) {
+    throw new Error("The file is outside the allowed local folders and recorded assets.");
+  }
+  const stat = await fsp.lstat(resolved);
+  if (!stat.isFile()) throw new Error("Choose a regular file.");
+  const ext = path.extname(resolved).toLowerCase();
+  if (!reveal) {
+    const restricted = "Use Reveal to locate this executable or script in its folder.";
+    if (LAUNCHER_EXTS.has(ext)) throw new Error(restricted);
+    if (process.platform !== "win32" && (stat.mode & 0o111) !== 0) {
+      if (!MEDIA_EXTS.has(ext)) throw new Error(restricted);
+      const mime = await runQuickCommand("file", ["-b", "--mime-type", "--", resolved], {
+        timeout: 3000, env: withoutApiKeys()
+      });
+      if (!mime.ok || !/^(?:image\/[\w.+-]+|audio\/[\w.+-]+|video\/[\w.+-]+|application\/pdf)$/.test(mime.stdout.trim())) {
+        throw new Error(restricted);
+      }
+    }
+  }
+  const finalStat = await fsp.lstat(resolved);
+  if (finalStat.dev !== stat.dev || finalStat.ino !== stat.ino || finalStat.mode !== stat.mode ||
+      finalStat.ctimeMs !== stat.ctimeMs || await fsp.realpath(resolved) !== resolved) {
+    throw new Error("The file path changed while opening.");
+  }
+  const options = { shell: false, detached: true, stdio: "ignore", windowsHide: true, env: withoutApiKeys() };
+  if (process.platform === "darwin") await launcher("open", reveal ? ["-R", resolved] : [resolved], options);
+  else if (process.platform === "win32") await launcher("explorer.exe", reveal ? ["/select," + resolved] : [resolved], options);
+  else await launcher("xdg-open", [reveal ? path.dirname(resolved) : resolved], options);
+  return { ok: true, opened: true, method: "os", path: resolved, reveal: Boolean(reveal) };
 }
 
 async function findUnifiedJob(jobId) {
@@ -189,32 +278,173 @@ export async function readUiAppHtml() {
   }
 }
 
-export async function buildDashboardSnapshot({
-  includeJobs = true,
-  includeAssets = false,
-  diagnose = false,
-  period = "30d",
-  limit = 30,
-  offset = 0,
-  includeLocalSessions = true,
-  signal
-} = {}) {
+export async function readCodexHealth({ diagnose = false, signal } = {}) {
   const codexBin = await resolveCodexBinary();
+  const env = withoutApiKeys();
   const cmdTasks = [
-    runQuickCommand(codexBin, ["--version"], { timeout: 5000, signal }),
-    runQuickCommand(codexBin, ["login", "status"], { timeout: 5000, signal })
+    runQuickCommand(codexBin, ["--version"], { timeout: 5000, env, signal }),
+    runQuickCommand(codexBin, ["login", "status"], { timeout: 5000, env, signal })
   ];
   if (diagnose) {
     cmdTasks.push(
       runQuickCommand(codexBin, ["doctor", "--json"], {
         timeout: 20000,
+        env: { ...env, TERM: env.TERM && env.TERM !== "dumb" ? env.TERM : "xterm-256color" },
         signal
       })
     );
   }
 
-  const [[ver, auth, doctorRes], jobPage, usage, assets] = await Promise.all([
-    Promise.all(cmdTasks),
+  const [ver, auth, result] = await Promise.all(cmdTasks);
+  let rawDoctor = null;
+  let doctorExecError = null;
+  if (result) {
+    try {
+      // Doctor can exit nonzero and still return a complete diagnostic report.
+      const parsed = JSON.parse(result.stdout);
+      if (parsed?.checks && typeof parsed.checks === "object" && !Array.isArray(parsed.checks)) rawDoctor = parsed;
+    } catch { /* Older CLIs may only support text output. */ }
+    if (!rawDoctor) doctorExecError = result.ok ? "Codex returned an unreadable diagnostic report." :
+      "Codex could not finish the diagnostic checks.";
+  }
+  return {
+    codexBin, codexInstalled: ver.ok, codexVersion: (ver.stdout || ver.stderr || "").trim(),
+    codexAuthenticated: auth.ok, authStatusText: (auth.stdout || auth.stderr || "").trim(),
+    apiStatus: getOpenAiApiKeyStatus(), guardrails: loadGuardrailsConfig(), rawDoctor, doctorExecError
+  };
+}
+
+export function buildFriendlyDoctorReport({
+  codexInstalled, codexVersion, codexAuthenticated, authStatusText, apiStatus = {}, guardrails = {},
+  sessionsCount, rawDoctor, doctorExecError
+} = {}) {
+  const raw = rawDoctor?.checks && typeof rawDoctor.checks === "object" && !Array.isArray(rawDoctor.checks)
+    ? rawDoctor : null;
+  const diagnostics = raw?.checks ?? {};
+  const version = raw?.codexVersion || String(codexVersion || "").match(/\d+\.\d+\.\d+(?:[-+][\w.-]+)?/)?.[0] || null;
+  const rawCounts = { ok: 0, warn: 0, fail: 0, total: 0 };
+  function severity(check) {
+    if (["error", "fail"].includes(check?.status)) return "error";
+    if (["warn", "warning"].includes(check?.status)) return "warn";
+    return check?.status === "ok" ? "ok" : null;
+  }
+  for (const diagnostic of Object.values(diagnostics)) {
+    rawCounts.total++;
+    const level = severity(diagnostic);
+    if (level) rawCounts[level === "error" ? "fail" : level]++;
+  }
+  const checks = [];
+  const covered = new Set(["installation", "updates.status", "auth.credentials",
+    "network.provider_reachability", "network.websocket_reachability"]);
+  function add(id, title, status, summary, detail = null, fix = null) {
+    checks.push({ id, title, status, summary, detail, fix });
+  }
+  function group(id, title, ids, healthy, problem, fix, detail = null) {
+    for (const key of ids) covered.add(key);
+    const results = ids.map((key) => diagnostics[key]);
+    const issue = results.find((r) => severity(r) === "error") ?? results.find((r) => severity(r) === "warn");
+    if (issue) add(id, title, severity(issue), problem, [issue.summary, detail].filter(Boolean).join(" "), issue.remediation || fix);
+    else if (results.every((r) => severity(r) === "ok")) add(id, title, "ok", healthy, detail);
+    else add(id, title, "warn", "Codex could not verify this check.", detail, "Run codex doctor --json in a terminal.");
+  }
+
+  const cli = "Codex CLI";
+  const versionLabel = version ? ` (v${version})` : "";
+  if (codexInstalled === false) {
+    add("codex-cli", cli, "error", "Codex CLI could not start.", null,
+      "Install Codex CLI or check that the codex command is on your PATH.");
+  } else if (!codexInstalled && !version && !severity(diagnostics.installation)) {
+    add("codex-cli", cli, "warn", "Codex installation could not be verified.");
+  } else {
+    const install = diagnostics.installation;
+    const updates = diagnostics["updates.status"];
+    const current = version && updates?.details?.["cached latest version"] === version;
+    const summary = (current ? "Installed and up to date" : "Installed") + versionLabel;
+    const issue = [install, updates].find((r) => severity(r) === "error") ??
+      [install, updates].find((r) => severity(r) === "warn" && (r !== updates || !current));
+    if (issue) add("codex-cli", cli, issue === updates ? "warn" : severity(issue), summary,
+      issue.summary, issue.remediation || "Check the Codex installation and available updates.");
+    else add("codex-cli", cli, "ok", summary, diagnostics["runtime.provenance"]?.summary);
+  }
+
+  const auth = diagnostics["auth.credentials"];
+  const signedIn = codexAuthenticated === true || (codexAuthenticated == null && severity(auth) === "ok");
+  const authFailed = codexAuthenticated === false || severity(auth) === "error";
+  const usesApiKey = /api[-_ ]?key/i.test(auth?.details?.["stored auth mode"] || authStatusText || "");
+  const authStatus = authFailed ? "error" : !signedIn || usesApiKey || severity(auth) === "warn" ? "warn" : "ok";
+  const authSummary = authFailed || !signedIn ? "ChatGPT sign-in could not be verified." :
+    usesApiKey ? "Codex is signed in with an API key." : "Signed in with ChatGPT account";
+  add("chatgpt-auth", "ChatGPT Subscription Sign-In", authStatus, authSummary,
+    auth?.summary, authStatus === "ok" ? null : auth?.remediation || "Run codex login and sign in with ChatGPT.");
+
+  const source = { setup: "Antigravity settings", env: "Shell environment", file: "Local config file" }[apiStatus.source];
+  add("openai-api-key", "OpenAI Platform API Key", apiStatus.disabled || apiStatus.configured ? "ok" : "warn",
+    apiStatus.disabled ? "Platform API server intentionally disabled — Codex-only mode" :
+    apiStatus.configured ? (source ? `Configured (from ${source})` : "Configured") :
+    "Not set (optional — Codex CLI still works via ChatGPT)", "Powers GPT-Image, Responses API, and Audio tools.",
+    apiStatus.disabled || apiStatus.configured ? null : "Add OPENAI_API_KEY in Plugin Settings if you want GPT-Image, Responses API, or Audio tools.");
+
+  const http = diagnostics["network.provider_reachability"];
+  const ws = diagnostics["network.websocket_reachability"];
+  const connectivityFix = "Check internet, VPN, or proxy settings.";
+  if (severity(ws) === "error" && severity(http) === "error") {
+    add("connectivity", "Connection to OpenAI", "error", "Codex could not connect over HTTPS or WebSocket.",
+      [http.summary, ws.summary].filter(Boolean).join(" "), connectivityFix);
+  } else if (severity(ws) === "ok" && ["warn", "error"].includes(severity(http))) {
+    add("connectivity", "Connection to OpenAI", "warn", "Connected via WebSocket. The HTTP endpoint check returned a warning.",
+      http.summary, http.remediation || connectivityFix);
+  } else if (severity(http) === "ok" && ["warn", "error"].includes(severity(ws))) {
+    add("connectivity", "Connection to OpenAI", "warn", "Connected via HTTPS. The WebSocket check returned a warning.",
+      ws.summary, ws.remediation || connectivityFix);
+  } else {
+    group("connectivity", "Connection to OpenAI", ["network.provider_reachability", "network.websocket_reachability"],
+      "Connected to OpenAI servers", "Codex could not confirm a connection to OpenAI.", connectivityFix,
+      severity(ws) === "ok" ? "WebSocket handshake succeeded." : null);
+  }
+
+  group("sandbox-safety", "Sandbox & Safety Guardrails", ["sandbox.helpers", "sandbox.filesystem_paths"],
+    "Sandbox and approval settings are readable.", "The sandbox needs attention.",
+    "Review your Codex sandbox settings.", guardrails.allow_ultrafast ? "You opted out of UltraFast confirmation." :
+    "UltraFast requests require confirmation.");
+
+  const space = diagnostics["system.disk"]?.details?.["CODEX_HOME available"];
+  const rolloutFiles = diagnostics["state.paths"]?.details?.["active rollout files"];
+  const count = /^\d+/.exec(rolloutFiles)?.[0] ?? sessionsCount;
+  const storage = [space && `${space} free`, count != null && `${count} local sessions`].filter(Boolean).join(" · ");
+  group("storage-history", "Local Storage & Session History", ["system.disk", "state.paths", "state.rollout_db_parity"],
+    storage ? `Storage healthy (${storage})` : "Storage healthy", "Local storage or session history needs attention.",
+    "Check free disk space and the session history in your Codex home.", storage || null);
+
+  const config = diagnostics["config.load"];
+  const mcp = diagnostics["mcp.config"];
+  if (!raw) add("codex-config", "Codex & MCP Configuration", "warn", "Detailed diagnostics are unavailable.",
+    doctorExecError ? String(doctorExecError) : null, "Run codex doctor --json in a terminal.");
+  else group("codex-config", "Codex & MCP Configuration", ["config.load", "mcp.config"],
+    "Codex and MCP configuration loaded.", severity(config) === "error" ? "Codex could not load its configuration." :
+    severity(mcp) === "warn" ? "An optional MCP server setting needs attention." : "Review the Codex or MCP configuration.",
+    "Check config.toml and the environment variables for your configured MCP servers.");
+
+  // Preserve other actionable CLI findings, including checks introduced in newer versions.
+  for (const [id, check] of Object.entries(diagnostics)) {
+    const level = severity(check);
+    if (!covered.has(id) && !id.startsWith("terminal.") && (level === "warn" || level === "error")) {
+      add(id, "Additional Codex check", level, check.summary || id, id, check.remediation);
+    }
+  }
+  const summary = { ok: 0, warn: 0, error: 0, total: checks.length };
+  for (const check of checks) summary[check.status]++;
+  const headline = summary.error ? `Action required to fix ${summary.error} issue${summary.error === 1 ? "" : "s"}` :
+    summary.warn ? `Ready to use (${summary.warn} optional note${summary.warn === 1 ? "" : "s"})` : "Everything is ready to use";
+  return { overall_status: summary.error ? "error" : summary.warn ? "warning" : "healthy",
+    headline, checked_at: nowIso(), codex_version: version, summary, checks, raw_checks_summary: rawCounts, raw };
+}
+
+export async function buildDashboardSnapshot({
+  includeJobs = true, includeAssets = false, diagnose = false, period = "30d",
+  limit = 30, offset = 0, includeLocalSessions = true, signal
+} = {}) {
+  const [health, jobPage, usage, assets] = await Promise.all([
+    readCodexHealth({ diagnose, signal }),
     includeJobs
       ? getJobsPage({ limit, offset, includeLocalSessions })
       : { jobs: [], total_count: 0, running_count: listActiveJobIds().size, mcp_count: 0, local_cli_count: 0 },
@@ -228,33 +458,24 @@ export async function buildDashboardSnapshot({
   ]);
   const cfg = readCodexConfigSummary();
 
-  let doctor = undefined;
-  if (diagnose && doctorRes) {
-    try {
-      doctor = JSON.parse(doctorRes.stdout);
-    } catch {
-      doctor = {
-        ok: doctorRes.ok,
-        stdout: doctorRes.stdout.slice(0, 4000),
-        stderr: doctorRes.stderr.slice(0, 1000)
-      };
-    }
-  }
-
   const recentJobs = jobPage.jobs.map((j) => ({
     job_id: j.job_id,
     status: jobStatus(j),
     source: j.source || "mcp",
-    subcommand: j.subcommand,
-    model: j.model,
-    effort: j.effort,
+    subcommand: j.subcommand ?? null,
+    model: j.model ?? null,
+    effort: j.effort ?? null,
     service_tier: j.service_tier,
-    auth_mode: j.auth_mode,
-    thread_id: j.thread_id,
+    speed_tier_label: j.speed_tier_label,
+    duration_ms: j.duration_ms,
+    output_tokens_per_sec: j.output_tokens_per_sec,
+    tokens_per_sec: j.tokens_per_sec,
+    auth_mode: j.auth_mode ?? null,
+    thread_id: j.thread_id ?? null,
     parent_thread_id: j.parent_thread_id || null,
     worktree_path: j.worktree_path || null,
-    cwd: j.cwd,
-    rollout_path: j.rollout_path,
+    cwd: j.cwd ?? null,
+    rollout_path: j.rollout_path ?? null,
     usage: j.usage || null,
     estimated_api_usd: j.estimated_api_usd ?? null,
     cache_savings_usd: j.cache_savings_usd ?? null,
@@ -263,22 +484,24 @@ export async function buildDashboardSnapshot({
       : j.files_changed_count || 0,
     commands_count: Array.isArray(j.commands_run) ? j.commands_run.length : j.commands_count || 0,
     retries_429: j.retries_429 || 0,
-    updated_at: j.updated_at,
-    started_at: j.started_at,
-    finished_at: j.finished_at
+    updated_at: j.updated_at ?? null,
+    started_at: j.started_at ?? null,
+    finished_at: j.finished_at ?? null
   }));
 
   return {
     view: "dashboard",
-    codex_binary: codexBin,
-    codex_installed: Boolean(ver.ok),
-    codex_authenticated: Boolean(auth.ok),
-    codex_version: (ver.stdout || ver.stderr || "").trim(),
-    codex_auth_status: (auth.stdout || auth.stderr || "").trim(),
+    codex_binary: health.codexBin,
+    codex_installed: health.codexInstalled,
+    codex_authenticated: health.codexAuthenticated,
+    codex_version: health.codexVersion,
+    codex_auth_status: health.authStatusText,
     codex_defaults: cfg.defaults,
     resolved_family_models: getResolvedFamilyModels(),
     available_codex_models: cfg.models,
-    openai_api_key_configured: Boolean(getOpenAiApiKey()),
+    openai_api_key_configured: health.apiStatus.configured,
+    openai_api_key_source: health.apiStatus.source,
+    openai_api_disabled: health.apiStatus.disabled,
     openai_base_url: getOpenAiBaseUrl(),
     plugin_data_dir: PLUGIN_DATA_DIR,
     total_jobs_count: jobPage.total_count,
@@ -291,7 +514,8 @@ export async function buildDashboardSnapshot({
     usage_summary: usage,
     recent_jobs: recentJobs,
     ...(includeAssets ? { recent_assets: assets } : {}),
-    ...(doctor !== undefined ? { doctor } : {})
+    ...(diagnose ? { doctor: buildFriendlyDoctorReport({ ...health,
+      sessionsCount: includeLocalSessions && includeJobs ? jobPage.local_cli_count : null }) } : {})
   };
 }
 
@@ -348,15 +572,13 @@ export function registerUiAppResourcesAndTools(server, { mode = "codex" } = {}) 
   };
   const refreshDashboard = async ({
     period, diagnose, limit, offset, include_local_sessions: includeLocalSessions
-  } = {}, extra) => ({
-    content: [{ type: "text", text: "ok" }],
-    structuredContent: {
-      ...await buildDashboardSnapshot({
-        diagnose, period, limit, offset, includeLocalSessions, includeAssets: true, signal: extra?.signal
-      }),
-      can_manage_jobs: canManageJobs
-    }
-  });
+  } = {}, extra) => {
+    if (mode !== "codex") writeApiKeyStatusReport({ disabled: isApiServerDisabled() });
+    const snapshot = await buildDashboardSnapshot({
+      diagnose, period, limit, offset, includeLocalSessions, includeAssets: true, signal: extra?.signal
+    });
+    return { content: [{ type: "text", text: "ok" }], structuredContent: { ...snapshot, can_manage_jobs: canManageJobs } };
+  };
   server.registerTool("app_refresh_dashboard", refreshConfig, refreshDashboard);
   if (canManageJobs) server.registerTool("app_get_dashboard_state", refreshConfig, refreshDashboard);
 
@@ -375,9 +597,8 @@ export function registerUiAppResourcesAndTools(server, { mode = "codex" } = {}) 
     async ({ job_id }) => {
       const live = activeJobs.get(job_id)?.job;
       const record = live || (isValidJobId(job_id) ? readJobRecord(job_id) : null);
-      const unified = await findUnifiedJob(job_id);
-      if (!record && !unified) return appError(`Job not found: ${job_id}`);
-      const job = { ...record, ...unified };
+      const job = record ? await jobsStore.describeMcpJobDetail(record, listActiveJobIds()) : await findUnifiedJob(job_id);
+      if (!job) return appError(`Job not found: ${job_id}`);
       const status = jobStatus(job);
       const tail = await jobsStore.tailJobLog?.(job.job_id, { tailLines: 12, maxChars: 2000 });
       return {

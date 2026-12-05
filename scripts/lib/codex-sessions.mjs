@@ -3,6 +3,7 @@ import { lstat, open, readdir } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import { jobSpeedTier, jobThroughput } from "./constants.mjs";
 import { estimateTokenCostUsd } from "./pricing.mjs";
 
 const caches = new Map();
@@ -52,9 +53,61 @@ async function findRollouts(dir, paths, depth = 0) {
   }
 }
 
+function applySettings(state, settings) {
+  const collaboration = settings.collaboration_mode ?? (settings.type === "collaboration_mode" ? settings : null);
+  const levels = [settings, collaboration?.settings, collaboration].filter((s) => s && typeof s === "object");
+  const model = levels.find((s) => typeof s.model === "string")?.model;
+  const effort = levels.map((s) => s.reasoning_effort ?? s.effort).find((value) => typeof value === "string");
+  if (model) state.model = model;
+  if (effort) state.effort = effort;
+  let resetTier = false;
+  for (const s of levels) {
+    if (typeof s.service_tier === "string" && s.service_tier.trim()) {
+      state.service_tier = s.service_tier;
+      return;
+    }
+    if (Object.hasOwn(s, "service_tier")) resetTier = true;
+    for (const tier of ["ultrafast", "fast"]) {
+      const flag = tier + "_mode";
+      if (s[flag] === true || s.features?.[flag] === true ||
+          (Array.isArray(s.features) && s.features.includes(flag))) {
+        state.service_tier = tier;
+        return;
+      }
+      if ((s[flag] === false || s.features?.[flag] === false) && jobSpeedTier(state.service_tier).service_tier === tier) {
+        resetTier = true;
+      }
+    }
+  }
+  const mode = typeof collaboration === "string" ? collaboration : collaboration?.mode;
+  if (jobSpeedTier(mode).speed_tier_label) state.service_tier = mode;
+  else if (resetTier) state.service_tier = null;
+}
+
+function trackTurn(state, payload, eventTime) {
+  const turnId = typeof payload.turn_id === "string" && payload.turn_id;
+  if (turnId && state.finishedTurns.has(turnId)) return;
+  state.lifecycle = payload.type;
+  if (payload.type === "task_started") {
+    state.turnStartMs = timestamp(payload.started_at) ?? eventTime;
+    state.lifecycleMs = state.turnStartMs;
+    return;
+  }
+  const end = timestamp(payload.completed_at ?? payload.aborted_at ?? payload.ended_at) ?? eventTime;
+  const start = state.turnStartMs ?? timestamp(payload.started_at);
+  const exact = payload.duration_ms;
+  const elapsed = Number.isFinite(exact) && exact >= 0 ? exact :
+    start !== null && end !== null ? Math.max(0, end - start) : null;
+  if (turnId) state.finishedTurns.add(turnId);
+  if (elapsed !== null) state.turnDurationMs = (state.turnDurationMs ?? 0) + elapsed;
+  else state.missingTurnDuration = true;
+  state.turnStartMs = null;
+  state.lifecycleMs = end;
+}
+
 function processLine(line, state) {
   // Avoid parsing tool output, prompts and embedded media in the common case.
-  if (!/"(?:session_meta|turn_context|token_count|task_started|task_complete|turn_aborted)"/.test(line)) return;
+  if (!/"(?:session_meta|turn_context|thread_settings_applied|collaboration_mode|fast_mode|ultrafast_mode|token_count|task_started|task_complete|turn_aborted)"/.test(line)) return;
   let evt;
   try {
     evt = JSON.parse(line);
@@ -73,18 +126,22 @@ function processLine(line, state) {
       session_id: typeof p.session_id === "string" && p.session_id ? p.session_id : id,
       parent_thread_id: p.parent_thread_id || p.forked_from_id || null,
       cwd: typeof p.cwd === "string" ? p.cwd : null,
-      startedMs: timestamp(p.timestamp) ?? timestamp(evt.timestamp),
+      startedMs: timestamp(p.started_at) ?? timestamp(p.timestamp) ?? timestamp(evt.timestamp),
+      endedMs: timestamp(p.ended_at),
       historyStart: count(p.subagent_history_start_ordinal)
     };
+    applySettings(state, p.thread_settings ?? p);
     return;
   }
   if (Number.isInteger(evt.ordinal) && evt.ordinal < (state.meta?.historyStart || 0)) return;
 
-  if (evt.type === "turn_context") {
-    for (const key of ["model", "effort", "service_tier"]) {
-      if (typeof p[key] === "string") state[key] = p[key];
-    }
+  if (evt.type === "turn_context" || evt.type === "thread_settings_applied") {
+    applySettings(state, p.thread_settings ?? p);
   } else if (evt.type === "event_msg") {
+    if (p.type === "thread_settings_applied" || p.thread_settings || p.collaboration_mode || p.type === "collaboration_mode" ||
+        p.features || p.fast_mode != null || p.ultrafast_mode != null) {
+      applySettings(state, p.thread_settings ?? p);
+    }
     if (p.type === "token_count") {
       const raw = p.info?.total_token_usage;
       if (raw && typeof raw === "object" && !Array.isArray(raw)) {
@@ -93,8 +150,7 @@ function processLine(line, state) {
       if (p.info && Object.hasOwn(p.info, "rate_limits")) state.rate_limits = p.info.rate_limits;
       else if (Object.hasOwn(p, "rate_limits")) state.rate_limits = p.rate_limits;
     } else if (["task_started", "task_complete", "turn_aborted"].includes(p.type)) {
-      state.lifecycle = p.type;
-      state.lifecycleMs = timestamp(evt.timestamp);
+      trackTurn(state, p, timestamp(evt.timestamp));
     }
   }
 }
@@ -102,7 +158,8 @@ function processLine(line, state) {
 async function readRollout(file, stat) {
   const state = {
     meta: null, snapshots: [], model: null, effort: null, service_tier: null,
-    lifecycle: null, lifecycleMs: null, rate_limits: null
+    lifecycle: null, lifecycleMs: null, turnDurationMs: null, turnStartMs: null,
+    missingTurnDuration: false, finishedTurns: new Set(), rate_limits: null
   };
   try {
     const stream = createReadStream(file, { flags: READ_FLAGS, encoding: "utf8", end: stat.size - 1 });
@@ -202,6 +259,17 @@ function sessionJob(row, sinceMs = 0, ledgerTotals) {
   if (state.lifecycle === "task_complete") status = "completed";
   if (state.lifecycle === "turn_aborted") status = "cancelled";
   const terminal = status === "completed" || status === "cancelled";
+  const lastActivity = meta.endedMs ?? mtimeMs;
+  const end = status === "running" ? Date.now() : terminal ? state.lifecycleMs ?? lastActivity : lastActivity;
+  const pendingMs = state.turnStartMs === null ? 0 : Math.max(0, end - state.turnStartMs);
+  let durationMs = null;
+  if (state.lifecycle) {
+    if (!state.missingTurnDuration && (state.lifecycle !== "task_started" || state.turnStartMs !== null)) {
+      durationMs = Math.trunc((state.turnDurationMs ?? 0) + pendingMs);
+    }
+  } else if (meta.startedMs !== null) {
+    durationMs = Math.trunc(end - meta.startedMs);
+  }
   return {
     job_id: `local-${meta.thread_id}`,
     session_id: meta.session_id,
@@ -213,7 +281,8 @@ function sessionJob(row, sinceMs = 0, ledgerTotals) {
     cwd: meta.cwd,
     model: state.model,
     effort: state.effort,
-    service_tier: state.service_tier,
+    ...jobSpeedTier(state.service_tier),
+    ...jobThroughput(usage, durationMs),
     status,
     started_at: new Date(meta.startedMs ?? mtimeMs).toISOString(),
     active_turn_started_at: status === "running" && state.lifecycleMs != null

@@ -10,8 +10,11 @@ import { promisify } from "node:util";
 import {
   API_CODEX_HOME,
   API_CONFIG_PATH,
+  API_STATUS_PATH,
   CODEX_FAMILIES,
   GUARDRAILS_CONFIG_PATH,
+  JOBS_DIR,
+  JOBS_TMP_DIR,
   MODEL_ALIASES,
   PLUGIN_DATA_DIR
 } from "./constants.mjs";
@@ -121,6 +124,7 @@ export async function resolveCodexBinary({ forceRefresh = false } = {}) {
     await execFileAsync("codex", ["--version"], {
       encoding: "utf8",
       windowsHide: true,
+      env: withoutApiKeys(),
       timeout: 5000
     });
     codexBinMemo = { value: "codex", checkedAt: now };
@@ -261,11 +265,64 @@ function readPluginConfig(file) {
   }
 }
 
-export function getOpenAiApiKey() {
+export function getLocalOpenAiApiKeyInfo() {
   // Antigravity puts the setup field in OPENAI_SUITE_API_KEY to preserve the shell key.
-  return usableApiKey(process.env.OPENAI_SUITE_API_KEY) ||
-    usableApiKey(process.env.OPENAI_API_KEY) ||
-    usableApiKey(readPluginConfig(API_CONFIG_PATH)?.openai_api_key);
+  const setup = usableApiKey(process.env.OPENAI_SUITE_API_KEY);
+  if (setup) return { key: setup, configured: true, source: "setup" };
+  const env = usableApiKey(process.env.OPENAI_API_KEY);
+  if (env) return { key: env, configured: true, source: "env" };
+  const file = usableApiKey(readPluginConfig(API_CONFIG_PATH)?.openai_api_key);
+  if (file) return { key: file, configured: true, source: "file" };
+  return { key: null, configured: false, source: "none" };
+}
+
+export function getOpenAiApiKey() {
+  return getLocalOpenAiApiKeyInfo().key;
+}
+
+export function withoutApiKeys(env = process.env) {
+  const childEnv = { ...env };
+  for (const key of Object.keys(childEnv)) {
+    if (["OPENAI_API_KEY", "OPENAI_SUITE_API_KEY", "CODEX_API_KEY"].includes(key.toUpperCase())) delete childEnv[key];
+  }
+  return childEnv;
+}
+
+export function isApiServerDisabled() {
+  return /^(?:1|true)$/i.test(process.env.OPENAI_SUITE_DISABLE_API || "");
+}
+
+export function writeApiKeyStatusReport({ disabled = false } = {}) {
+  const { configured, source } = getLocalOpenAiApiKeyInfo();
+  const report = { configured, source, disabled: Boolean(disabled), updated_at: new Date().toISOString() };
+  try {
+    atomicWriteFileSync(API_STATUS_PATH, JSON.stringify(report));
+    return report;
+  } catch {
+    // The local API still works if its status cannot be published to the dashboard.
+    console.error("[openai-suite] Could not write api-status.json in the plugin data directory.");
+    return null;
+  }
+}
+
+export function readApiKeyStatusReport() {
+  const report = readPluginConfig(API_STATUS_PATH);
+  const source = report?.source || (report?.configured ? "setup" : "none");
+  if (!report || typeof report.configured !== "boolean" || typeof report.disabled !== "boolean" ||
+      !["setup", "env", "file", "none"].includes(source) ||
+      typeof report.updated_at !== "string" || !Number.isFinite(Date.parse(report.updated_at))) return null;
+  const { configured, disabled, updated_at } = report;
+  return { configured, source, disabled, updated_at };
+}
+
+export function getOpenAiApiKeyStatus() {
+  const report = readApiKeyStatusReport();
+  if (isApiServerDisabled() || report?.disabled) {
+    return { configured: false, source: "disabled", disabled: true, reported_by_api_server: Boolean(report) };
+  }
+  // Only the API process sees the credentials its tools will actually use.
+  const { configured, source } = report ?? getLocalOpenAiApiKeyInfo();
+  return { configured, source, disabled: false, reported_by_api_server: Boolean(report) };
 }
 
 export function loadGuardrailsConfig({ env = process.env, pluginDataDir = env.PLUGIN_DATA } = {}) {
@@ -334,6 +391,19 @@ export function ensurePrivateDirSync(dirPath) {
 
 export async function ensurePrivateDir(dirPath) {
   ensurePrivateDirSync(dirPath);
+}
+
+export function atomicWriteFileSync(filePath, content) {
+  const dir = path.dirname(filePath);
+  const tmpDir = dir === JOBS_DIR ? JOBS_TMP_DIR : dir;
+  ensurePrivateDirSync(tmpDir);
+  const tmpPath = path.join(tmpDir, `.tmp-${process.pid}-${crypto.randomUUID()}`);
+  try {
+    fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    fs.renameSync(tmpPath, filePath);
+  } finally {
+    fs.rmSync(tmpPath, { force: true });
+  }
 }
 
 export async function ensureApiCodexEnv(codexBin) {

@@ -7,12 +7,16 @@ import {
 import { z } from "zod";
 
 const root = document.getElementById("root");
-const app = new App({ name: "openai-suite-ui", version: "2.1.0" }, {});
+const app = new App({ name: "openai-suite-ui", version: "2.1.1" }, {});
 const views = { dashboard: "Dashboard", code_review: "Review", image_preview: "Images" };
 const periods = ["today", "7d", "30d", "all"];
 const PAGE_SIZE = 30;
 const MAX_PAGE_SIZE = 100;
 const POLL_DELAY = 3500;
+const IDLE_POLL_DELAY = 10000;
+const FOCUS_REFRESH_COOLDOWN = 2500;
+const DASHBOARD_TAB_REFRESH_COOLDOWN = 3000;
+const MEDIA_FILE = /\.(?:png|jpe?g|webp|gif|svg|bmp|ico|avif|mp3|wav|opus|flac|aac|m4a|ogg|pcm|mp4|webm|mov|m4v|mkv|pdf)$/i;
 
 const state = {
   view: "dashboard",
@@ -24,6 +28,10 @@ const state = {
   dashboardBusy: false,
   dashboardError: "",
   dashboardUnavailable: false,
+  doctorBusy: false,
+  doctorDismissed: false,
+  doctorError: "",
+  fileError: null,
   review: null,
   severity: "ALL",
   pass: "ALL",
@@ -44,7 +52,9 @@ let toolView;
 let fallbackTimer;
 let dashboardGeneration = 0;
 let dashboardRequest;
+let lastDashboardSyncAt = -Infinity;
 let pollTimer;
+let pollDelay;
 let polling = false;
 let pageInactive = false;
 let toastTimer;
@@ -122,16 +132,32 @@ function fmtTime(iso) {
   });
 }
 
-function fmtDuration(job) {
-  const end = job.finished_at ? Date.parse(job.finished_at) : job.status === "running" ? Date.now() : NaN;
-  const seconds = Math.max(0, Math.floor((end - Date.parse(job.started_at)) / 1000));
-  if (!Number.isFinite(seconds)) return "";
+function formatSpeed(tokPerSec) {
+  if (!Number.isFinite(tokPerSec) || tokPerSec <= 0) return null;
+  if (tokPerSec < 0.1) return "<0.1 tok/s";
+  return `${tokPerSec >= 100 ? Math.round(tokPerSec) : tokPerSec.toFixed(1)} tok/s`;
+}
+
+function formatDuration(ms) {
+  if (!Number.isFinite(ms) || ms < 0) return null;
+  if (Math.round(ms) < 1000) return `${Math.round(ms)}ms`;
+  const tenths = Math.round(ms / 100);
+  if (tenths < 600) return `${(tenths / 10).toFixed(1)}s`;
+  const seconds = Math.floor(tenths / 10);
   const minutes = Math.floor(seconds / 60);
-  if (minutes >= 60) return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
-  return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
+  if (minutes < 60) return `${minutes}m ${seconds % 60}s`;
+  return `${Math.floor(minutes / 60)}h ${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+function jobDuration(job) {
+  if (Object.hasOwn(job, "duration_ms")) return formatDuration(job.duration_ms);
+  const end = job.finished_at ? Date.parse(job.finished_at) : job.status === "running" ? Date.now() : NaN;
+  return formatDuration(Math.max(0, end - Date.parse(job.started_at)));
 }
 
 function showToast(message) {
+  const parent = dialog.open ? dialog : root;
+  if (toast.parentElement !== parent) parent.append(toast);
   toast.textContent = message;
   toast.hidden = false;
   clearTimeout(toastTimer);
@@ -141,6 +167,16 @@ function showToast(message) {
 function resultText(result) {
   return list(result?.content).filter((block) => block?.type === "text")
     .map((block) => string(block.text)).filter(Boolean).join("\n");
+}
+
+function toolFailure(result, fallback) {
+  return new Error(string(result?.structuredContent?.error) || resultText(result) || fallback);
+}
+
+function toolUnavailable(error) {
+  return [-32601, -32602].includes(error?.code) ||
+    /^(?:MCP error )?-3260[12]:|\b(?:unknown tool|tool (?:[^\s]+ )?(?:not found|not available|unavailable|disabled)|method not found)\b/i
+      .test(error?.message);
 }
 
 function canCallTools() {
@@ -165,7 +201,7 @@ function canAttachContext() {
 
 async function callTool(name, args, options) {
   const res = await app.callServerTool({ name, arguments: args }, options);
-  if (res?.isError) throw new Error(resultText(res) || "The server reported an error.");
+  if (res?.isError) throw toolFailure(res, "The server reported an error.");
   return res?.structuredContent;
 }
 
@@ -198,16 +234,101 @@ function fileUri(filename, cwd) {
 }
 
 async function openFileInAuxPane(filename, cwd) {
+  const res = await app.request({
+    method: "com.google.antigravity/toggle-aux-pane",
+    params: { tabType: "fileView", uri: fileUri(filename, cwd) }
+  }, z.object({ isError: z.boolean().optional() }).passthrough());
+  if (res?.isError || res?.error) throw new Error(string(res.error?.message) || string(res.error) ||
+    string(res.message) || resultText(res) || "The Antigravity file pane could not display the file.");
+}
+
+function localFilePath(filePath, cwd) {
+  if (/^(?:\/|[a-z]:[\\/]|\\\\)/i.test(filePath)) return filePath;
+  if (!cwd && !/^file:\/\//i.test(filePath)) return filePath;
+  const uri = new URL(fileUri(filePath, cwd));
+  const pathname = decodeURIComponent(uri.pathname);
+  if (uri.hostname) return `//${uri.hostname}${pathname}`;
+  return /^\/[a-z]:\//i.test(pathname) ? pathname.slice(1) : pathname;
+}
+
+async function openFile(filePath, options = {}) {
+  if (!filePath) return;
+  const { cwd, preferOs, reveal = false, origin } = options;
+  const osFirst = preferOs || reveal || MEDIA_FILE.test(filePath);
+  let path = filePath;
+  let serverError;
+  const openInOs = async () => {
+    path = localFilePath(filePath, cwd);
+    if (!canCallTools()) throw new Error("The system viewer is unavailable in this host.");
+    const res = await app.callServerTool({
+      name: "app_open_local_file",
+      arguments: { path, reveal: Boolean(reveal) }
+    });
+    if (res?.isError || !res?.structuredContent?.ok || !res.structuredContent.opened) {
+      throw toolFailure(res, "The server did not confirm that the file opened.");
+    }
+    showToast(reveal ? "Opened containing folder" : "Opened in system viewer");
+  };
+  const openInPane = () => openFileInAuxPane(filePath, cwd);
   try {
-    const uri = fileUri(filename, cwd);
-    const res = await app.request({
-      method: "com.google.antigravity/toggle-aux-pane",
-      params: { tabType: "fileView", uri }
-    }, z.object({ isError: z.boolean().optional() }).passthrough());
-    if (res?.isError) throw new Error("The host could not open this file.");
+    if (osFirst) {
+      try {
+        await openInOs();
+      } catch (error) {
+        if (reveal || (canCallTools() && !toolUnavailable(error))) throw error;
+        serverError = error;
+        await openInPane();
+      }
+    } else {
+      try {
+        await openInPane();
+      } catch {
+        await openInOs();
+      }
+    }
+    if (state.fileError && state.fileError.origin === origin) {
+      state.fileError = null;
+      render();
+      if (state.job) renderJobDialog();
+    }
   } catch (error) {
-    showToast(`${error.message} ${filename}`);
+    const reason = serverError
+      ? [serverError.message, toolUnavailable(serverError) ? error.message : ""].filter(Boolean).join("\n")
+      : error.message;
+    state.fileError = { origin, path, reason, reveal };
+    render();
+    if (state.job) renderJobDialog();
   }
+}
+
+async function copyPath(path) {
+  if (!path) return;
+  try {
+    await navigator.clipboard.writeText(path);
+  } catch {
+    // Some hosts embed the app without the Clipboard API permission.
+    const active = document.activeElement;
+    const field = document.createElement("textarea");
+    field.value = path;
+    field.readOnly = true;
+    field.className = "clipboard-field";
+    (dialog.open ? dialog : document.body).append(field);
+    let copied = false;
+    try {
+      field.select();
+      copied = document.execCommand?.("copy");
+    } catch {
+      // The visible path is still selectable when the host blocks copying.
+    } finally {
+      field.remove();
+      active?.focus({ preventScroll: true });
+    }
+    if (!copied) {
+      showToast("Select the file path to copy it.");
+      return;
+    }
+  }
+  showToast("Path copied");
 }
 
 async function sendChatPrompt(text, { background = false } = {}) {
@@ -248,14 +369,51 @@ function invalidateDashboard() {
 }
 
 function updateDashboard(snapshot) {
-  const previous = new Map(list(state.dashboard?.recent_assets).filter(Boolean).map((asset) =>
+  const dashboard = state.dashboard;
+  const previous = new Map(list(dashboard?.recent_assets).filter(Boolean).map((asset) =>
     [imageKey(asset), asset.created_at]));
   for (const asset of list(snapshot.recent_assets)) {
     if (asset && previous.has(imageKey(asset)) && previous.get(imageKey(asset)) !== asset.created_at) {
       invalidateImage(asset);
     }
   }
-  state.dashboard = snapshot;
+  state.dashboard = {
+    ...snapshot,
+    openai_api_key_configured: snapshot.openai_api_key_configured ?? dashboard?.openai_api_key_configured,
+    openai_api_key_source: snapshot.openai_api_key_source ?? dashboard?.openai_api_key_source,
+    openai_api_disabled: snapshot.openai_api_disabled ?? dashboard?.openai_api_disabled,
+    doctor: snapshot.doctor ?? dashboard?.doctor
+  };
+  lastDashboardSyncAt = Date.now();
+}
+
+function dashboardFingerprint(dashboard) {
+  if (!dashboard) return "";
+  const usage = dashboard.usage_summary;
+  return JSON.stringify([
+    dashboard.codex_binary, dashboard.codex_installed, dashboard.codex_authenticated, dashboard.codex_version,
+    dashboard.codex_auth_status, dashboard.codex_defaults?.model, dashboard.codex_defaults?.model_reasoning_effort,
+    dashboard.resolved_family_models?.sol, dashboard.resolved_family_models?.astra,
+    dashboard.openai_api_key_configured, dashboard.openai_api_key_source, dashboard.openai_api_disabled,
+    dashboard.openai_base_url, dashboard.can_manage_jobs,
+    dashboard.active_job_count, dashboard.total_jobs_count, Array.isArray(dashboard.recent_jobs),
+    list(dashboard.recent_jobs).filter((job) => job?.job_id).map((job) => [
+      job.job_id, job.status, job.updated_at, job.started_at, job.finished_at,
+      job.source, job.model, job.subcommand, job.effort, job.service_tier, job.speed_tier_label,
+      job.output_tokens_per_sec, job.tokens_per_sec, Object.hasOwn(job, "duration_ms"), job.duration_ms,
+      job.estimated_api_usd,
+      job.usage, job.retries_429
+    ]),
+    usage?.totals, usage?.pools, usage?.by_model_costs,
+    Array.isArray(dashboard.recent_assets),
+    list(dashboard.recent_assets).map((asset) => [
+      asset?.path, asset?.asset_id, asset?.id, asset?.created_at, asset?.model, asset?.operation,
+      asset?.bytes, asset?.prompt, asset?.source_image_path, asset?.source_asset_id
+    ]),
+    Boolean(dashboard.doctor), dashboard.doctor?.checked_at
+  ], (_, value) => value && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map((key) => [key, value[key]]))
+    : value);
 }
 
 function mergeJobs(pages) {
@@ -272,14 +430,16 @@ function mergeJobs(pages) {
 
 async function refreshDashboard({ diagnose = false, more = false, quiet = false } = {}) {
   if (!canRefreshDashboard()) return;
+  const previous = state.dashboard;
+  const previousError = state.dashboardError;
+  const previousBusy = state.dashboardBusy;
   invalidateDashboard();
   const generation = dashboardGeneration;
   const request = new AbortController();
   dashboardRequest = request;
   state.dashboardBusy = !quiet;
-  state.dashboardError = "";
+  if (!quiet) state.dashboardError = "";
   if (state.view === "dashboard" && !quiet) render();
-  const previous = state.dashboard;
   try {
     const args = { period: state.period, include_local_sessions: state.includeLocalSessions, diagnose };
     const getPage = async (limit, offset, includeDiagnostics = false) => {
@@ -304,51 +464,86 @@ async function refreshDashboard({ diagnose = false, more = false, quiet = false 
       offset += page.recent_jobs.length;
     }
     if (generation !== dashboardGeneration) return;
-    updateDashboard({
-      ...snapshot,
-      recent_jobs: jobs,
-      doctor: snapshot.doctor ?? previous?.doctor
-    });
+    updateDashboard({ ...snapshot, recent_jobs: jobs });
+    state.dashboardError = "";
     state.jobsLoadedTarget = target;
+    return snapshot;
   } catch (error) {
     if (generation !== dashboardGeneration) return;
     if (/^(?:MCP error -32602: )?Tool app_refresh_dashboard (?:not found|disabled)[.!]?$/i.test(error.message.trim())) {
       state.dashboardUnavailable = true;
-    } else {
+      state.dashboardError = "";
+    } else if (!diagnose) {
       state.dashboardError = error.message;
     }
+    if (diagnose) throw error;
   } finally {
     if (generation === dashboardGeneration) {
       state.dashboardBusy = false;
       dashboardRequest = null;
-      if (state.view === "dashboard" || state.view === "image_preview") render();
+      if (state.view === "dashboard" || state.view === "image_preview") {
+        const shouldRender = !quiet || previousBusy || state.dashboardUnavailable || previousError !== state.dashboardError ||
+          (previous !== state.dashboard && dashboardFingerprint(previous) !== dashboardFingerprint(state.dashboard));
+        if (shouldRender) render();
+      }
       schedulePoll();
     }
   }
 }
 
+async function runDoctor() {
+  if (state.doctorBusy || !canCallTools()) return;
+  state.doctorBusy = true;
+  state.doctorDismissed = false;
+  state.doctorError = "";
+  render();
+  try {
+    let doctor;
+    try {
+      doctor = (await callTool("app_run_doctor", {}))?.doctor;
+    } catch (error) {
+      if (!toolUnavailable(error)) throw error;
+      if (!canRefreshDashboard()) throw new Error("Health checks are unavailable in this host.");
+      const snapshot = await refreshDashboard({ diagnose: true, quiet: true });
+      if (!snapshot) return;
+      doctor = snapshot.doctor;
+    }
+    if (!doctor || typeof doctor !== "object") throw new Error("No health report was returned.");
+    state.dashboard = { ...state.dashboard, doctor };
+  } catch (error) {
+    state.doctorError = error.message;
+  } finally {
+    state.doctorBusy = false;
+    if (state.view === "dashboard") render();
+  }
+}
+
 function schedulePoll() {
-  const active = (canRefreshDashboard() && Number(state.dashboard?.active_job_count) > 0) ||
+  const refreshable = canRefreshDashboard();
+  const active = (refreshable && Number(state.dashboard?.active_job_count) > 0) ||
     state.job?.job.status === "running";
-  if (!active || document.hidden || pageInactive || !canCallTools()) {
-    clearTimeout(pollTimer);
-    pollTimer = null;
+  const idle = state.view === "dashboard" && refreshable;
+  if ((!active && !idle) || document.hidden || pageInactive || !canCallTools()) {
+    stopPolling();
     return;
   }
-  if (pollTimer || polling) return;
+  const delay = active ? POLL_DELAY : IDLE_POLL_DELAY;
+  if (polling || (pollTimer && pollDelay === delay)) return;
+  stopPolling();
+  pollDelay = delay;
   pollTimer = setTimeout(async () => {
     pollTimer = null;
     polling = true;
     try {
       await Promise.all([
         dashboardRequest || !canRefreshDashboard() ? null : refreshDashboard({ quiet: true }),
-        state.job?.job.status === "running" ? refreshJob(state.job, { live: true }) : null
+        state.job?.job.status === "running" ? refreshJob(state.job) : null
       ]);
     } finally {
       polling = false;
       schedulePoll();
     }
-  }, POLL_DELAY);
+  }, delay);
 }
 
 function stopPolling() {
@@ -363,13 +558,26 @@ function hidePage() {
   invalidateDashboard();
 }
 
+function refreshDashboardIfStale(cooldown) {
+  if (state.view === "dashboard" && !document.hidden && !pageInactive &&
+      canRefreshDashboard() && !dashboardRequest && Date.now() - lastDashboardSyncAt >= cooldown) {
+    void refreshDashboard({ quiet: true });
+  }
+}
+
+function resumePolling() {
+  refreshDashboardIfStale(FOCUS_REFRESH_COOLDOWN);
+  schedulePoll();
+}
+
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
     stopPolling();
     return;
   }
-  schedulePoll();
+  resumePolling();
 });
+window.addEventListener("focus", resumePolling);
 window.addEventListener("pagehide", hidePage);
 window.addEventListener("beforeunload", hidePage);
 window.addEventListener("pageshow", () => {
@@ -379,17 +587,20 @@ window.addEventListener("pageshow", () => {
 
 function selectView(view) {
   if (!Object.hasOwn(views, view) || view === state.view) return;
-  invalidateDashboard();
+  if (view !== "dashboard") invalidateDashboard();
   state.view = view;
   if (state.job) closeJob();
   render();
-  if (view === "dashboard" || view === "image_preview" && !Array.isArray(state.dashboard?.recent_assets)) {
+  if (view === "dashboard") {
+    refreshDashboardIfStale(DASHBOARD_TAB_REFRESH_COOLDOWN);
+  } else if (view === "image_preview" && !Array.isArray(state.dashboard?.recent_assets)) {
     void refreshDashboard({ quiet: Boolean(state.dashboard) });
   }
+  schedulePoll();
 }
 
 function openJob(jobId) {
-  const summary = list(state.dashboard?.recent_jobs).find((job) => job.job_id === jobId);
+  const summary = list(state.dashboard?.recent_jobs).find((job) => job?.job_id === jobId);
   if (!summary) return;
   const current = { job: summary, loading: true };
   state.job = current;
@@ -414,7 +625,7 @@ dialog.addEventListener("close", () => {
   schedulePoll();
 });
 
-async function refreshJob(current, { live = false } = {}) {
+async function refreshJob(current) {
   if (current.refreshing) return;
   current.refreshing = true;
   const jobId = current.job.job_id;
@@ -448,7 +659,7 @@ async function refreshJob(current, { live = false } = {}) {
     await Promise.all([loadDetail(), canCallTools() ? loadTail() : null]);
   } finally {
     current.refreshing = false;
-    if (state.job === current && live) schedulePoll();
+    if (state.job === current) schedulePoll();
   }
 }
 
@@ -492,7 +703,39 @@ async function pruneOldJobs() {
 function statusPill(status) {
   const styles = { running: "pill-info live", completed: "pill-ok", cancelled: "pill-warn",
     timed_out: "pill-warn", interrupted: "pill-warn", failed: "pill-err" };
-  return `<span class="pill ${styles[status] || ""}">${esc(string(status).replaceAll("_", " ") || "unknown")}</span>`;
+  return `<span class="pill ${Object.hasOwn(styles, status) ? styles[status] : ""}">${esc(string(status).replaceAll("_", " ") || "unknown")}</span>`;
+}
+
+function tierBadge(job) {
+  const tiers = { fast: "⚡ Fast", ultrafast: "⚡ UltraFast", flex: "Flex" };
+  const label = string(job.speed_tier_label).toLowerCase();
+  const service = string(job.service_tier).toLowerCase().replace(/^priority$/, "fast");
+  const tier = Object.hasOwn(tiers, label) ? label : service;
+  return Object.hasOwn(tiers, tier) ? `<span class="tier-badge tier-${esc(tier)}">${esc(tiers[tier])}</span>` : "";
+}
+
+function jobSpeedChip(job) {
+  const speed = formatSpeed(job.output_tokens_per_sec);
+  if (!speed) return "";
+  const title = [
+    `Generation speed: ${speed}`,
+    `Total throughput: ${formatSpeed(job.tokens_per_sec) ?? "Unavailable"}`,
+    `Duration: ${jobDuration(job) ?? "Unavailable"}`
+  ].join("\n");
+  return `<span class="job-speed" title="${esc(title)}">${esc(speed)}</span>`;
+}
+
+function apiKeyPill(dashboard) {
+  if (dashboard.openai_api_disabled) {
+    return '<span class="pill" title="OpenAI Platform API server is disabled (Codex-only mode)">API disabled</span>';
+  }
+  if (dashboard.openai_api_key_configured) {
+    const sources = { setup: "Antigravity settings", env: "Shell environment", file: "Local config file" };
+    const source = dashboard.openai_api_key_source;
+    const title = Object.hasOwn(sources, source) ? sources[source] : "OpenAI Platform API key is configured";
+    return `<span class="pill pill-ok" title="${esc(title)}">API key ready</span>`;
+  }
+  return '<span class="pill pill-warn" title="Optional — Codex CLI works on your ChatGPT subscription without an API key. Add OPENAI_API_KEY in plugin settings for GPT-Image, Responses API, or Audio.">No API key</span>';
 }
 
 function kv(label, value) {
@@ -501,10 +744,86 @@ function kv(label, value) {
 
 function dashboardControls() {
   return `<div class="toolbar">
-    <button class="btn" data-action="refresh" data-focus="refresh" ${state.dashboardBusy ? "disabled" : ""}>Refresh</button>
-    <button class="btn" data-action="doctor" data-focus="doctor" ${state.dashboardBusy ? "disabled" : ""}>Doctor</button>
-    ${canManageJobs() ? `<button class="btn" data-action="prune" data-focus="prune" ${state.dashboardBusy ? "disabled" : ""}>Prune old jobs</button>` : ""}
+    ${canRefreshDashboard() ? `<button class="btn" data-action="refresh" data-focus="refresh" ${state.dashboardBusy ? "disabled" : ""}>Refresh</button>` : ""}
+    ${canCallTools() ? `<button type="button" class="btn health-button" data-action="doctor" data-focus="doctor"
+      aria-label="Run system health check" aria-disabled="${state.doctorBusy}">
+      ${healthIcon("shield")}${state.doctorBusy ? "Checking…" : "Health Check"}
+    </button>` : ""}
+    ${canRefreshDashboard() && canManageJobs() ? `<button class="btn" data-action="prune" data-focus="prune" ${state.dashboardBusy ? "disabled" : ""}>Prune old jobs</button>` : ""}
   </div>`;
+}
+
+function healthIcon(kind) {
+  const icons = {
+    shield: '<path d="M12 22c5-2.5 8-5.5 8-11V5l-8-3-8 3v6c0 5.5 3 8.5 8 11Z"/><path d="m9 12 2 2 4-4"/>',
+    ok: '<circle cx="12" cy="12" r="9"/><path d="m8 12 2.5 2.5L16 9"/>',
+    warn: '<path d="M10.3 4.5a2 2 0 0 1 3.4 0l7.9 13A2 2 0 0 1 19.9 20H4.1a2 2 0 0 1-1.7-2.5Z"/><path d="M12 9v4m0 3h.01"/>',
+    error: '<circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/>'
+  };
+  return `<svg class="health-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+    stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${icons[kind]}</svg>`;
+}
+
+function renderHealthCheck(check) {
+  const status = ["ok", "warn", "error"].includes(check.status) ? check.status : "warn";
+  const label = { ok: "OK", warn: "Attention", error: "Issue" }[status];
+  return `<li class="health-check health-${status}">
+    ${healthIcon(status)}
+    <div class="health-check-copy">
+      <div class="health-check-title"><h3>${esc(check.title || "System check")}</h3>
+        <span class="pill health-pill">${label}</span>
+      </div>
+      ${check.summary ? `<p>${esc(check.summary)}</p>` : ""}
+      ${check.detail ? `<p class="sub health-detail">${esc(check.detail)}</p>` : ""}
+      ${check.fix ? `<div class="health-fix"><strong>How to fix</strong><p>${esc(check.fix)}</p></div>` : ""}
+    </div>
+  </li>`;
+}
+
+function renderSystemHealth(doctor) {
+  if (state.doctorDismissed || !(doctor || state.doctorBusy || state.doctorError)) return "";
+  const status = { healthy: "ok", warning: "warn", error: "error" };
+  const tone = Object.hasOwn(status, doctor?.overall_status) ? status[doctor.overall_status] : "neutral";
+  const checks = Array.isArray(doctor?.checks) ? doctor.checks.filter((check) => check && typeof check === "object") : null;
+  const summary = doctor?.summary;
+  const time = fmtTime(doctor?.checked_at);
+  const raw = checks ? doctor.raw : doctor?.raw ?? doctor;
+  const rawCounts = doctor?.raw_checks_summary;
+  return `<section class="health-card section-gap" aria-labelledby="health-title">
+    <header class="health-banner health-${tone}">
+      <div>
+        <div class="health-heading">
+          ${healthIcon(tone === "neutral" ? "shield" : tone)}
+          <div>
+            <h2 id="health-title">System Health</h2>
+            <p class="health-headline" role="status">${esc(doctor?.headline || (state.doctorBusy
+              ? "Checking your setup…" : doctor ? "Diagnostics are ready to view" : "Health check could not finish"))}</p>
+          </div>
+        </div>
+        ${Number.isFinite(summary?.ok) ? `<div class="toolbar health-counts">
+          <span class="pill pill-ok">${fmtNum(summary.ok)} Passed</span>
+          ${summary.warn > 0 ? `<span class="pill pill-warn">${fmtNum(summary.warn)} Attention</span>` : ""}
+          ${summary.error > 0 ? `<span class="pill pill-err">${fmtNum(summary.error)} ${summary.error === 1 ? "Issue" : "Issues"}</span>` : ""}
+        </div>` : ""}
+      </div>
+      <div class="health-actions toolbar">
+        ${time ? `<time class="sub" datetime="${esc(doctor.checked_at)}">Checked ${esc(time)}</time>` : ""}
+        ${canCallTools() ? `<button type="button" class="btn btn-sm" data-action="doctor" data-focus="doctor-recheck"
+          aria-disabled="${state.doctorBusy}">${state.doctorBusy ? "Checking…" : "Re-check"}</button>` : ""}
+        <button type="button" class="btn btn-sm health-close" data-action="dismiss-doctor" data-focus="doctor-close"
+          aria-label="Close system health check" title="Close">×</button>
+      </div>
+    </header>
+    ${state.doctorError ? notice("Health check failed", state.doctorError, "error") : ""}
+    ${checks?.length ? `<ul class="health-checks" role="list">${checks.map(renderHealthCheck).join("")}</ul>` :
+      doctor && !checks ? '<p class="sub health-legacy">This report is available under Technical details.</p>' : ""}
+    ${doctor ? `<details class="doctor-raw">
+      <summary data-focus="doctor-raw">Technical details (raw diagnostics${rawCounts
+        ? ` · ${fmtNum(rawCounts.ok)}/${fmtNum(rawCounts.total)} CLI checks` : ""})</summary>
+      ${raw == null ? '<p class="sub">No raw CLI diagnostics were returned.</p>'
+        : `<pre class="pre-box" tabindex="0" data-focus="doctor-json" aria-label="Raw diagnostics">${esc(JSON.stringify(raw, null, 2))}</pre>`}
+    </details>` : ""}
+  </section>`;
 }
 
 function renderUsage(summary) {
@@ -566,12 +885,15 @@ function renderUsage(summary) {
 
 function renderDashboard() {
   const d = state.dashboard;
-  const commands = canRefreshDashboard() ? dashboardControls() : "";
+  const commands = canCallTools() ? dashboardControls() : "";
   const error = state.dashboardError ? notice("Refresh failed", state.dashboardError, "error") : "";
-  if (!d) return `${commands}${error}${!error && !state.notices.has("dashboard") ?
+  const health = renderSystemHealth(d?.doctor);
+  if (!d || (!Object.hasOwn(d, "recent_jobs") && !Object.hasOwn(d, "codex_installed") && !d.codex_binary)) {
+    return `${commands}${error}${health}${!health && !error && !state.notices.has("dashboard") ?
     `<div class="empty">${state.dashboardUnavailable ? "Dashboard tools are unavailable in this host."
       : state.connected ? "Loading OpenAI &amp; Codex Suite status…" : "Connecting to OpenAI &amp; Codex Suite…"}</div>` : ""}`;
-  const jobs = list(d.recent_jobs);
+  }
+  const jobs = list(d.recent_jobs).filter((job) => job?.job_id);
   const total = d.total_jobs_count ?? jobs.length;
   const ready = d.codex_installed && d.codex_authenticated;
   const families = d.resolved_family_models || {};
@@ -585,9 +907,7 @@ function renderDashboard() {
         <span class="pill ${ready ? "pill-ok" : d.codex_installed ? "pill-warn" : "pill-err"}">
           ${ready ? "Ready" : d.codex_installed ? "Sign-in required" : "Codex unavailable"}
         </span>
-        <span class="pill ${d.openai_api_key_configured ? "pill-ok" : "pill-warn"}">
-          ${d.openai_api_key_configured ? "API key configured" : "No API key"}
-        </span>
+        ${apiKeyPill(d)}
       </div>
       ${kv("Codex version", d.codex_version || "Unavailable")}
       ${kv("Authentication", d.codex_auth_status || "Unknown")}
@@ -595,8 +915,7 @@ function renderDashboard() {
       ${families.sol || families.astra ? kv("Model families", [families.sol, families.astra].filter(Boolean).join(" · ")) : ""}
       ${d.openai_base_url ? kv("API endpoint", d.openai_base_url) : ""}
     </div>
-    ${d.doctor ? `<details class="card section-gap"><summary>Codex Doctor diagnostics</summary>
-      <pre class="pre-box">${esc(JSON.stringify(d.doctor, null, 2))}</pre></details>` : ""}
+    ${health}
     ${renderUsage(d.usage_summary)}
     <div class="section-header">
       <h2>Recent Codex Jobs <span class="sub">(showing ${fmtNum(jobs.length)} of ${fmtNum(total)} · ${fmtNum(d.active_job_count)} running)</span></h2>
@@ -610,18 +929,20 @@ function renderDashboard() {
               ${statusPill(job.status)}
               <span class="pill source-pill">${job.source === "codex-cli" ? "CLI" : "MCP"}</span>
               <strong>${esc(job.model || "Codex")}</strong>
+              ${tierBadge(job)}
               ${job.subcommand ? `<span class="sub">${esc(job.subcommand)}</span>` : ""}
             </span>
           </span>
           <span class="job-row-meta">
-            <span>${esc([job.effort, job.service_tier].filter(Boolean).join(" · ") || "Default settings")}</span>
+            <span>${esc(job.effort || "Default effort")}</span>
+            ${jobSpeedChip(job)}
             <span>${job.usage ? fmtNum(tokenCount(job.usage)) : "—"} tokens</span>
             <span>Est. ${fmtUsd(job.estimated_api_usd)}</span>
             ${job.retries_429 > 0 ? `<span class="pill pill-warn">${fmtNum(job.retries_429)} retries</span>` : ""}
           </span>
           <span class="job-row-meta">
             <span class="mono">${esc(job.job_id)}</span>
-            <span>${esc([fmtTime(job.started_at), fmtDuration(job)].filter(Boolean).join(" · "))}</span>
+            <span>${esc([fmtTime(job.started_at), jobDuration(job)].filter(Boolean).join(" · "))}</span>
           </span>
         </button>`).join("") : '<div class="empty">No Codex jobs recorded yet.</div>'}
     </div>
@@ -633,6 +954,10 @@ function renderJobDialog() {
   const current = state.job;
   if (!current) return;
   const detail = current.job;
+  const speed = formatSpeed(detail.output_tokens_per_sec);
+  const throughput = formatSpeed(detail.tokens_per_sec);
+  const duration = jobDuration(detail);
+  const outputOrigin = `job-output-${detail.job_id}`;
   const files = list(detail.files_changed).slice(0, 12);
   const errors = Array.isArray(detail.errors) ? detail.errors.join("\n") : string(detail.errors);
   const tail = current.tail;
@@ -643,7 +968,10 @@ function renderJobDialog() {
   const logScroll = log?.scrollTop;
   redraw(dialog, `
     <div class="dialog-header">
-      <div><h2 id="job-dialog-title">Codex job details</h2><div class="sub mono">${esc(detail.job_id)}</div></div>
+      <div class="dialog-heading">
+        <div class="toolbar"><h2 id="job-dialog-title">Codex job details</h2>${tierBadge(detail)}</div>
+        <div class="sub mono">${esc(detail.job_id)}</div>
+      </div>
       <button class="btn" data-action="close-job" data-focus="close-job" autofocus>Close</button>
     </div>
     <div class="dialog-body">
@@ -659,6 +987,9 @@ function renderJobDialog() {
       ${detail.worktree_path ? kv("Worktree", [detail.worktree_path, detail.worktree_branch].filter(Boolean).join(" · ")) : ""}
       ${detail.model ? kv("Model", detail.model) : ""}
       ${detail.usage ? kv("Tokens", fmtNum(tokenCount(detail.usage))) : ""}
+      ${speed ? kv("Speed", throughput ? `${speed} (total ${throughput})` : speed)
+        : throughput ? kv("Total throughput", throughput) : ""}
+      ${duration ? kv("Duration", duration) : ""}
       ${kv("Est. API-equivalent", fmtUsd(detail.estimated_api_usd))}
       ${files.length ? kv("Files touched", files.join(", ")) : ""}
       <div class="toolbar section-gap">
@@ -667,8 +998,10 @@ function renderJobDialog() {
         ${canSendMessage() && detail.thread_id ? `
           <button class="btn btn-primary" data-action="resume-thread" data-focus="resume-thread">Resume in chat</button>
           <button class="btn" data-action="fork-thread" data-focus="fork-thread">Fork thread</button>` : ""}
-        ${detail.output_file ? `<button class="btn" data-action="open-file" data-file="${esc(detail.output_file)}">Open output file</button>` : ""}
+        ${detail.output_file ? `<button class="btn" data-action="open-file" data-file="${esc(detail.output_file)}"
+          data-cwd="${esc(detail.cwd)}" data-origin="${esc(outputOrigin)}" data-focus="${esc(outputOrigin)}">Open output file</button>` : ""}
       </div>
+      ${renderFileError(outputOrigin)}
       ${detail.final_message ? `<h3>Final message</h3><pre class="pre-box">${esc(detail.final_message)}</pre>` : ""}
       ${errors ? `<h3>Errors</h3><pre class="pre-box">${esc(errors)}</pre>` : ""}
       <h3>Live Log Tail ${tail?.truncated ? '<span class="sub">· latest lines</span>' : ""}</h3>
@@ -783,9 +1116,11 @@ function renderReview() {
               <span class="pill ${finding.severity === "P0" ? "pill-err" : finding.severity === "P1" ? "pill-warn" : "pill-info"}">${esc(finding.severity)}</span>
               ${finding.passes.map((pass) => `<span class="pill">${esc(pass)}</span>`).join("")}
               ${finding.file ? `<button class="finding-loc" data-action="open-file" data-file="${esc(finding.file)}"
-                data-cwd="${esc(review.cwd)}" data-focus="file-${finding.index}">${esc(findingLocation(finding))}</button>` : ""}
+                data-cwd="${esc(review.cwd)}" data-origin="file-${finding.index}"
+                data-focus="file-${finding.index}">${esc(findingLocation(finding))}</button>` : ""}
             </div>
           </div>
+          ${renderFileError(`file-${finding.index}`)}
           ${finding.title ? `<h3 class="finding-title">${esc(finding.title)}</h3>` : ""}
           ${finding.detail ? `<div class="review-summary">${esc(finding.detail)}</div>` : ""}
           ${finding.fix ? `<div class="finding-fix"><strong>Suggested fix</strong><div>${esc(finding.fix)}</div></div>` : ""}
@@ -888,6 +1223,7 @@ function renderImageCard(asset) {
   const compare = image?.dataUrl && before?.dataUrl;
   const position = state.comparisons.get(asset.path) ?? 50;
   const filename = asset.path.split(/[\\/]/).at(-1);
+  const origin = `asset-file-${key}`;
   return `<article class="card image-card" data-image-path="${esc(asset.path)}">
     <div class="asset-stage stage-${state.imageBackdrop}" data-asset-key="${esc(key)}">
       ${compare ? `<div class="compare" style="--split: ${position}%">
@@ -913,10 +1249,15 @@ function renderImageCard(asset) {
         data-action="image-draft" data-focus="draft-${esc(asset.path)}">` : ""}
       <div class="toolbar">
         ${canSendMessage() ? '<button class="btn btn-primary" type="submit">Send Edit</button>' : ""}
-        <button class="btn" type="button" data-action="open-file" data-file="${esc(asset.path)}">Open File</button>
+        <button class="btn" type="button" data-action="open-file" data-file="${esc(asset.path)}"
+          data-prefer-os="true" data-origin="${esc(origin)}" data-focus="open-${esc(origin)}">Open File</button>
+        <button class="btn" type="button" data-action="reveal-file" data-file="${esc(asset.path)}"
+          data-origin="${esc(origin)}" data-focus="reveal-${esc(origin)}">Show in Folder</button>
+        ${copyPathButton(asset.path, origin)}
         ${canAttachContext() ? '<button class="btn" type="button" data-action="attach-image">Attach to Context</button>' : ""}
       </div>
     </form>
+    ${renderFileError(origin, { copy: false })}
   </article>`;
 }
 
@@ -938,13 +1279,28 @@ function renderImages() {
     ${gallery.length ? `<div class="section-header"><h2>Recent assets</h2></div>
       <div class="asset-grid">${gallery.map(renderImageCard).join("")}</div>` : ""}
     ${!current.length && !gallery.length && !state.notices.has("image_preview") && !state.dashboardError
-      ? `<div class="empty">${dashboardRequest ? "Loading recent assets…" : state.dashboardUnavailable
+      ? `<div class="empty">${dashboardRequest && !Array.isArray(state.dashboard?.recent_assets) ? "Loading recent assets…" : state.dashboardUnavailable
         ? "The recent image gallery is unavailable in this host." : "No generated assets yet."}</div>` : ""}`;
 }
 
 function notice(title, text, tone) {
   return `<div class="notice notice-${esc(tone)}" role="${tone === "error" ? "alert" : "status"}">
     <strong>${esc(title)}</strong>${text ? `<pre>${esc(text)}</pre>` : ""}
+  </div>`;
+}
+
+function copyPathButton(path, origin) {
+  return `<button class="btn" type="button" data-action="copy-path" data-file="${esc(path)}"
+    data-focus="copy-${esc(origin)}">Copy Path</button>`;
+}
+
+function renderFileError(origin, { copy = true } = {}) {
+  const error = state.fileError;
+  if (error?.origin !== origin) return "";
+  return `<div class="notice notice-error file-error" role="alert">
+    <strong>${error.reveal ? "Could not show file in folder" : "Could not open file"}</strong>
+    <pre>${esc(`${error.reason}\n${error.path}`)}</pre>
+    ${copy ? copyPathButton(error.path, origin) : ""}
   </div>`;
 }
 
@@ -956,7 +1312,14 @@ function redraw(container, html, scrollSelector) {
   const focusKey = active?.dataset.focus;
   const selection = active instanceof HTMLInputElement ? [active.selectionStart, active.selectionEnd] : [];
   const scrollTop = scrollSelector ? container.querySelector(scrollSelector)?.scrollTop : null;
+  const diagnosticsOpen = container.querySelectorAll(".doctor-raw")[0]?.open;
+  const toastInDialog = container === dialog && toast.parentElement === dialog;
   container.innerHTML = html;
+  if (toastInDialog) dialog.append(toast);
+  if (diagnosticsOpen) {
+    const details = container.querySelector(".doctor-raw");
+    if (details) details.open = true;
+  }
   if (focusKey) {
     const replacement = container.querySelector(`[data-focus="${CSS.escape(focusKey)}"]`);
     replacement?.focus({ preventScroll: true });
@@ -1003,17 +1366,24 @@ root.addEventListener("keydown", (event) => {
 root.addEventListener("click", (event) => {
   const target = event.target.closest("button[data-action]");
   if (!target) return;
-  const { action, file, cwd, index, view, jobId, backdrop } = target.dataset;
+  const { action, file, cwd, index, view, jobId, backdrop, preferOs, origin } = target.dataset;
   switch (action) {
     case "switch-view": selectView(view); break;
     case "open-job": openJob(jobId); break;
     case "close-job": closeJob(); break;
     case "cancel-job": void cancelJob(); break;
     case "refresh": void refreshDashboard(); break;
-    case "doctor": void refreshDashboard({ diagnose: true }); break;
+    case "doctor": void runDoctor(); break;
+    case "dismiss-doctor":
+      state.doctorDismissed = true;
+      render();
+      (root.querySelector('[data-focus="doctor"]') || root.querySelector("#tab-dashboard"))?.focus();
+      break;
     case "prune": void pruneOldJobs(); break;
     case "load-more": void refreshDashboard({ more: true }); break;
-    case "open-file": void openFileInAuxPane(file, cwd); break;
+    case "open-file": void openFile(file, { cwd, origin, preferOs: preferOs === "true" }); break;
+    case "reveal-file": void openFile(file, { origin, preferOs: true, reveal: true }); break;
+    case "copy-path": void copyPath(file); break;
     case "resume-thread":
     case "fork-thread": {
       const job = state.job?.job;
@@ -1132,6 +1502,7 @@ function trackToolInput(params) {
   showPendingTool(app.getHostContext()?.toolInfo);
   if (state.job) closeJob();
   render();
+  schedulePoll();
 }
 
 app.ontoolinputpartial = trackToolInput;
@@ -1145,6 +1516,7 @@ app.ontoolresult = (result) => {
   state.view = view;
   if (state.job) closeJob();
   if (payload?.view === "code_review") {
+    if (state.fileError?.origin?.startsWith("file-")) state.fileError = null;
     state.review = normalizeReview(payload);
     state.severity = "ALL";
     state.pass = "ALL";
@@ -1192,6 +1564,7 @@ app.ontoolcancelled = (params) => {
   state.notices.set(view, { title: "Tool call cancelled", text: params?.reason, tone: "warning" });
   if (state.job) closeJob();
   render();
+  schedulePoll();
 };
 
 app.onhostcontextchanged = (context) => {
@@ -1201,6 +1574,7 @@ app.onhostcontextchanged = (context) => {
     invalidateDashboard();
     showPendingTool(context.toolInfo);
     render();
+    schedulePoll();
   }
 };
 

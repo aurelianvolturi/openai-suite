@@ -35,11 +35,12 @@ import {
 import {
   buildConfigArgs,
   ensureApiCodexEnv,
+  isApiServerDisabled,
   normalizeModel,
   resolveCodexBinary,
   resolveCodexFamilyModel,
   resolvePathFrom,
-  runQuickCommand
+  writeApiKeyStatusReport
 } from "./lib/config.mjs";
 import {
   activeJobs,
@@ -53,12 +54,14 @@ import {
   terminateChild
 } from "./lib/codex-runner.mjs";
 import { collectGitReviewContext } from "./lib/git-context.mjs";
+import { listLocalCodexSessions } from "./lib/codex-sessions.mjs";
 import {
   atomicWriteFileSync,
   backfillUsageFromLegacyJobs,
+  describeMcpJobDetail,
   ensureJobsDirSync,
   isValidJobId,
-  listJobRecords,
+  listUnifiedCodexJobs,
   nowIso,
   readJobRecord,
   reconcileStaleJobs,
@@ -85,8 +88,12 @@ import {
   parseStructuredReview
 } from "./lib/review.mjs";
 import {
+  APP_ONLY_META,
   buildDashboardSnapshot,
+  buildFriendlyDoctorReport,
   INLINE_UI_META,
+  openLocalFileInOs,
+  readCodexHealth,
   registerImageAsset,
   registerUiAppResourcesAndTools
 } from "./lib/ui-app.mjs";
@@ -107,7 +114,8 @@ function oneLine(value, limit = 100) {
 }
 
 function jobLine(job) {
-  return [job.job_id, job.status, job.subcommand, job.model]
+  return [job.job_id, job.status, job.subcommand, job.model, job.speed_tier_label,
+    job.output_tokens_per_sec != null && `${job.output_tokens_per_sec} tok/s`]
     .filter(Boolean).map(value => oneLine(value, 64)).join(" | ");
 }
 
@@ -118,7 +126,7 @@ function statusText(snapshot, includeJobs) {
   const lines = [
     `Codex: ${cli} | ${auth}`,
     `Models: ${Object.entries(models).map(([k, v]) => `${k}=${oneLine(v, 60)}`).join(", ")}`,
-    `API key: ${snapshot.openai_api_key_configured ? "configured" : "not configured"}`,
+    `API key: ${snapshot.openai_api_disabled ? "API disabled" : snapshot.openai_api_key_configured ? "configured" : "not configured"}`,
     `Usage (${usage.period}): ${usage.total_calls} calls, ${usage.totals.total_tokens} tokens, est. API-equivalent ${formatUsd(usage.totals.total_api_equivalent_usd)}`,
     `Jobs: ${snapshot.active_job_count} active${includeJobs ? ` / ${snapshot.total_jobs_count} total` : " (history omitted)"}`
   ];
@@ -241,6 +249,8 @@ async function launchResult(subcommand, params, extra) {
     structuredContent: {
       job_id: job.job_id, status: job.status, thread_id: job.thread_id, parent_thread_id: job.parent_thread_id,
       model: job.model, effort: job.effort, service_tier: job.service_tier, auth_mode: job.auth_mode,
+      speed_tier_label: job.speed_tier_label, duration_ms: job.duration_ms,
+      output_tokens_per_sec: job.output_tokens_per_sec, tokens_per_sec: job.tokens_per_sec,
       cwd: job.cwd, worktree_path: job.worktree_path, worktree_branch: job.worktree_branch,
       usage: job.usage, est_api_usd, cache_savings_usd,
       files_changed: job.files_changed.slice(0, 25), files_changed_count: job.files_changed.length,
@@ -251,28 +261,15 @@ async function launchResult(subcommand, params, extra) {
 }
 
 function registerCodexTools(server) {
-  registerUiAppResourcesAndTools(server);
   server.registerTool("app_run_doctor", {
     title: "Run Codex Doctor",
     description: "Run local Codex diagnostics.",
     inputSchema: {},
     annotations: readOnlyLocal,
-    _meta: { ui: { visibility: ["app"] } }
+    _meta: APP_ONLY_META
   }, async (_params, extra) => {
-    const result = await runQuickCommand(await resolveCodexBinary(), ["doctor", "--json"], {
-      timeout: 20000, signal: extra.signal
-    });
-    let doctor;
-    try {
-      doctor = JSON.parse(result.stdout);
-    } catch {
-      doctor = { ok: result.ok, stdout: result.stdout.slice(0, 4000), stderr: result.stderr.slice(0, 1000) };
-    }
-    return {
-      isError: !result.ok,
-      content: [{ type: "text", text: result.ok ? "Codex doctor completed." : oneLine(result.stderr) || "Codex doctor failed." }],
-      structuredContent: { doctor }
-    };
+    const doctor = buildFriendlyDoctorReport(await readCodexHealth({ diagnose: true, signal: extra.signal }));
+    return { content: [{ type: "text", text: doctor.headline }], structuredContent: { doctor } };
   });
 
   server.registerTool("codex_status", {
@@ -528,6 +525,8 @@ function registerCodexTools(server) {
         thread_id: job.thread_id,
         model: job.model,
         output_file: job.output_file,
+        service_tier: job.service_tier, speed_tier_label: job.speed_tier_label, duration_ms: job.duration_ms,
+        output_tokens_per_sec: job.output_tokens_per_sec, tokens_per_sec: job.tokens_per_sec,
         usage: job.usage,
         est_api_usd
       };
@@ -578,12 +577,18 @@ function registerCodexTools(server) {
     },
     async ({ job_id, wait_seconds = 0, max_output_chars = 6000 } = {}) => {
       if (!job_id) {
-        const jobs = (await listJobRecords(20)).map((j) => ({
+        const page = await listUnifiedCodexJobs({ limit: 20, activeJobIds: new Set(activeJobs.keys()) });
+        const jobs = page.jobs.map((j) => ({
           job_id: j.job_id,
-          status: activeJobs.get(j.job_id)?.job.status ?? j.status,
+          source: j.source,
+          status: j.status,
           subcommand: j.subcommand,
           model: j.model,
           service_tier: j.service_tier,
+          speed_tier_label: j.speed_tier_label,
+          duration_ms: j.duration_ms,
+          output_tokens_per_sec: j.output_tokens_per_sec,
+          tokens_per_sec: j.tokens_per_sec,
           thread_id: j.thread_id,
           cwd: j.cwd,
           started_at: j.started_at,
@@ -595,7 +600,7 @@ function registerCodexTools(server) {
         };
       }
 
-      if (!isValidJobId(job_id)) {
+      if (!isValidJobId(job_id) && !VALID_THREAD_ID_RE.test(job_id.replace(/^local-/, ""))) {
         return {
           isError: true,
           content: [{ type: "text", text: `Invalid job_id format: ${job_id}` }]
@@ -609,7 +614,9 @@ function registerCodexTools(server) {
         }
       }
 
-      const job = readJobRecord(job_id);
+      const record = readJobRecord(job_id);
+      const job = record ? await describeMcpJobDetail(record, new Set(activeJobs.keys())) :
+        (await listLocalCodexSessions({ limit: Infinity })).find((j) => j.job_id === job_id || j.thread_id === job_id);
       if (!job) {
         return {
           isError: true,
@@ -627,7 +634,13 @@ function registerCodexTools(server) {
         ],
         structuredContent: {
           job_id: job.job_id,
-          status: activeJobs.get(job.job_id)?.job.status ?? job.status,
+          status: job.status,
+          source: job.source,
+          service_tier: job.service_tier,
+          speed_tier_label: job.speed_tier_label,
+          duration_ms: job.duration_ms,
+          output_tokens_per_sec: job.output_tokens_per_sec,
+          tokens_per_sec: job.tokens_per_sec,
           thread_id: job.thread_id,
           model: job.model,
           usage: job.usage,
@@ -749,13 +762,14 @@ function usageText(usage) {
   return lines.join("\n");
 }
 
-function registerUsageTool(server) {
+function registerUsageTool(server, mode) {
   server.registerTool("openai_usage", {
     title: "OpenAI Usage",
     description: "Show tokens, cache savings and estimated API-equivalent cost by billing pool.",
     inputSchema: z.strictObject(usageWindow),
     annotations: readOnlyLocal
   }, async ({ period = "30d", include_local_sessions = true }) => {
+    if (mode !== "codex") writeApiKeyStatusReport({ disabled: isApiServerDisabled() });
     const usage = await summarizeUsage({ period, includeLocalSessions: include_local_sessions });
     return { content: [{ type: "text", text: usageText(usage) }], structuredContent: { usage } };
   });
@@ -907,17 +921,33 @@ function registerApiTools(server) {
 export function createServer({ mode = "all" } = {}) {
   if (!["codex", "api", "all"].includes(mode)) throw new Error(`Invalid MCP server mode: ${mode}`);
   const codex = mode !== "api";
-  const api = mode !== "codex" && !/^(?:1|true)$/i.test(process.env.OPENAI_SUITE_DISABLE_API || "");
+  const disabled = isApiServerDisabled();
+  const api = mode !== "codex" && !disabled;
+  if (mode !== "codex") writeApiKeyStatusReport({ disabled });
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, {
     capabilities: { tools: {} },
     ...(!codex && !api ? { instructions: "OpenAI API tools are disabled by OPENAI_SUITE_DISABLE_API." } : {})
   });
-  if (codex) registerCodexTools(server);
-  if (api) {
-    if (!codex) registerUiAppResourcesAndTools(server, { mode: "api" });
-    registerApiTools(server);
+  if (codex || api) {
+    registerUiAppResourcesAndTools(server, { mode });
+    server.registerTool("app_open_local_file", {
+      title: "Open Local File",
+      description: "Open a local file or reveal it in its containing folder.",
+      inputSchema: { path: z.string().min(1), reveal: z.boolean().optional() },
+      annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+      _meta: APP_ONLY_META
+    }, async ({ path, reveal }) => {
+      try {
+        const result = await openLocalFileInOs(path, { reveal });
+        return { content: [{ type: "text", text: result.reveal ? "Revealed file." : "Opened file." }], structuredContent: result };
+      } catch (error) {
+        return { ...toolError(error.message), structuredContent: { ok: false, error: error.message, path } };
+      }
+    });
+    registerUsageTool(server, mode);
   }
-  if (codex || api) registerUsageTool(server);
+  if (codex) registerCodexTools(server);
+  if (api) registerApiTools(server);
   return server;
 }
 

@@ -9,11 +9,13 @@ import {
   JOB_RETENTION_DAYS,
   JOBS_DIR,
   JOBS_TMP_DIR,
+  jobSpeedTier,
+  jobThroughput,
   MAX_JOBS_RETAINED,
   USAGE_LEDGER_PATH,
   VALID_JOB_ID_RE
 } from "./constants.mjs";
-import { ensurePrivateDir, ensurePrivateDirSync } from "./config.mjs";
+import { atomicWriteFileSync, ensurePrivateDir, ensurePrivateDirSync } from "./config.mjs";
 import { getLocalSessionUsageSummary, listLocalCodexSessions, readSessionTail } from "./codex-sessions.mjs";
 import { estimateTokenCostUsd } from "./pricing.mjs";
 
@@ -58,22 +60,56 @@ export function ensureJobsDirSync(dirPath = JOBS_DIR) {
   if (dirPath === JOBS_DIR) ensurePrivateDirSync(JOBS_TMP_DIR);
 }
 
-export function atomicWriteFileSync(filePath, content) {
-  const dir = path.dirname(filePath);
-  const tmpDir = dir === JOBS_DIR ? JOBS_TMP_DIR : dir;
-  ensurePrivateDirSync(tmpDir);
-  const tmpPath = path.join(tmpDir, `.tmp-${process.pid}-${crypto.randomUUID()}`);
-  try {
-    fs.writeFileSync(tmpPath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
-    fs.renameSync(tmpPath, filePath);
-  } finally {
-    fs.rmSync(tmpPath, { force: true });
+export { atomicWriteFileSync };
+
+function mcpDurationMs(job, status) {
+  if (status !== "running" && Number.isFinite(job.duration_ms) && job.duration_ms >= 0) return job.duration_ms;
+  const end = status === "running" ? Date.now() : timestamp(job.finished_at ?? job.updated_at);
+  const elapsed = end - timestamp(job.started_at);
+  return Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : null;
+}
+
+function speedCounters(usage) {
+  const output_tokens = quantity(usage?.output_tokens);
+  return { output_tokens, total_tokens: quantity(usage?.total_tokens ?? (quantity(usage?.input_tokens) + output_tokens)) };
+}
+
+// Capture the counters before spawning a resume. With --last the CLI only
+// identifies the selected thread after it starts.
+export async function readResumeBaselines(codexHome) {
+  const [sessions, ledger] = await Promise.all([
+    listLocalCodexSessions({ codexHome, limit: Infinity }), readOptional(USAGE_LEDGER_PATH).catch(() => "")
+  ]);
+  const byThread = new Map();
+  function observe(threadId, usage) {
+    const previous = byThread.get(threadId);
+    const current = speedCounters(usage);
+    byThread.set(threadId, {
+      output_tokens: Math.max(previous?.output_tokens ?? 0, current.output_tokens),
+      total_tokens: Math.max(previous?.total_tokens ?? 0, current.total_tokens)
+    });
   }
+  for (const { rec } of parseLedger(ledger)) {
+    if (rec?.thread_id && rec.cumulative_usage) observe(rec.thread_id, rec.cumulative_usage);
+  }
+  for (const session of sessions) observe(session.thread_id, session.usage);
+  return byThread;
+}
+
+export function mcpJobThroughput(job, durationMs) {
+  if (job.subcommand !== "resume") return jobThroughput(job.usage, durationMs);
+  const before = job.usage_at_start;
+  const current = speedCounters(job.usage);
+  return jobThroughput(before && {
+    output_tokens: current.output_tokens - before.output_tokens,
+    total_tokens: current.total_tokens - before.total_tokens
+  }, durationMs);
 }
 
 export function saveJobRecord(job, jobsDir = JOBS_DIR) {
   assertValidJobId(job.job_id);
-  atomicWriteFileSync(path.join(jobsDir, `${job.job_id}.json`), JSON.stringify(job, null, 2));
+  const record = job.finished_at ? { ...job, duration_ms: mcpDurationMs(job, job.status) } : job;
+  atomicWriteFileSync(path.join(jobsDir, `${job.job_id}.json`), JSON.stringify(record, null, 2));
 }
 
 export function saveOutputArtifact(prefixOrJobId, text, jobsDir = JOBS_DIR) {
@@ -473,6 +509,24 @@ function byActivity(a, b) {
   return time(b) - time(a);
 }
 
+export function describeMcpJob(job, activeJobIds = new Set(), localSession) {
+  const status = liveStatus(job, activeJobIds);
+  // exec emits turn.completed at the end. Its own rollout can report usage earlier.
+  const liveTurn = status === "running" && localSession?.status === "running" &&
+    job.thread_id === localSession.thread_id && timestamp(localSession.active_turn_started_at) >= timestamp(job.started_at);
+  const usage = job.usage ?? (liveTurn ? localSession.usage : null);
+  const costs = estimateTokenCostUsd({ ...usage, model: job.model });
+  return { ...job, usage, source: "mcp", status, ...jobSpeedTier(liveTurn ? localSession.service_tier ?? job.service_tier : job.service_tier),
+    ...mcpJobThroughput({ ...job, usage }, mcpDurationMs(job, status)),
+    estimated_api_usd: costs.estimated_usd, cache_savings_usd: costs.cache_savings_usd };
+}
+
+export async function describeMcpJobDetail(job, activeJobIds) {
+  const local = job.thread_id && liveStatus(job, activeJobIds) === "running"
+    ? (await listLocalCodexSessions({ limit: Infinity })).find(row => row.thread_id === job.thread_id) : null;
+  return describeMcpJob(job, activeJobIds, local);
+}
+
 export async function listUnifiedCodexJobs({
   limit = 30, offset = 0, includeLocalSessions = true, activeJobIds = new Set(), codexHome
 } = {}) {
@@ -480,11 +534,8 @@ export async function listUnifiedCodexJobs({
     listJobRecords(Infinity),
     includeLocalSessions ? listLocalCodexSessions({ limit: Infinity, codexHome }) : []
   ]);
-  const mcp = records.map((job) => {
-    const costs = estimateTokenCostUsd({ ...job.usage, model: job.model });
-    return { ...job, source: "mcp", status: liveStatus(job, activeJobIds),
-      estimated_api_usd: costs.estimated_usd, cache_savings_usd: costs.cache_savings_usd };
-  });
+  const localByThread = new Map(local.map(job => [job.thread_id, job]));
+  const mcp = records.map(job => describeMcpJob(job, activeJobIds, localByThread.get(job.thread_id)));
   const indexByThread = new Map();
   const jobs = [];
   // Keep the MCP job and its log unless a subsequent local turn is now active.

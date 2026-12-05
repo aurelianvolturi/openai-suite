@@ -25,7 +25,7 @@ await Promise.all([
   fsp.mkdir(TEST_CODEX_HOME),
   fsp.mkdir(path.join(TEST_ROOT, "git-template")),
   fsp.writeFile(CODEX_FIXTURE, `#!/usr/bin/env node
-import { writeSync } from "node:fs";
+import { existsSync, readFileSync, writeSync } from "node:fs";
 
 const args = process.argv.slice(2);
 if (args.length === 0) {
@@ -35,7 +35,22 @@ if (args.length === 0) {
   writeSync(1, "codex-fixture 0.174.0\\n");
 } else if (args.join(" ") === "login status") {
   writeSync(1, "Logged in with test subscription\\n");
+} else if (args.join(" ") === "doctor --json" && process.env.FIXTURE_DOCTOR) {
+  const { stdout, exitCode } = JSON.parse(readFileSync(process.env.FIXTURE_DOCTOR, "utf8"));
+  writeSync(1, stdout);
+  process.exitCode = exitCode;
 } else if (args.includes("exec")) {
+  if (process.env.FIXTURE_TURN_GATE) {
+    writeSync(1, JSON.stringify({ type: "thread.started", thread_id: "live-mcp-thread" }) + "\\n");
+    writeSync(1, JSON.stringify({ type: "turn.completed", usage: {
+      input_tokens: 300, cached_input_tokens: 100, output_tokens: 60, reasoning_output_tokens: 40
+    } }) + "\\n");
+    const deadline = Date.now() + 10000;
+    const earliest = Date.now() + Number(process.env.FIXTURE_TURN_MIN_MS || 0);
+    while ((!existsSync(process.env.FIXTURE_TURN_GATE) || Date.now() < earliest) && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  }
   const text = JSON.stringify({
     args,
     cwd: process.cwd(),
@@ -71,6 +86,8 @@ Object.assign(process.env, {
 
 const {
   isSensitiveRelativePath,
+  jobSpeedTier,
+  jobThroughput,
   PLUGIN_DATA_DIR,
   ASSETS_MANIFEST_PATH,
   JOBS_DIR,
@@ -101,6 +118,7 @@ const {
 const {
   appendUsageRecord,
   backfillUsageFromLegacyJobs,
+  describeMcpJob,
   getAssetManifestEntry,
   isValidJobId,
   listAssetManifest,
@@ -116,6 +134,7 @@ const {
 } = await import("../scripts/lib/jobs-store.mjs");
 const { estimateTokenCostUsd, formatUsd } = await import("../scripts/lib/pricing.mjs");
 const { listLocalCodexSessions } = await import("../scripts/lib/codex-sessions.mjs");
+const { buildFriendlyDoctorReport } = await import("../scripts/lib/ui-app.mjs");
 const {
   cancelOpenAIResponse,
   compactOpenAIResponse,
@@ -478,6 +497,122 @@ describe("API-equivalent pricing", () => {
     }
     assert.equal(formatUsd(null), "$0.00");
     assert.equal(formatUsd("not a number"), "$0.00");
+  });
+});
+
+const throughputUsage = { input_tokens: 300, cached_input_tokens: 100, output_tokens: 60, reasoning_output_tokens: 40 };
+const tierCases = [
+  ["priority", "fast", "Fast"], ["fast", "fast", "Fast"], ["ultrafast", "ultrafast", "UltraFast"],
+  ["flex", "flex", "Flex"], ["default", "default", null], [null, null, null]
+];
+
+describe("job throughput and speed tiers", () => {
+  it("counts reasoning and cached tokens only within their parent counters", () => {
+    assert.deepEqual(jobThroughput(throughputUsage, 2000), {
+      duration_ms: 2000, output_tokens_per_sec: 30, tokens_per_sec: 180
+    });
+    assert.equal(jobThroughput({ ...throughputUsage, total_tokens: "370" }, 2000).tokens_per_sec, 185);
+    assert.equal(jobThroughput(throughputUsage, 250).output_tokens_per_sec, 240);
+    assert.equal(jobThroughput({ output_tokens: 1 }, 100000).output_tokens_per_sec, 0.01);
+    for (const ms of [null, NaN, -10, Infinity, 0, 249]) {
+      assert.deepEqual(jobThroughput(throughputUsage, ms), {
+        duration_ms: Number.isFinite(ms) && ms >= 0 ? ms : null, output_tokens_per_sec: null, tokens_per_sec: null
+      });
+    }
+    for (const value of [0, -5, NaN, Infinity, "unknown", Number.MAX_VALUE]) {
+      assert.equal(jobThroughput({ output_tokens: value }, 250).output_tokens_per_sec, null);
+    }
+    assert.deepEqual(jobThroughput({ reasoning_tokens: 40 }, 1000), {
+      duration_ms: 1000, output_tokens_per_sec: null, tokens_per_sec: null
+    });
+  });
+
+  it("sums measured turn durations across idle gaps and adds only the current live turn", async (t) => {
+    const codexHome = await makeTmpDir("speed-rollouts-");
+    const dir = path.join(codexHome, "sessions", "2026", "11", "04");
+    await fsp.mkdir(dir, { recursive: true });
+    const now = Date.now();
+    let clock = now;
+    t.mock.method(Date, "now", () => clock);
+    const iso = (offset) => new Date(now + offset).toISOString();
+    const event = (offset, type, fields) => ({
+      timestamp: iso(offset), type: "event_msg", payload: { type, ...fields }
+    });
+    for (const [raw] of tierCases) {
+      const id = "speed-" + raw;
+      const rows = [
+        { type: "session_meta", timestamp: iso(-800000), payload: { id } },
+        event(-700000, "task_started"),
+        event(-690000, "task_complete", { duration_ms: 1500, turn_id: "first" }),
+        event(-690000, "task_complete", { duration_ms: 1500, turn_id: "first" }),
+        event(-500000, "task_started"),
+        event(-450000, "task_complete", { duration_ms: 0 }),
+        event(-1000, "task_started"),
+        { type: "turn_context", payload: { service_tier: "fast" } },
+        event(-900, "thread_settings_applied", { thread_settings: { service_tier: raw } }),
+        event(-500, "token_count", { info: { total_token_usage: throughputUsage } })
+      ];
+      if (raw !== "priority") rows.push(event(-100, "task_complete", { duration_ms: 500 }));
+      await fsp.writeFile(path.join(dir, "rollout-" + id + ".jsonl"), rows.map(row => JSON.stringify(row)).join("\n"));
+    }
+    await fsp.writeFile(path.join(dir, "rollout-partial.jsonl"), [
+      { type: "session_meta", timestamp: iso(-800000), payload: { id: "partial-timing" } },
+      event(-700000, "task_complete", { duration_ms: 1000 }),
+      event(-2000, "token_count", { info: { total_token_usage: throughputUsage } }),
+      event(-1000, "task_complete")
+    ].map(row => JSON.stringify(row)).join("\n"));
+    for (const jobs of [await listLocalCodexSessions({ codexHome }),
+      (await listUnifiedCodexJobs({ codexHome, limit: Infinity })).jobs]) {
+      const partial = jobs.find(row => row.thread_id === "partial-timing");
+      assert.equal(partial.duration_ms, null);
+      assert.equal(partial.output_tokens_per_sec, null);
+      for (const [raw, tier, label] of tierCases) {
+        const job = jobs.find(row => row.thread_id === "speed-" + raw);
+        assert.deepEqual(jobSpeedTier(raw), { service_tier: tier, speed_tier_label: label });
+        assert.equal(job.service_tier, tier);
+        assert.equal(job.speed_tier_label, label);
+        assert.equal(job.source, "codex-cli");
+        const running = raw === "priority";
+        assert.equal(job.status, running ? "running" : "completed");
+        assert.equal(job.duration_ms, running ? 2500 : 2000);
+        assert.equal(job.output_tokens_per_sec, running ? 24 : 30);
+        assert.equal(job.tokens_per_sec, running ? 144 : 180);
+      }
+    }
+    clock += 1500;
+    const running = (await listLocalCodexSessions({ codexHome })).find(row => row.status === "running");
+    assert.equal(running.duration_ms, 4000);
+    assert.equal(running.output_tokens_per_sec, 15);
+  });
+
+  it("normalizes persisted MCP tiers and calculates live speed without persisting a stale rate", async (t) => {
+    const now = Date.now();
+    t.mock.method(Date, "now", () => now);
+    const activeJobIds = new Set();
+    for (const [raw] of tierCases) {
+      const id = "codex-speed-" + raw;
+      const running = raw === "priority";
+      if (running) activeJobIds.add(id);
+      saveJobRecord({ job_id: id, service_tier: raw, status: running ? "running" : "completed",
+        started_at: new Date(now - 2000).toISOString(), finished_at: running ? null : new Date(now).toISOString(),
+        duration_ms: running ? 99999 : 4000, usage: throughputUsage });
+      t.after(() => fsp.rm(path.join(JOBS_DIR, id + ".json"), { force: true }));
+    }
+    const { jobs } = await listUnifiedCodexJobs({ includeLocalSessions: false, activeJobIds, limit: Infinity });
+    for (const [raw, tier, label] of tierCases) {
+      const job = jobs.find(row => row.job_id === "codex-speed-" + raw);
+      assert.equal(job.source, "mcp");
+      assert.equal(job.service_tier, tier);
+      assert.equal(job.speed_tier_label, label);
+      assert.equal(job.duration_ms, raw === "priority" ? 2000 : 4000);
+      assert.equal(job.output_tokens_per_sec, raw === "priority" ? 30 : 15);
+    }
+    for (const start of ["invalid", undefined, new Date(now + 1000).toISOString()]) {
+      const job = describeMcpJob({ status: "completed", started_at: start,
+        finished_at: new Date(now).toISOString(), duration_ms: -1, usage: throughputUsage });
+      assert.equal(job.duration_ms, null);
+      assert.equal(job.output_tokens_per_sec, null);
+    }
   });
 });
 
@@ -1705,6 +1840,59 @@ describe("PreToolUse safety guardrail hook", () => {
   }
 });
 
+// Codex 0.174.0 keys checks by id; the process may exit nonzero with valid JSON.
+function doctorFixture() {
+  const checks = {};
+  for (const id of ["installation", "updates.status", "auth.credentials", "network.provider_reachability",
+    "network.websocket_reachability", "sandbox.helpers", "sandbox.filesystem_paths", "state.paths",
+    "state.rollout_db_parity", "system.disk", "config.load", "mcp.config", "terminal.env"]) {
+    checks[id] = { id, category: id.split(".")[0], status: "ok", summary: "OK",
+      details: {}, remediation: null, durationMs: 1 };
+  }
+  checks["state.paths"].details["active rollout files"] = "12 files";
+  checks["system.disk"].details["CODEX_HOME available"] = "8 GiB";
+  Object.assign(checks["terminal.env"], { status: "fail", summary: "TERM=dumb", details: { TERM: "dumb" } });
+  return { schemaVersion: 1, generatedAt: "1796457439s since unix epoch", overallStatus: "fail",
+    codexVersion: "0.174.0", checks };
+}
+
+describe("friendly doctor diagnostics", () => {
+  const check = (report, id) => report.checks.find(item => item.id === id);
+  it("keeps the headless terminal failure in raw diagnostics and the missing API key optional", () => {
+    const rawDoctor = doctorFixture();
+    const report = buildFriendlyDoctorReport({ rawDoctor, codexInstalled: true, codexAuthenticated: true });
+    assert.equal(report.raw, rawDoctor);
+    assert.equal(report.raw_checks_summary.fail, 1);
+    assert.equal(report.summary.error, 0);
+    assert.equal(report.summary.warn, 1);
+    assert.equal(report.codex_version, "0.174.0");
+    assert.match(check(report, "openai-api-key").summary, /optional/i);
+    assert.match(check(report, "storage-history").summary, /8 GiB.*12 local sessions/);
+    for (const apiStatus of [{ configured: true, source: "setup" }, { disabled: true }]) {
+      assert.equal(buildFriendlyDoctorReport({ rawDoctor, apiStatus }).overall_status, "healthy");
+    }
+  });
+
+  it("distinguishes partial connectivity, complete outages, and incomplete CLI checks", () => {
+    for (const [ws, http, expected] of [["ok", "fail", "warn"], ["warning", "ok", "warn"],
+      ["fail", "fail", "error"], ["ok", undefined, "warn"], [undefined, undefined, "warn"]]) {
+      const rawDoctor = doctorFixture();
+      rawDoctor.checks["network.websocket_reachability"] = ws ? { status: ws } : null;
+      rawDoctor.checks["network.provider_reachability"] = http ? { status: http } : {};
+      const report = buildFriendlyDoctorReport({ rawDoctor });
+      assert.equal(check(report, "connectivity").status, expected, JSON.stringify([ws, http]));
+      assert.equal(report.summary.error, Number(expected === "error"));
+    }
+    const rawDoctor = doctorFixture();
+    rawDoctor.checks["security.endpoint"] = { status: "fail", summary: "Endpoint check failed" };
+    assert.equal(check(buildFriendlyDoctorReport({ rawDoctor }), "security.endpoint").status, "error");
+    const partial = buildFriendlyDoctorReport({ rawDoctor: { checks: { installation: null } } });
+    assert.equal(partial.overall_status, "warning");
+    assert.equal(check(partial, "chatgpt-auth").status, "warn");
+    assert.equal(check(buildFriendlyDoctorReport({ codexInstalled: false }), "codex-cli").status, "error");
+  });
+});
+
 describe("MCP Server end-to-end protocol & UI resource verification", () => {
   async function connectStdio(t, entry, env) {
     const client = new Client({ name: "test-client", version: "1.0.0" });
@@ -1768,6 +1956,248 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
     assert.ok(!result.isError, result.content[0]?.text);
     const { output_file, auth_mode } = result.structuredContent;
     return { ...JSON.parse(await fsp.readFile(output_file, "utf8")), auth_mode };
+  }
+
+  it("reads the API server's private, secret-free status after each restart", async (t) => {
+    const data = await makeTmpDir("shared-api-status-");
+    const statusPath = path.join(data, "api-status.json");
+    const codex = await connectStdio(t, "mcp-codex-server.mjs", { PLUGIN_DATA: data,
+      OPENAI_API_KEY: "codex-process-only", CODEX_API_KEY: "codex-only", OPENAI_SUITE_API_KEY: "codex-setup-only" });
+    const secret = "fixture-secret-for-api-process-only";
+    for (const [setup, disabled, configured, source] of [
+      [secret, false, true, "setup"], ["skip", false, false, "none"], ["", false, false, "none"],
+      [secret, true, false, "disabled"]
+    ]) {
+      const api = await connectStdio(t, "mcp-api-server.mjs", { PLUGIN_DATA: data,
+        OPENAI_SUITE_API_KEY: setup, OPENAI_SUITE_DISABLE_API: disabled ? "1" : "0" });
+      const raw = await fsp.readFile(statusPath, "utf8");
+      const report = JSON.parse(raw);
+      assert.deepEqual(report, { configured: setup === secret, source: setup === secret ? "setup" : "none",
+        disabled, updated_at: new Date(report.updated_at).toISOString() });
+      assert.doesNotMatch(raw, /fixture-secret|codex-process-only/);
+      if (process.platform !== "win32") assert.equal((await fsp.stat(statusPath)).mode & 0o777, 0o600);
+      const status = await codex.callTool({ name: "codex_status", arguments: { include_jobs: false } });
+      const snapshot = status.structuredContent;
+      assert.deepEqual([snapshot.openai_api_key_configured, snapshot.openai_api_key_source, snapshot.openai_api_disabled],
+        [configured, source, disabled]);
+      assert.equal(await fsp.readFile(statusPath, "utf8"), raw);
+      assert.ok(!JSON.stringify(status).includes(secret));
+      if (configured) {
+        const run = await runCodexFixture(codex, "codex_run", { prompt: "Check environment", use_api_key: false });
+        assert.deepEqual([run.hasOpenAiApiKey, run.hasOpenAiSuiteApiKey, run.hasCodexApiKey], [false, false, false]);
+      }
+      await api.close();
+    }
+  });
+
+  it("uses the current MCP turn's rollout counters while the CLI is still streaming", async (t) => {
+    const data = await makeTmpDir("streaming-");
+    const home = path.join(data, "codex-home");
+    const dir = path.join(home, "sessions", "2026", "11", "04");
+    await fsp.mkdir(dir, { recursive: true });
+    const started = Date.now() - 1500;
+    const thread = "streaming-thread";
+    const job_id = "codex-streaming";
+    const iso = ms => new Date(ms).toISOString();
+    saveJobRecord({ job_id, thread_id: thread, started_at: iso(started), subcommand: "exec", status: "running",
+      owner_pid: process.pid, usage: null }, path.join(data, "jobs"));
+    const file = path.join(dir, "rollout-streaming.jsonl");
+    async function writeTurn(start) {
+      await fsp.writeFile(file, [
+        { type: "session_meta", payload: { id: thread } },
+        { type: "event_msg", timestamp: iso(start), payload: { type: "task_started" } },
+        { type: "event_msg", payload: { type: "thread_settings_applied", thread_settings: { service_tier: "priority" } } },
+        { type: "event_msg", payload: { type: "token_count", info: { total_token_usage: throughputUsage } } }
+      ].map(row => JSON.stringify(row)).join("\n"));
+    }
+    await writeTurn(started + 10);
+    const client = await connectStdio(t, "mcp-codex-server.mjs", { PLUGIN_DATA: data, CODEX_HOME: home });
+    const page = await client.callTool({ name: "codex_job_status", arguments: {} });
+    const status = () => client.callTool({ name: "codex_job_status", arguments: { job_id } });
+    const detail = await client.callTool({ name: "app_get_job_detail", arguments: { job_id } });
+    assert.equal(page.structuredContent.jobs.length, 1);
+    for (const job of [page.structuredContent.jobs[0], detail.structuredContent.job, (await status()).structuredContent]) {
+      assert.equal(job.source, "mcp");
+      assert.equal(job.speed_tier_label, "Fast");
+      assert.equal(job.output_tokens_per_sec, Math.round(600000 / job.duration_ms) / 10);
+    }
+    await writeTurn(started - 10000);
+    assert.equal((await status()).structuredContent.output_tokens_per_sec, null);
+  });
+
+  it("publishes live Codex counters and returns the same final metrics on launch, status, and detail", async (t) => {
+    const data = await makeTmpDir("live-mcp-");
+    const gate = path.join(data, "finish");
+    const client = await connectStdio(t, "mcp-codex-server.mjs", { PLUGIN_DATA: data, FIXTURE_TURN_GATE: gate });
+    const run = client.callTool({ name: "codex_run", arguments: { prompt: "Fixture", service_tier: "fast" } });
+    let live;
+    try {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        const page = await client.callTool({ name: "codex_job_status", arguments: {} });
+        live = page.structuredContent.jobs.find(job => job.thread_id === "live-mcp-thread");
+        if (live?.output_tokens_per_sec > 0) break;
+        await new Promise(resolve => setTimeout(resolve, 25));
+      }
+      assert.equal(live?.status, "running");
+      assert.ok(live.duration_ms >= 250);
+      assert.equal(live.output_tokens_per_sec, Math.round(600000 / live.duration_ms) / 10);
+      assert.equal(live.tokens_per_sec, Math.round(3600000 / live.duration_ms) / 10);
+    } finally {
+      await fsp.writeFile(gate, "done");
+      await run;
+    }
+    const { structuredContent: final, content } = await run;
+    assert.equal(final.status, "completed");
+    assert.match(content[0].text, /Generation speed: .+ output tok\/s/);
+    const args = { job_id: final.job_id };
+    const status = await client.callTool({ name: "codex_job_status", arguments: args });
+    const detail = await client.callTool({ name: "app_get_job_detail", arguments: args });
+    for (const job of [final, status.structuredContent, detail.structuredContent.job]) {
+      assert.equal(job.service_tier, "fast");
+      assert.equal(job.speed_tier_label, "Fast");
+      assert.ok(job.duration_ms >= live.duration_ms);
+      assert.equal(job.duration_ms, final.duration_ms);
+      assert.equal(job.output_tokens_per_sec, Math.round(600000 / job.duration_ms) / 10);
+      assert.equal(job.tokens_per_sec, Math.round(3600000 / job.duration_ms) / 10);
+    }
+  });
+
+  it("excludes pre-resume tokens from MCP speed even when --last selects a local CLI session", async (t) => {
+    const data = await makeTmpDir("resume-speed-");
+    const home = path.join(data, "codex-home");
+    const dir = path.join(home, "sessions", "2026", "11", "04");
+    await fsp.mkdir(dir, { recursive: true });
+    const id = "live-mcp-thread";
+    await fsp.writeFile(path.join(dir, "rollout-local.jsonl"), [
+      { type: "session_meta", payload: { id } },
+      { type: "event_msg", payload: { type: "token_count", info: {
+        total_token_usage: { input_tokens: 200, output_tokens: 40, reasoning_output_tokens: 30 }
+      } } }
+    ].map(row => JSON.stringify(row)).join("\n"));
+    const gate = path.join(data, "finish");
+    await fsp.writeFile(gate, "done");
+    const client = await connectStdio(t, "mcp-codex-server.mjs", { PLUGIN_DATA: data,
+      CODEX_HOME: home, FIXTURE_TURN_GATE: gate, FIXTURE_TURN_MIN_MS: "300" });
+    const result = await client.callTool({ name: "codex_resume", arguments: { last: true, prompt: "Continue" } });
+    assert.ok(!result.isError, result.content[0]?.text);
+    const { job_id } = result.structuredContent;
+    const status = await client.callTool({ name: "codex_job_status", arguments: { job_id } });
+    for (const job of [result.structuredContent, status.structuredContent]) {
+      assert.equal(job.usage.output_tokens, 60);
+      assert.ok(job.duration_ms >= 250);
+      assert.equal(job.output_tokens_per_sec, Math.round(200000 / job.duration_ms) / 10);
+      assert.equal(job.tokens_per_sec, Math.round(1200000 / job.duration_ms) / 10);
+    }
+  });
+
+  it("normalizes successful, nonzero, and non-JSON doctor output through both tools", async (t) => {
+    const fixture = path.join(await makeTmpDir("doctor-"), "response.json");
+    const client = await connectStdio(t, "mcp-codex-server.mjs", { FIXTURE_DOCTOR: fixture, TERM: "dumb" });
+    const raw = doctorFixture();
+    for (const [stdout, exitCode] of [[JSON.stringify(raw), 0], [JSON.stringify(raw), 1], ["old CLI output", 0], ["", 1]]) {
+      await fsp.writeFile(fixture, JSON.stringify({ stdout, exitCode }));
+      for (const [name, args] of [["app_run_doctor", {}], ["codex_status", { diagnose: true, include_jobs: false }]]) {
+        const result = await client.callTool({ name, arguments: args });
+        assert.ok(!result.isError, name);
+        const { doctor } = result.structuredContent;
+        assert.equal(doctor.overall_status, "warning");
+        assert.equal(doctor.summary.error, 0);
+        const config = doctor.checks.find(item => item.id === "codex-config");
+        if (stdout.startsWith("{")) {
+          assert.deepEqual(doctor.raw, raw);
+          assert.equal(config.status, "ok");
+        } else {
+          assert.equal(doctor.raw, null);
+          assert.equal(config.status, "warn");
+          assert.match(config.detail, exitCode ? /could not finish/ : /unreadable/);
+        }
+      }
+    }
+  });
+
+  for (const entry of ["mcp-codex-server.mjs", "mcp-api-server.mjs", "mcp-server.mjs"]) {
+    it("validates app-only file opening and reveal through " + entry, async (t) => {
+      const dir = await makeTmpDir("file-protocol-");
+      const home = path.join(dir, "home");
+      const brain = path.join(home, ".gemini", "antigravity", "brain", "conversation-id");
+      const data = path.join(dir, "plugin-data");
+      const tmp = path.join(dir, "allowed-tmp");
+      const elsewhere = path.join(dir, "outside");
+      await Promise.all([brain, data, tmp, elsewhere].map(folder => fsp.mkdir(folder, { recursive: true })));
+      const icon = path.join(brain, "ui-icon.png");
+      const tracked = path.join(elsewhere, "tracked image.png");
+      const audio = path.join(data, "speech.mp3");
+      const outside = path.join(elsewhere, "ordinary.txt");
+      const launchLog = path.join(dir, "launches.jsonl");
+      const mock = path.join(dir, "record-launch.cjs");
+      // Intercept the actual spawn boundary on every OS, including explorer.exe on Windows.
+      await fsp.writeFile(mock, [
+        'const { EventEmitter } = require("node:events");',
+        'require("node:child_process").spawn = (cmd, args, options) => {',
+        '  const hasKey = Object.keys(options.env).some(k => /^(OPENAI_API_KEY|OPENAI_SUITE_API_KEY|CODEX_API_KEY)$/i.test(k));',
+        '  require("node:fs").appendFileSync(process.env.LAUNCH_LOG, JSON.stringify({ cmd, args, shell: options.shell, hasKey }) + "\\n");',
+        '  const child = new EventEmitter();',
+        '  process.nextTick(() => child.emit("exit", 0));',
+        '  return child;',
+        '};',
+        'require("node:module").syncBuiltinESMExports();'
+      ].join("\n"));
+      await Promise.all([icon, tracked, audio, outside].map(p => fsp.writeFile(p, "inert fixture")));
+      const moved = path.join(elsewhere, "moved.png");
+      await fsp.writeFile(path.join(data, "assets.json"), JSON.stringify([
+        { asset_id: "tracked", path: tracked }, { asset_id: "moved", path: moved }
+      ]));
+      const client = await connectStdio(t, entry, { PLUGIN_DATA: data, CODEX_HOME: path.join(home, ".codex"),
+        HOME: home, USERPROFILE: home, TMPDIR: tmp, TEMP: tmp, TMP: tmp, LAUNCH_LOG: launchLog,
+        OPENAI_API_KEY: "fixture", CODEX_API_KEY: "fixture", OPENAI_SUITE_API_KEY: "fixture",
+        NODE_OPTIONS: "--require " + JSON.stringify(mock) });
+      const tool = (await client.listTools()).tools.find(item => item.name === "app_open_local_file");
+      assert.deepEqual(tool?._meta?.ui?.visibility, ["app"]);
+      const call = (filename, reveal = false) => client.callTool({
+        name: "app_open_local_file", arguments: { path: filename, reveal }
+      });
+      const expectedLaunches = [];
+      for (const [p, reveal] of [[icon, false], [audio, false], [tracked, false], [tracked, true]]) {
+        const canonical = await fsp.realpath(p);
+        const result = await call(p, reveal);
+        assert.deepEqual(result.structuredContent, { ok: true, opened: true, method: "os", path: canonical, reveal });
+        const mac = process.platform === "darwin", win = process.platform === "win32";
+        const cmd = mac ? "open" : win ? "explorer.exe" : "xdg-open";
+        const args = !reveal ? [canonical] : mac ? ["-R", canonical] : win ? ["/select," + canonical] : [path.dirname(canonical)];
+        expectedLaunches.push({ cmd, args, shell: false, hasKey: false });
+      }
+      const denied = ["relative.txt", icon + "\0", icon + "\n", icon + "\x7f", brain, path.join(brain, "missing"), outside];
+      for (const name of [".env", "auth.json", "example.sh", "example.EXE", "example.bat", "example.desktop", "example.command"]) {
+        const file = path.join(brain, name);
+        await fsp.writeFile(file, "inert fixture");
+        denied.push(file);
+      }
+      if (process.platform !== "win32") {
+        await fsp.symlink(outside, moved);
+        denied.push(moved);
+        const executable = path.join(brain, "notes.txt");
+        await fsp.writeFile(executable, "inert fixture", { mode: 0o755 });
+        const control = path.join(brain, "notes\x7f.txt");
+        await fsp.writeFile(control, "inert fixture");
+        const mislabeled = path.join(brain, "text-with-media-extension.png");
+        await fsp.writeFile(mislabeled, "inert plain text", { mode: 0o755 });
+        denied.push(executable, control, mislabeled);
+        for (const [i, dest] of [outside, path.join(brain, ".env"), path.join(brain, "auth.json"), control].entries()) {
+          const link = path.join(brain, "link-" + i + ".png");
+          await fsp.symlink(dest, link);
+          denied.push(link);
+          assert.equal((await call(link, true)).isError, true);
+        }
+      }
+      for (const p of denied) {
+        const result = await call(p);
+        assert.equal(result.isError, true, JSON.stringify(p));
+        assert.equal(result.structuredContent.ok, false);
+      }
+      const launches = (await fsp.readFile(launchLog, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+      assert.deepEqual(launches, expectedLaunches);
+    });
   }
 
   it("strips inherited API key variables when Codex has no API billing opt-in", async (t) => {
@@ -1926,13 +2356,342 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
     }
   });
 
-  it("keeps image previews usable when an older host lacks the dashboard refresh tool", async () => {
-    const [{ runInNewContext }, { transform }, source] = await Promise.all([
-      import("node:vm"),
-      import("esbuild"),
+  async function mountApp({ callServerTool, request, toolName = "codex_status", assetKey }) {
+    const [{ runInNewContext }, { transform }, { z }, source] = await Promise.all([
+      import("node:vm"), import("esbuild"), import("zod"),
       fsp.readFile(path.join(PLUGIN_ROOT, "ui", "src", "app.js"), "utf8")
     ]);
     const { code } = await transform(source, { format: "cjs" });
+    const nodes = new Map();
+    const handlers = new Map();
+    const documentHandlers = new Map();
+    const windowHandlers = new Map();
+    let renderCount = 0;
+    const tab = {
+      dataset: { view: "dashboard" },
+      getAttribute: () => "panel-dashboard",
+      setAttribute: () => { renderCount++; }
+    };
+    const element = { addEventListener() {}, contains: () => false, querySelectorAll: () => [], focus() {} };
+    const root = {
+      ...element,
+      append(child) { child.parentElement = this; },
+      addEventListener: (name, handler) => handlers.set(name, handler),
+      querySelectorAll: (selector) => selector === ".tab" ? [tab] : [],
+      querySelector(selector) {
+        if (!nodes.has(selector)) nodes.set(selector, {
+          ...element,
+          querySelectorAll(query) {
+            return assetKey && query === "[data-asset-key]" && this.innerHTML?.includes('data-asset-key="' + assetKey + '"')
+              ? [{ dataset: { assetKey } }] : [];
+          }
+        });
+        return nodes.get(selector);
+      }
+    };
+    let bridge;
+    class TestApp {
+      constructor() { bridge = this; }
+      async connect() {}
+      getHostCapabilities() { return { serverTools: {} }; }
+      getHostContext() { return { toolInfo: { tool: { name: toolName } } }; }
+      callServerTool(params) { return callServerTool(params); }
+      request(params) { return request(params); }
+    }
+    const document = {
+      ...element, hidden: false, getElementById: () => root,
+      addEventListener: (name, handler) => documentHandlers.set(name, handler)
+    };
+    const timers = new Map();
+    let now = Date.parse("2026-01-01T10:00:00Z");
+    let nextTimerId = 0;
+    runInNewContext(code, {
+      require: name => name === "@modelcontextprotocol/ext-apps" ? { App: TestApp } : { z },
+      document, window: { addEventListener: (name, handler) => windowHandlers.set(name, handler) },
+      AbortController, URL, HTMLInputElement: class {},
+      Date: class extends Date { static now() { return now; } },
+      clearTimeout: id => timers.delete(id),
+      setTimeout(callback, delay) {
+        const id = ++nextTimerId;
+        timers.set(id, { callback, dueAt: now + delay });
+        return id;
+      }
+    });
+    await new Promise(setImmediate);
+    const click = (action, data = {}) => handlers.get("click")({
+      target: { closest: () => ({ dataset: { action, ...data } }) }
+    });
+    const setHidden = (hidden) => {
+      document.hidden = hidden;
+      documentHandlers.get("visibilitychange")();
+    };
+    const windowEvent = (name) => windowHandlers.get(name)?.();
+    const advanceTime = async (ms) => {
+      const end = now + ms;
+      for (;;) {
+        const next = [...timers].sort((a, b) => a[1].dueAt - b[1].dueAt)[0];
+        if (!next || next[1].dueAt > end) break;
+        const [id, { callback, dueAt }] = next;
+        now = dueAt;
+        timers.delete(id);
+        callback();
+        await new Promise(setImmediate);
+      }
+      now = end;
+    };
+    return { bridge, click, nodes, setHidden, windowEvent, advanceTime, renderCount: () => renderCount };
+  }
+
+  it("polls a visible dashboard at the idle cadence and follows discovered active jobs across views", async () => {
+    const idle = { view: "dashboard", active_job_count: 0, recent_jobs: [], recent_assets: [] };
+    let snapshot = idle;
+    let calls = 0;
+    const ui = await mountApp({
+      callServerTool({ name }) {
+        assert.equal(name, "app_refresh_dashboard");
+        calls++;
+        return { structuredContent: snapshot };
+      }
+    });
+    ui.bridge.ontoolresult({ structuredContent: idle });
+    await ui.advanceTime(9999);
+    assert.equal(calls, 0);
+    ui.windowEvent("blur");
+    snapshot = { ...idle, active_job_count: 1, total_jobs_count: 1,
+      recent_jobs: [{ job_id: "new-cli-job", source: "codex-cli", status: "running" }] };
+    await ui.advanceTime(1);
+    assert.equal(calls, 1);
+    assert.match(ui.nodes.get("#panel-dashboard").innerHTML, /data-job-id="new-cli-job"/);
+
+    ui.click("switch-view", { view: "code_review" });
+    await ui.advanceTime(3499);
+    assert.equal(calls, 1);
+    snapshot = idle;
+    await ui.advanceTime(1);
+    assert.equal(calls, 2);
+
+    ui.click("switch-view", { view: "dashboard" });
+    assert.equal(calls, 2);
+    await ui.advanceTime(2999);
+    ui.click("switch-view", { view: "code_review" });
+    ui.click("switch-view", { view: "dashboard" });
+    assert.equal(calls, 2);
+    await ui.advanceTime(1);
+    ui.click("switch-view", { view: "code_review" });
+    ui.click("switch-view", { view: "dashboard" });
+    assert.equal(calls, 3);
+    await new Promise(setImmediate);
+
+    ui.click("switch-view", { view: "code_review" });
+    await ui.advanceTime(20000);
+    assert.equal(calls, 3);
+    ui.click("switch-view", { view: "dashboard" });
+    assert.equal(calls, 4);
+    await new Promise(setImmediate);
+    ui.setHidden(true);
+    await ui.advanceTime(20000);
+    assert.equal(calls, 4);
+  });
+
+  it("quietly refreshes immediately on visibility and focus return after the cooldown", async () => {
+    const snapshot = { view: "dashboard", active_job_count: 0, recent_jobs: [], recent_assets: [] };
+    let calls = 0;
+    const ui = await mountApp({
+      callServerTool({ name }) {
+        assert.equal(name, "app_refresh_dashboard");
+        calls++;
+        return { structuredContent: snapshot };
+      }
+    });
+    ui.bridge.ontoolresult({ structuredContent: snapshot });
+    const renders = ui.renderCount();
+    ui.setHidden(true);
+    await ui.advanceTime(2499);
+    ui.setHidden(false);
+    assert.equal(calls, 0);
+    ui.setHidden(true);
+    await ui.advanceTime(1);
+    ui.setHidden(false);
+    assert.equal(calls, 1);
+    ui.windowEvent("focus");
+    assert.equal(calls, 1);
+    await new Promise(setImmediate);
+    assert.equal(ui.renderCount(), renders);
+
+    await ui.advanceTime(2499);
+    ui.windowEvent("focus");
+    assert.equal(calls, 1);
+    await ui.advanceTime(1);
+    ui.windowEvent("focus");
+    assert.equal(calls, 2);
+    await new Promise(setImmediate);
+    assert.equal(ui.renderCount(), renders);
+
+    ui.windowEvent("pagehide");
+    await ui.advanceTime(10000);
+    ui.windowEvent("focus");
+    assert.equal(calls, 2);
+    ui.windowEvent("pageshow");
+    ui.windowEvent("focus");
+    assert.equal(calls, 3);
+  });
+
+  it("skips rendering unchanged quiet polls and renders throughput and error changes", async () => {
+    const job = { job_id: "job-1", status: "completed", output_tokens_per_sec: 12.5,
+      usage: { total_tokens: 300, output_tokens: 100 } };
+    const snapshot = { view: "dashboard", active_job_count: 0, total_jobs_count: 1,
+      recent_jobs: [job], recent_assets: [], doctor: { checked_at: "2026-01-01T09:00:00Z" } };
+    let response = { structuredContent: { ...snapshot,
+      recent_jobs: [{ ...job, usage: { output_tokens: 100, total_tokens: 300 } }] } };
+    let calls = 0;
+    const ui = await mountApp({
+      callServerTool() {
+        calls++;
+        return response;
+      }
+    });
+    ui.bridge.ontoolresult({ structuredContent: snapshot });
+    const panel = ui.nodes.get("#panel-dashboard");
+    const renders = ui.renderCount();
+    const html = panel.innerHTML;
+    assert.match(html, /<details class="doctor-raw">/);
+    assert.match(html, />12\.5 tok\/s<\/span>/);
+    await ui.advanceTime(10000);
+    assert.equal(calls, 1);
+    assert.equal(ui.renderCount(), renders);
+    assert.equal(panel.innerHTML, html);
+
+    const updated = { structuredContent: { ...snapshot, recent_jobs: [{ ...job, output_tokens_per_sec: 15 }] } };
+    response = updated;
+    await ui.advanceTime(10000);
+    assert.equal(ui.renderCount(), renders + 1);
+    assert.match(panel.innerHTML, />15\.0 tok\/s<\/span>/);
+
+    response = { isError: true, content: [{ type: "text", text: "Temporary refresh failure" }] };
+    await ui.advanceTime(10000);
+    assert.equal(ui.renderCount(), renders + 2);
+    assert.match(panel.innerHTML, /Temporary refresh failure/);
+    await ui.advanceTime(10000);
+    assert.equal(ui.renderCount(), renders + 2);
+    response = updated;
+    await ui.advanceTime(10000);
+    assert.equal(ui.renderCount(), renders + 3);
+    assert.doesNotMatch(panel.innerHTML, /Temporary refresh failure/);
+  });
+
+  it("preserves API status on partial refresh and renders one badge per non-default tier", async () => {
+    const jobs = tierCases.filter(([raw]) => raw !== "fast").map(([raw, service_tier, speed_tier_label], i) => ({
+      job_id: "job-" + i, status: "completed", service_tier, speed_tier_label, output_tokens_per_sec: 12.5,
+      started_at: "2026-01-01T10:00:00Z", finished_at: "2026-01-01T12:00:00Z", duration_ms: null
+    }));
+    const { bridge, click, nodes } = await mountApp({
+      callServerTool: () => ({ structuredContent: {
+        recent_jobs: jobs, openai_api_key_configured: null, openai_api_key_source: null
+      } })
+    });
+    const snapshot = { view: "dashboard", recent_jobs: jobs, recent_assets: [] };
+    const html = () => nodes.get("#panel-dashboard").innerHTML;
+    for (const [configured, disabled, source, pill] of [
+      [true, false, "setup", "API key ready"], [false, false, "none", "No API key"], [true, true, "setup", "API disabled"]
+    ]) {
+      bridge.ontoolresult({ structuredContent: { ...snapshot, openai_api_key_configured: configured,
+        openai_api_key_source: source, openai_api_disabled: disabled } });
+      click("refresh");
+      await new Promise(setImmediate);
+      assert.ok(html().includes(">" + pill + "</span>"));
+      if (configured && !disabled) assert.match(html(), /title="Antigravity settings">API key ready/);
+    }
+    assert.equal(html().match(/class="tier-badge /g).length, 3);
+    for (const [tier, label] of [["fast", "Fast"], ["ultrafast", "UltraFast"], ["flex", "Flex"]]) {
+      assert.match(html(), new RegExp('class="tier-badge tier-' + tier + '">[^<]*' + label + '</span>'));
+    }
+    assert.doesNotMatch(html(), />priority<|>fast<|>ultrafast<|>default<|tier-default/);
+    assert.match(html(), />12\.5 tok\/s<\/span>/);
+    assert.doesNotMatch(html(), /2h 00m/);
+  });
+
+  it("opens System Health immediately, escapes report text and supports re-check and close", async () => {
+    let finish;
+    let calls = 0;
+    const { bridge, click, nodes } = await mountApp({
+      callServerTool({ name }) {
+        assert.equal(name, "app_run_doctor");
+        calls++;
+        return new Promise(resolve => { finish = resolve; });
+      }
+    });
+    bridge.ontoolresult({ structuredContent: { view: "dashboard", recent_jobs: [], recent_assets: [] } });
+    const html = () => nodes.get("#panel-dashboard").innerHTML;
+    const unsafe = "<example>";
+    const report = { headline: unsafe, overall_status: "warning", checks: [
+      { title: unsafe, status: "warn", summary: unsafe, detail: unsafe, fix: unsafe }
+    ], raw: { summary: unsafe } };
+    assert.match(html(), /Health Check/);
+    click("doctor");
+    assert.match(html(), /<section class="health-card[\s\S]*System Health[\s\S]*Checking your setup/);
+    click("doctor");
+    assert.equal(calls, 1);
+    finish({ structuredContent: { doctor: report } });
+    await new Promise(setImmediate);
+    assert.match(html(), /class="health-checks"[\s\S]*<details class="doctor-raw">/);
+    assert.equal(html().match(/&lt;example&gt;/g).length, 6);
+    assert.ok(!html().includes(unsafe));
+    assert.match(html(), />Re-check<\/button>/);
+    click("doctor");
+    assert.equal(calls, 2);
+    click("dismiss-doctor");
+    finish({ structuredContent: { doctor: report } });
+    await new Promise(setImmediate);
+    assert.doesNotMatch(html(), /System Health|doctor-raw/);
+  });
+
+  it("opens media directly, reveals its folder, and falls back on either host pane failure", async () => {
+    const calls = [];
+    let pane = "ok";
+    let refuse = false;
+    const { bridge, click, nodes } = await mountApp({
+      request({ method, params }) {
+        calls.push([method, params.uri]);
+        if (pane === "missing") throw Object.assign(new Error("Method not found"), { code: -32601 });
+        if (pane === "rpc-error") return { error: { code: -32601, message: "Method not found" } };
+        return { isError: pane === "error" };
+      },
+      callServerTool({ name, arguments: args }) {
+        if (name === "app_refresh_dashboard") return { structuredContent: { recent_jobs: [], recent_assets: [] } };
+        assert.equal(name, "app_open_local_file");
+        calls.push([name, args.path, args.reveal]);
+        return refuse ? { isError: true, structuredContent: { error: "Restricted" } }
+          : { structuredContent: { ok: true, opened: true } };
+      }
+    });
+    const file = "/images/result.png";
+    const origin = "asset-file-asset:image";
+    bridge.ontoolresult({ structuredContent: { view: "image_preview", saved_files: [{ path: file, asset_id: "image" }] } });
+    await new Promise(setImmediate);
+    const html = () => nodes.get("#panel-image_preview").innerHTML;
+    assert.match(html(), /data-action="open-file"[^>]*data-prefer-os="true"/);
+    assert.match(html(), /data-action="reveal-file"[^>]*>Show in Folder/);
+    for (const action of ["open-file", "reveal-file"]) {
+      click(action, { file, origin });
+      await new Promise(setImmediate);
+      assert.deepEqual(calls.splice(0), [["app_open_local_file", file, action === "reveal-file"]]);
+    }
+    refuse = true;
+    click("reveal-file", { file, origin });
+    await new Promise(setImmediate);
+    assert.deepEqual(calls.splice(0), [["app_open_local_file", file, true]]);
+    assert.match(html(), /Could not show file in folder/);
+    refuse = false;
+    for (pane of ["ok", "error", "missing", "rpc-error"]) {
+      click("open-file", { file: "src/file name.rs", cwd: "/repo", origin: "file-1" });
+      await new Promise(setImmediate);
+      const expected = [["com.google.antigravity/toggle-aux-pane", "file:///repo/src/file%20name.rs"]];
+      if (pane !== "ok") expected.push(["app_open_local_file", "/repo/src/file name.rs", false]);
+      assert.deepEqual(calls.splice(0), expected);
+    }
+  });
+
+  it("keeps image previews usable when an older host lacks the dashboard refresh tool", async () => {
     const image = {
       view: "image_preview",
       saved_files: [{ path: path.join(TEST_ROOT, "preview-fixture.png"), asset_id: "preview-fixture" }]
@@ -1943,49 +2702,17 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
       [{ view: "dashboard", recent_jobs: [] },
         async () => ({ isError: true, content: [{ type: "text", text: missingTool }] })]
     ]) {
-      const nodes = new Map();
-      const handlers = new Map();
       const calls = [];
-      const element = { addEventListener() {}, contains: () => false, querySelectorAll: () => [] };
-      const root = {
-        ...element,
-        addEventListener: (name, handler) => handlers.set(name, handler),
-        querySelector(selector) {
-          if (!nodes.has(selector)) nodes.set(selector, {
-            ...element,
-            querySelectorAll(query) {
-              return query === "[data-asset-key]" && this.innerHTML?.includes('data-asset-key="asset:preview-fixture"')
-                ? [{ dataset: { assetKey: "asset:preview-fixture" } }] : [];
-            }
-          });
-          return nodes.get(selector);
-        }
-      };
-      let bridge;
-      class TestApp {
-        constructor() { bridge = this; }
-        async connect() {}
-        getHostCapabilities() { return { serverTools: {} }; }
-        getHostContext() { return { toolInfo: { tool: { name: "openai_image_generate" } } }; }
-        async callServerTool({ name }) {
+      const { bridge, click, nodes } = await mountApp({
+        toolName: "openai_image_generate", assetKey: "asset:preview-fixture",
+        callServerTool({ name }) {
           calls.push(name);
           if (name === "app_get_image_asset") {
             return { structuredContent: { data_url: "data:image/png;base64,ZWQ=" } };
           }
           return missingResponse();
         }
-      }
-
-      runInNewContext(code, {
-        require: (name) => name === "@modelcontextprotocol/ext-apps" ? { App: TestApp } : {},
-        document: { ...element, getElementById: () => root },
-        window: element,
-        HTMLInputElement: class {},
-        AbortController,
-        clearTimeout,
-        setTimeout
       });
-      await new Promise(setImmediate);
       bridge.ontoolresult({ structuredContent: initial });
       await new Promise(setImmediate);
       assert.equal(calls.filter((name) => name === "app_refresh_dashboard").length, 1);
@@ -1996,9 +2723,7 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
       assert.match(imagePanel.innerHTML, /<img data-image-key="asset:preview-fixture" alt="preview-fixture\.png">/);
       assert.doesNotMatch(imagePanel.innerHTML, /Gallery unavailable|app_refresh_dashboard/);
 
-      handlers.get("click")({
-        target: { closest: () => ({ dataset: { action: "switch-view", view: "dashboard" } }) }
-      });
+      click("switch-view", { view: "dashboard" });
       await new Promise(setImmediate);
       const dashboardPanel = nodes.get("#panel-dashboard");
       assert.doesNotMatch(dashboardPanel.innerHTML, /Refresh failed|app_refresh_dashboard/);
@@ -2095,6 +2820,10 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
       assert.match(uiContent.text, /Est\. API-equivalent/);
       assert.match(uiContent.text, /app_tail_job_log/);
       assert.match(uiContent.text, /Include local CLI sessions/);
+      for (const marker of ["tok/s", "tier-fast", "tier-ultrafast", "app_open_local_file", "Health Check",
+        "System Health", "API key ready", "Show in Folder"]) {
+        assert.ok(uiContent.text.includes(marker), "Missing UI bundle marker " + marker);
+      }
 
       // Verify codex_review rejects conflicting scope flags
       const conflictRes = await client.callTool({

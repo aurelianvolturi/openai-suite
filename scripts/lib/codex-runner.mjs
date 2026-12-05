@@ -10,6 +10,7 @@ import {
   APPROVALS_REVIEWER_ENUM,
   JOBS_DIR,
   JOBS_TMP_DIR,
+  jobSpeedTier,
   VALID_THREAD_ID_RE
 } from "./constants.mjs";
 import {
@@ -17,16 +18,19 @@ import {
   readCodexConfigSummary,
   resolveCodexBinary,
   resolveCodexInvocation,
-  runQuickCommand
+  runQuickCommand,
+  withoutApiKeys
 } from "./config.mjs";
 import { listLocalCodexSessions } from "./codex-sessions.mjs";
 import { listGitWorktrees } from "./git-context.mjs";
 import {
   appendUsageRecord,
   ensureJobsDirSync,
+  mcpJobThroughput,
   nowIso,
   pruneJobArtifacts,
   readJobRecord,
+  readResumeBaselines,
   saveJobRecord,
   saveOutputArtifact
 } from "./jobs-store.mjs";
@@ -117,16 +121,7 @@ export function registerProcessShutdownHandlers() {
 }
 
 function codexEnv(env, useApiKey) {
-  const childEnv = { ...(env ?? process.env) };
-  if (!useApiKey) {
-    for (const key of Object.keys(childEnv)) {
-      const name = key.toUpperCase();
-      if (name === "OPENAI_API_KEY" || name === "OPENAI_SUITE_API_KEY" || name === "CODEX_API_KEY") {
-        delete childEnv[key];
-      }
-    }
-  }
-  return childEnv;
+  return useApiKey ? { ...(env ?? process.env) } : withoutApiKeys(env ?? process.env);
 }
 
 export function spawnCodexProcess(codexBin, args, options = {}) {
@@ -155,6 +150,8 @@ export function accumulateUsage(base, next) {
   for (const field of tokenFields) {
     usage[field] = tokens(tokens(base?.[field]) + tokens(next?.[field]));
   }
+  const total = (u) => tokens(u?.total_tokens ?? (tokens(u?.input_tokens) + tokens(u?.output_tokens)));
+  usage.total_tokens = tokens(total(base) + total(next));
   return usage;
 }
 
@@ -553,6 +550,9 @@ export function formatCodexSummary(
   }
   const usageLine = formatUsageLine(job.usage);
   if (usageLine) lines.push(usageLine);
+  if (job.output_tokens_per_sec != null) {
+    lines.push(`Generation speed: ${job.output_tokens_per_sec} output tok/s`);
+  }
 
   const uniqueFiles = deduplicateList(job.files_changed);
   if (uniqueFiles.length) {
@@ -633,7 +633,7 @@ function emptyAttempt(job, status, error) {
 
 function runSingleCodexAttempt({
   codexBin, args, prompt, cwd, env, useApiKey, timeoutSec, job,
-  lastMessageFile, signal, reportProgress
+  lastMessageFile, signal, reportProgress, recordUsage, resumeBaselines
 }) {
   if (signal?.aborted || job.status === "cancelled") {
     return Promise.resolve(emptyAttempt(job, "cancelled", "Cancelled before Codex process started."));
@@ -684,10 +684,16 @@ function runSingleCodexAttempt({
     const collector = createJsonlCollector((evt, state) => {
       if (evt.type === "thread.started" && state.threadId) {
         job.thread_id = state.threadId;
+        if (resumeBaselines && !Object.hasOwn(job, "usage_at_start")) {
+          job.usage_at_start = resumeBaselines.get(state.threadId) ?? null;
+        }
         if (state.worktreePath) job.worktree_path = state.worktreePath;
         if (state.worktreeBranch) job.worktree_branch = state.worktreeBranch;
         persist();
         reportProgress("started", `Codex session started (${state.threadId.slice(0, 8)})`);
+      } else if (evt.type === "turn.completed" && state.usage) {
+        recordUsage(state.threadId || job.thread_id, state.usage);
+        persist();
       } else if (evt.type === "item.completed" && evt.item) {
         const item = evt.item;
         if (item.type === "command_execution" && item.command) {
@@ -834,6 +840,7 @@ async function executePreparedCommand({
   const preWorktrees = worktree ? await listGitWorktrees(cwd) : [];
   const childEnv = codexEnv(env, meta.use_api_key);
   const usesApiKey = Boolean(meta.use_api_key);
+  const resumeBaselines = subcommand === "resume" ? await readResumeBaselines(childEnv.CODEX_HOME) : null;
 
   let defaults = {};
   if (!meta.ignore_user_config && !args.includes("--ignore-user-config")) {
@@ -850,10 +857,11 @@ async function executePreparedCommand({
     cwd,
     model: meta.model || defaults.model || "(codex config default)",
     effort: meta.effort || defaults.model_reasoning_effort || "(codex config default)",
-    service_tier: meta.service_tier || defaults.service_tier || "(codex config default)",
+    ...jobSpeedTier(meta.service_tier || defaults.service_tier),
     sandbox: meta.sandbox || null,
     auth_mode: usesApiKey ? "openai-api-key" : "chatgpt-subscription",
     thread_id: meta.initialThreadId || null,
+    ...(resumeBaselines && meta.initialThreadId ? { usage_at_start: resumeBaselines.get(meta.initialThreadId) ?? null } : {}),
     parent_thread_id: meta.parentThreadId || null,
     worktree_path: null,
     worktree_branch: null,
@@ -914,19 +922,18 @@ async function executePreparedCommand({
         job,
         lastMessageFile,
         signal,
-        reportProgress
+        reportProgress,
+        resumeBaselines,
+        recordUsage(threadId, usage) {
+          // A resumed retry can report the same thread-wide counters again.
+          const id = threadId || idx;
+          const high = usageByThread.get(id) || {};
+          for (const [field, count] of Object.entries(usage)) high[field] = Math.max(high[field] || 0, count);
+          usageByThread.set(id, high);
+          job.usage = [...usageByThread.values()].reduce(accumulateUsage, null);
+        }
       });
 
-      if (attemptRes.usage) {
-        // Resuming after a 429 can report the same thread-wide counters again.
-        // Keep each counter's high-water mark, including for a partially failed turn.
-        const id = attemptRes.thread_id || idx;
-        const high = usageByThread.get(id) || {};
-        for (const field of tokenFields) {
-          high[field] = Math.max(high[field] || 0, tokens(attemptRes.usage[field]));
-        }
-        usageByThread.set(id, high);
-      }
       cumulativeFiles.push(...(attemptRes.files_changed || []));
       cumulativeCommands.push(...(attemptRes.commands_run || []));
       cumulativeWarnings.push(...(attemptRes.warnings || []));
@@ -975,6 +982,7 @@ async function executePreparedCommand({
     activeJobs.delete(jobId);
   }
 
+  const finishedAt = nowIso();
   // The set difference alone cannot identify the owner of a concurrently
   // created worktree. Only accept the CLI event or this exact rollout's cwd.
   const needSession = (worktree && !job.worktree_path) || !meta.model || !meta.effort || !meta.service_tier;
@@ -985,7 +993,7 @@ async function executePreparedCommand({
     const session = sessions.find((row) => row.thread_id === job.thread_id);
     if (!meta.model && session?.model) job.model = session.model;
     if (!meta.effort && session?.effort) job.effort = session.effort;
-    if (!meta.service_tier && session?.service_tier) job.service_tier = session.service_tier;
+    if (!meta.service_tier && session?.service_tier) Object.assign(job, jobSpeedTier(session.service_tier));
     const recordedCwd = session?.cwd;
     if (worktree && !job.worktree_path && recordedCwd && !preWorktrees.some((w) => w.path === recordedCwd)) {
       const match = (await listGitWorktrees(cwd)).find((w) => w.path === recordedCwd);
@@ -1000,10 +1008,10 @@ async function executePreparedCommand({
     job.status === "cancelled" || signal?.aborted || readJobRecord(jobId)?.status === "cancelled"
       ? "cancelled"
       : attemptRes.status;
-  job.finished_at = nowIso();
+  job.finished_at = finishedAt;
+  Object.assign(job, mcpJobThroughput(job, Math.max(0, Date.parse(finishedAt) - Date.parse(job.started_at))));
   job.exit_code = attemptRes.exit_code;
   job.thread_id = attemptRes.thread_id || job.thread_id;
-  job.usage = [...usageByThread.values()].reduce(accumulateUsage, null);
   job.files_changed = deduplicateList(cumulativeFiles);
   job.commands_run = cumulativeCommands;
   job.warnings = deduplicateList(cumulativeWarnings);

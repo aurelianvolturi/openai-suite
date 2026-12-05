@@ -2,6 +2,20 @@
 
 All notable changes to **OpenAI & Codex Suite** are documented in this file.
 
+## [2.1.1] - 2026-12-05
+
+### Added
+- **Job generation speed (`tok/s`)** across MCP jobs and local Codex CLI rollouts (`output_tokens_per_sec`, `tokens_per_sec`, active `duration_ms` from `task_complete` turns without idle-gap distortion or double-counting reasoning tokens), displayed in **Recent Codex Jobs** rows and **Job Details**.
+- **`Fast` / `UltraFast` / `Flex` speed-tier badges** in **Recent Codex Jobs** and **Job Details**, parsed from both MCP jobs and Codex CLI `thread_settings_applied` rollout events (`priority` → `Fast`, `ultrafast` → `UltraFast`).
+- **App-only `app_open_local_file` tool** (registered on both `codex` and `api` servers) with strict path/extension containment and safe OS viewer launching (`xdg-open`, `open`, `explorer.exe`), plus **Show in Folder** (`reveal: true`) and **Copy Path** buttons in the Images view.
+- **Zero-flicker idle background polling** on the **Dashboard** tab: polls every 10s while visible and idle (including while chatting in the adjacent pane), accelerates to 3.5s while any job is running, refreshes immediately on focus/visibility return, and skips DOM re-rendering when unchanged.
+
+### Changed & Fixed
+- **Fixed false `"No API key"` badge in MCP App UI:** `openai-suite_api` now writes secret-free status metadata (`PLUGIN_DATA/api-status.json`, mode `0600`) so `openai-suite_codex` accurately shows `API key ready` (with source tooltip) or `API disabled` without exposing any key to Codex CLI.
+- **Fixed `Open File` failure for generated images & non-workspace files:** media assets now open directly via `app_open_local_file`, and Review source files automatically fall back to `app_open_local_file` when Antigravity's `toggle-aux-pane` cannot open a path.
+- **Redesigned `Doctor` into a user-friendly `Health Check`:** normalizes `codex doctor --json` into 7 plain-language checks with status badges, actionable fix hints, `Re-check`/`Close` controls, and collapsed `Technical details` raw JSON; eliminates the false `TERM=dumb` failure under headless MCP stdio.
+- Expanded automated test suite from 64 to **83 passing tests**.
+
 ## [2.1.0] - 2026-12-04
 
 ### Added
