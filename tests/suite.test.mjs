@@ -409,9 +409,9 @@ describe("telemetry journal", () => {
     const event = { event: "tool_call", outcome: { status: "failed", error: "Short write fixture." } };
     const originalWrite = fs.writeSync;
     let calls = 0;
-    const write = t.mock.method(fs, "writeSync", (fd, buffer, offset, length) => {
+    const write = t.mock.method(fs, "writeSync", (fd, buffer, offset, length, ...rest) => {
       calls++;
-      return originalWrite(fd, buffer, offset, Math.min(20, length));
+      return originalWrite(fd, buffer, offset, Math.min(20, length), ...rest);
     });
     const saved = recordTelemetryEvent(event, { pluginDataDir });
     write.mock.restore();
@@ -420,9 +420,9 @@ describe("telemetry journal", () => {
     const eventsPath = resolveEventsLogPath(pluginDataDir);
     const before = await fsp.readFile(eventsPath, "utf8");
 
-    const fail = t.mock.method(fs, "writeSync", (fd, buffer, offset, length) => {
+    const fail = t.mock.method(fs, "writeSync", (fd, buffer, offset, length, ...rest) => {
       if (offset > 0) throw new Error("Injected append failure");
-      return originalWrite(fd, buffer, offset, Math.min(10, length));
+      return originalWrite(fd, buffer, offset, Math.min(10, length), ...rest);
     });
     assert.equal(recordTelemetryEvent(event, { pluginDataDir }), null);
     fail.mock.restore();

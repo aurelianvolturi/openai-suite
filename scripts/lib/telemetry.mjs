@@ -10,10 +10,10 @@ export const DEFAULT_MAX_EVENTS_BYTES = 512 * 1024;
 const MAX_LINE_BYTES = 32 * 1024;
 const RECENT_TAIL_BYTES = 128 * 1024;
 const RETRY_WINDOW_MS = 5 * 60 * 1000;
-const LOCK_WAIT_MS = 250;
+const LOCK_WAIT_MS = 500;
 const LOCK_OWNER = /^owner-(\d+)-[0-9a-f-]{36}$/;
 const CONTROL_TOKEN = /^[a-zA-Z0-9_.:/@-]{1,80}$/;
-const { O_RDONLY, O_WRONLY, O_RDWR, O_APPEND, O_CREAT, O_EXCL, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fs.constants;
+const { O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_NOFOLLOW = 0, O_NONBLOCK = 0 } = fs.constants;
 // Keep these in sync with the plugin's MCP input schemas. The guard can load
 // this module without loading the MCP SDK or Zod.
 const CONTROL_ENUMS = {
@@ -258,10 +258,39 @@ function previousPath(file) {
   return path.join(path.dirname(file), path.basename(file, ext) + ".1" + ext);
 }
 
+let sleepBuf;
+function sleepSync(ms) {
+  sleepBuf ??= new Int32Array(new SharedArrayBuffer(4));
+  Atomics.wait(sleepBuf, 0, 0, ms);
+}
+
+function renameSyncSafe(from, to) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      fs.renameSync(from, to);
+      return;
+    } catch (error) {
+      if (process.platform !== "win32" || attempt >= 8 ||
+          !["EPERM", "EBUSY", "EACCES"].includes(error.code)) {
+        throw error;
+      }
+      sleepSync(15);
+    }
+  }
+}
+
 function removeOwner(dir, owner) {
   try { fs.unlinkSync(path.join(dir, owner)); } catch { /* the marker may already be gone */ }
   // Another writer may already have published a new, nonempty lock directory.
-  try { fs.rmdirSync(dir); } catch { /* only an empty directory can be removed */ }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fs.rmdirSync(dir);
+      return;
+    } catch (error) {
+      if (process.platform !== "win32" || attempt > 0 || !["EBUSY", "EPERM"].includes(error.code)) return;
+      sleepSync(5);
+    }
+  }
 }
 
 function recoverLock(dir) {
@@ -297,7 +326,6 @@ function withJournalLock(file, write) {
   try {
     fs.writeFileSync(path.join(staging, owner), "", { flag: "wx", mode: 0o600 });
     const deadline = performance.now() + LOCK_WAIT_MS;
-    let wait;
     for (;;) {
       try {
         // The marker makes a published directory nonempty, so rename cannot
@@ -311,8 +339,7 @@ function withJournalLock(file, write) {
       recoverLock(dir);
       const remaining = deadline - performance.now();
       if (remaining <= 0) return false;
-      wait ??= new Int32Array(new SharedArrayBuffer(4));
-      Atomics.wait(wait, 0, 0, Math.min(5, remaining));
+      sleepSync(Math.min(5, remaining));
     }
     return write();
   } finally {
@@ -320,10 +347,12 @@ function withJournalLock(file, write) {
   }
 }
 
-function writeAllSync(fd, line) {
+function writeAllSync(fd, line, position = null) {
   let offset = 0;
   while (offset < line.length) {
-    const written = fs.writeSync(fd, line, offset, line.length - offset);
+    const written = position == null
+      ? fs.writeSync(fd, line, offset, line.length - offset)
+      : fs.writeSync(fd, line, offset, line.length - offset, position + offset);
     if (written === 0) throw new Error("Telemetry append made no progress");
     offset += written;
   }
@@ -364,14 +393,14 @@ function rotateWithStagedLine(file, line) {
     writeAllSync(stagedFd, line);
     fs.closeSync(stagedFd);
     stagedFd = undefined;
-    fs.renameSync(file, previous);
+    renameSyncSafe(file, previous);
     rotatedCurrent = true;
-    fs.renameSync(staged, file);
+    renameSyncSafe(staged, file);
     stagedCreated = false;
     return true;
   } catch {
     if (rotatedCurrent) {
-      try { fs.renameSync(previous, file); } catch { /* best effort restore */ }
+      try { renameSyncSafe(previous, file); } catch { /* best effort restore */ }
     }
     return false;
   } finally {
@@ -385,7 +414,9 @@ function rotateWithStagedLine(file, line) {
 }
 
 function appendEvent(file, line, maxBytes) {
-  const flags = O_RDWR | O_APPEND | O_CREAT;
+  // Open without O_APPEND under the exclusive journal lock so ftruncateSync
+  // succeeds on Windows (where O_APPEND omits FILE_WRITE_DATA).
+  const flags = O_RDWR | O_CREAT;
   let open = openJournal(file, flags, true);
   try {
     const size = repairTailSync(open.fd, open.stat.size);
@@ -395,7 +426,7 @@ function appendEvent(file, line, maxBytes) {
       return rotateWithStagedLine(file, line);
     }
     try {
-      writeAllSync(open.fd, line);
+      writeAllSync(open.fd, line, size);
       return true;
     } catch {
       fs.ftruncateSync(open.fd, size);
