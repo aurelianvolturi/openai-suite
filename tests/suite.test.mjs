@@ -41,8 +41,9 @@ if (args.length === 0) {
   writeSync(1, stdout);
   process.exitCode = exitCode;
 } else if (args.includes("exec")) {
+  let prompt;
   if (args.at(-1) === "-") {
-    try { readFileSync(0); } catch {}
+    try { prompt = readFileSync(0, "utf8"); } catch {}
   }
   if (process.env.FIXTURE_TURN_GATE) {
     writeSync(1, JSON.stringify({ type: "thread.started", thread_id: "live-mcp-thread" }) + "\\n");
@@ -75,7 +76,18 @@ if (args.length === 0) {
     hasOpenAiSuiteApiKey: Boolean(process.env.OPENAI_SUITE_API_KEY),
     hasCodexApiKey: Boolean(process.env.CODEX_API_KEY)
   });
+  if (process.env.FIXTURE_TELEMETRY_ERROR) {
+    writeSync(1, JSON.stringify({ type: "turn.failed",
+      error: { message: process.env.FIXTURE_TELEMETRY_ERROR + " " + prompt } }) + "\\n");
+    writeSync(2, "Write failed: read-only filesystem. Private stderr detail. " + prompt + "\\n");
+    process.exitCode = 17;
+  }
+  if (process.env.FIXTURE_TIMEOUT_MODEL && args.includes(process.env.FIXTURE_TIMEOUT_MODEL)) {
+    await new Promise(resolve => setTimeout(resolve, 60000));
+  }
   writeSync(1, JSON.stringify({ type: "item.completed", item: { type: "agent_message", text } }) + "\\n");
+} else if (args[0] === "queue") {
+  writeSync(1, "Queued for fixture thread.\\n");
 } else {
   writeSync(2, "Unexpected Codex fixture arguments: " + JSON.stringify(args) + "\\n");
   process.exitCode = 1;
@@ -107,6 +119,7 @@ const {
   jobThroughput,
   PLUGIN_DATA_DIR,
   ASSETS_MANIFEST_PATH,
+  EVENTS_LOG_PATH,
   REVIEWS_MANIFEST_PATH,
   JOBS_DIR,
   JOBS_TMP_DIR,
@@ -142,6 +155,7 @@ const {
   appendUsageRecord,
   backfillUsageFromLegacyJobs,
   describeMcpJob,
+  describeMcpJobDetail,
   getAssetManifestEntry,
   isValidJobId,
   listAssetManifest,
@@ -181,6 +195,18 @@ const {
 } = await import("../scripts/lib/review.mjs");
 const { evaluateGuard } = await import("../hooks/pre-tool-guard.mjs");
 const { createServer } = await import("../scripts/mcp-server.mjs");
+const {
+  DEFAULT_MAX_EVENTS_BYTES,
+  TELEMETRY_SCHEMA_VERSION,
+  detectTelemetrySignals,
+  extractRequestMeta,
+  isTelemetryDisabled,
+  readTelemetryEvents,
+  recordTelemetryEvent,
+  redactTelemetryText,
+  resolveEventsLogPath,
+  summarizeTelemetryEvents
+} = await import("../scripts/lib/telemetry.mjs");
 
 function makeTmpDir(prefix = "fixture-") {
   return fsp.mkdtemp(path.join(TEST_ROOT, prefix));
@@ -214,6 +240,372 @@ function runNodeEntry(script, { input = "", env = process.env } = {}) {
   result.child.stdin.end(input);
   return result;
 }
+
+describe("telemetry journal", () => {
+  it("extracts the original key names, safe controls, and counts", () => {
+    const raw = {
+      prompt: "private task", input: "private input", instructions: "private instructions", message: "private message",
+      focus: "private focus", output_schema_json: "private schema", api_key: "sk-private-credential",
+      model: "sol", cwd: "two  spaces", timeout_sec: 60, search: false, store: false, language: { secret: true },
+      files: ["private.md"], image_paths: ["private.png", "private.jpg"], add_dirs: [], file_paths: ["private.json"],
+      unrelated: "private extra", worktree: undefined
+    };
+    const meta = extractRequestMeta("codex_run", raw);
+    assert.deepEqual(
+      meta.explicit_keys,
+      Object.keys(raw).filter(key => !["worktree", "api_key", "unrelated"].includes(key)).sort()
+    );
+    assert.equal(meta.unknown_keys_count, 2);
+    assert.deepEqual(meta.params, {
+      cwd: raw.cwd, model: "sol", timeout_sec: 60, search: false, store: false,
+      prompt_chars: raw.prompt.length, files_count: 4
+    });
+    assert.doesNotMatch(JSON.stringify(meta), /private|credential|secret|unrelated|api_key/);
+    const input = [{ role: "user", content: "confidential input array" }];
+    assert.deepEqual(extractRequestMeta("openai_responses", { input, file_paths: [] }), {
+      explicit_keys: ["file_paths", "input"], params: { prompt_chars: JSON.stringify(input).length, files_count: 0 }
+    });
+    assert.equal(extractRequestMeta("openai_responses", { input: "plain input" }).params.prompt_chars, 11);
+    assert.deepEqual(extractRequestMeta("codex_run", {
+      model: "Bearer token-hidden", service_tier: "a private tier", sandbox: "a private mode",
+      pass2_model: "gpt-6.2-sol", truncation: "disabled", cwd: "invalid\0dir", toolSummary: "private summary",
+      ["a".repeat(41)]: true, ["private free form text"]: 0, "sk-key-not-for-logging": true, ghp_secretKeyName: true
+    }), {
+      explicit_keys: ["cwd", "model", "pass2_model", "sandbox", "service_tier", "toolSummary", "truncation"],
+      unknown_keys_count: 4,
+      params: { model: "<invalid>", service_tier: "<invalid>", sandbox: "<invalid>", pass2_model: "gpt-6.2-sol",
+        truncation: "disabled" }
+    });
+    assert.equal(extractRequestMeta("codex_run", { model: "sk-key-not-for-logging" }).params.model, "[REDACTED]");
+    assert.equal(extractRequestMeta("codex_run", { cwd: "a".repeat(5000) }).params.cwd.length, 4096);
+    assert.deepEqual(extractRequestMeta("codex_run"), { explicit_keys: [], params: {} });
+  });
+
+  it("redacts credentials, bounds diagnostics, and filters and summarizes valid records", async () => {
+    const pluginDataDir = path.join(await makeTmpDir("telemetry-"), "private");
+    const eventsPath = resolveEventsLogPath(pluginDataDir);
+    assert.equal(resolveEventsLogPath(), EVENTS_LOG_PATH);
+    assert.equal(DEFAULT_MAX_EVENTS_BYTES, 512 * 1024);
+    const error = "sk-private-key\n Bearer bearer-secret\n OPENAI_API_KEY='env password'\n " +
+      "Authorization: Basic header-secret\n-----BEGIN OPENSSH PRIVATE KEY-----\npem-secret\n-----END OPENSSH PRIVATE KEY-----";
+    assert.doesNotMatch(redactTelemetryText(error), /private-key|bearer-secret|env password|header-secret|pem-secret|\n/);
+    assert.equal(redactTelemetryText("  many  spaces  ", 8), "many spa");
+
+    const first = recordTelemetryEvent({
+      ts: "2026-10-12T10:00:00Z", source: "mcp_codex", event: "tool_call", tool: "codex_run", job_id: "job-1",
+      thread_id: null, explicit_keys: ["prompt", "model", "prompt"],
+      params: { model: "sol", prompt: "private payload", prompt_chars: 15 },
+      outcome: { status: "failed", error, exit_code: 3, payload: "private payload" },
+      summary_hint: "private transient summary", arbitrary: "private payload"
+    }, { pluginDataDir });
+    const second = recordTelemetryEvent({
+      ts: "2026-10-12T10:00:01Z", source: "mcp_api", event: "validation_error", tool: "openai_responses",
+      response_id: null, outcome: { status: "failed", error_code: 401 }
+    }, { pluginDataDir });
+    assert.equal(first.v, TELEMETRY_SCHEMA_VERSION);
+    assert.deepEqual(first.explicit_keys, ["model", "prompt"]);
+    assert.equal(first.thread_id, null);
+    assert.equal(second.response_id, null);
+    const raw = await fsp.readFile(eventsPath, "utf8");
+    assert.match(raw, /\[REDACTED\]/);
+    assert.doesNotMatch(raw, /private-key|bearer-secret|env password|header-secret|pem-secret|private payload|summary_hint|transient summary/);
+    await fsp.appendFile(eventsPath, '\ninvalid JSON\n{"v":1,"ts":"invalid timestamp"}\n');
+    assert.deepEqual(readTelemetryEvents({ pluginDataDir }), [first, second]);
+    assert.deepEqual(readTelemetryEvents({ eventsPath, limit: 1 }), [second]);
+    assert.deepEqual(readTelemetryEvents({ pluginDataDir, source: "mcp_codex", tool: "codex_run" }), [first]);
+    assert.deepEqual(readTelemetryEvents({ pluginDataDir, signal: "api_auth_error", sinceMs: Date.parse(second.ts) }), [second]);
+    assert.deepEqual(summarizeTelemetryEvents([first, second]), {
+      schema_version: 1, total: 2, by_event: { tool_call: 1, validation_error: 1 },
+      by_tool: { codex_run: 1, openai_responses: 1 }, by_status: { failed: 2 },
+      by_signal: { api_auth_error: 1, schema_validation_reject: 1 }, recent_anomalies: [second, first]
+    });
+    const completed = { ...first, outcome: { status: "completed" } };
+    assert.deepEqual(summarizeTelemetryEvents([completed]).recent_anomalies, []);
+    assert.equal(summarizeTelemetryEvents(Array.from({ length: 22 }, () => first)).recent_anomalies.length, 20);
+    if (process.platform !== "win32") {
+      assert.equal((await fsp.stat(eventsPath)).mode & 0o777, 0o600);
+      assert.equal((await fsp.stat(pluginDataDir)).mode & 0o777, 0o700);
+    }
+  });
+
+  it("rotates without dropping records during the first rollover and evicts the oldest generation", async () => {
+    const pluginDataDir = await makeTmpDir("telemetry-rotate-");
+    const file = resolveEventsLogPath(pluginDataDir);
+    const previous = path.join(pluginDataDir, "events.1.jsonl");
+    const options = { pluginDataDir, env: { OPENAI_SUITE_MAX_EVENTS_BYTES: "128" } };
+    const events = [];
+    function append() {
+      const event = recordTelemetryEvent({
+        event: "tool_call", job_id: "job-" + events.length,
+        outcome: { status: "failed", error: "é".repeat(400) }
+      }, options);
+      assert.ok(event);
+      events.push(event);
+    }
+    while (events.length < 20 && !await fsp.stat(previous).catch(() => null)) append();
+    assert.ok(events.length < 20);
+    assert.ok((await fsp.stat(previous)).size < 4096);
+    assert.ok((await fsp.stat(previous)).size + Buffer.byteLength(JSON.stringify(events.at(-1)) + "\n") > 4096);
+    assert.deepEqual(readTelemetryEvents({ pluginDataDir }), events);
+    assert.deepEqual(readTelemetryEvents({ pluginDataDir, limit: 2 }), events.slice(-2));
+
+    const firstGeneration = await fsp.readFile(previous, "utf8");
+    while (await fsp.readFile(previous, "utf8") === firstGeneration && events.length < 25) append();
+    assert.ok(events.length < 25);
+    assert.deepEqual((await fsp.readdir(pluginDataDir)).sort(), ["events.1.jsonl", "events.jsonl"]);
+    assert.ok((await fsp.stat(file)).size <= 4096);
+    const remaining = readTelemetryEvents({ pluginDataDir });
+    assert.ok(remaining.length < events.length);
+    assert.deepEqual(remaining, events.slice(-remaining.length));
+  });
+
+  it("waits only briefly for live writers and recovers a dead owner's lock", async () => {
+    const pluginDataDir = await makeTmpDir("telemetry-locked-");
+    const lock = path.join(pluginDataDir, "events.write.lock");
+    const ownerSuffix = "-813dc2fa-5cef-464c-87d1-fb40ca78d82a";
+    const liveOwner = path.join(lock, "owner-" + process.pid + ownerSuffix);
+    const event = { event: "tool_call", outcome: { status: "completed" } };
+    await fsp.mkdir(lock, { mode: 0o700 });
+    await fsp.writeFile(liveOwner, "");
+    const start = Date.now();
+    assert.equal(recordTelemetryEvent(event, { pluginDataDir }), null);
+    assert.ok(Date.now() - start < 1000);
+    assert.deepEqual(await fsp.readdir(lock), [path.basename(liveOwner)]);
+    assert.deepEqual(await fsp.readdir(pluginDataDir), [path.basename(lock)]);
+
+    const exited = execFileAsync(process.execPath, ["-e", ""]);
+    const deadPid = exited.child.pid;
+    await exited;
+    await fsp.rename(liveOwner, path.join(lock, "owner-" + deadPid + ownerSuffix));
+    const saved = recordTelemetryEvent(event, { pluginDataDir });
+    assert.ok(saved);
+    assert.deepEqual(await fsp.readdir(pluginDataDir), ["events.jsonl"]);
+    assert.deepEqual(readTelemetryEvents({ pluginDataDir }), [saved]);
+  });
+
+  it("fails closed when the previous generation blocks rotation", async () => {
+    const event = { event: "tool_call", outcome: { status: "failed", error: "é".repeat(400) } };
+    for (const blocked of process.platform === "win32" ? ["dir"] : ["dir", "symlink"]) {
+      const pluginDataDir = await makeTmpDir("telemetry-blocked-rotation-");
+      const options = { pluginDataDir, maxBytes: 4096 };
+      const previous = path.join(pluginDataDir, "events.1.jsonl");
+      const current = resolveEventsLogPath(pluginDataDir);
+      if (blocked === "dir") await fsp.mkdir(previous);
+      else await fsp.symlink(current, previous);
+      let written = 0;
+      while (written < 20 && recordTelemetryEvent(event, options)) written++;
+      assert.ok(written > 0 && written < 20);
+      const size = (await fsp.stat(current)).size;
+      assert.ok(size <= options.maxBytes);
+      for (let i = 0; i < 10; i++) assert.equal(recordTelemetryEvent(event, options), null);
+      assert.equal((await fsp.stat(current)).size, size);
+      assert.equal(readTelemetryEvents({ pluginDataDir }).length, written);
+    }
+  });
+
+  it("completes short writes and rolls back an append that fails mid-line", async (t) => {
+    const fs = (await import("node:fs")).default;
+    const pluginDataDir = await makeTmpDir("telemetry-short-write-");
+    const event = { event: "tool_call", outcome: { status: "failed", error: "Short write fixture." } };
+    const originalWrite = fs.writeSync;
+    let calls = 0;
+    const write = t.mock.method(fs, "writeSync", (fd, buffer, offset, length) => {
+      calls++;
+      return originalWrite(fd, buffer, offset, Math.min(20, length));
+    });
+    const saved = recordTelemetryEvent(event, { pluginDataDir });
+    write.mock.restore();
+    assert.ok(saved);
+    assert.ok(calls > 1);
+    const eventsPath = resolveEventsLogPath(pluginDataDir);
+    const before = await fsp.readFile(eventsPath, "utf8");
+
+    const fail = t.mock.method(fs, "writeSync", (fd, buffer, offset, length) => {
+      if (offset > 0) throw new Error("Injected append failure");
+      return originalWrite(fd, buffer, offset, Math.min(10, length));
+    });
+    assert.equal(recordTelemetryEvent(event, { pluginDataDir }), null);
+    fail.mock.restore();
+    assert.equal(await fsp.readFile(eventsPath, "utf8"), before);
+    const next = recordTelemetryEvent(event, { pluginDataDir });
+    assert.deepEqual(readTelemetryEvents({ pluginDataDir }), [saved, next]);
+
+    // Repair a torn unterminated tail left by a crashed writer before the next append.
+    await fsp.appendFile(eventsPath, '{"v":1,"torn":true');
+    const recovered = recordTelemetryEvent({
+      event: "tool_call", job_id: "codex-after-torn-tail", outcome: { status: "completed" }
+    }, { pluginDataDir });
+    assert.ok(recovered);
+    assert.deepEqual(readTelemetryEvents({ pluginDataDir }), [saved, next, recovered]);
+
+    // Staged rotation preserves existing previous generation if writing the staged line fails.
+    const rotDir = await makeTmpDir("telemetry-staged-rotate-");
+    const rotOpts = { pluginDataDir: rotDir, maxBytes: 4096 };
+    const pad = "x".repeat(300);
+    let seeded = 0;
+    while (seeded < 25) {
+      assert.ok(recordTelemetryEvent({ event: "tool_call", job_id: `seed-${seeded}`, outcome: { status: "failed", error: pad } }, rotOpts));
+      seeded++;
+    }
+    const prevPath = path.join(rotDir, "events.1.jsonl");
+    const prevBefore = await fsp.readFile(prevPath, "utf8");
+    const failStage = t.mock.method(fs, "writeSync", () => { throw new Error("Disk full during staging"); });
+    assert.equal(recordTelemetryEvent({ event: "tool_call", job_id: "rot-fail", outcome: { status: "failed", error: pad.repeat(4) } }, rotOpts), null);
+    failStage.mock.restore();
+    assert.equal(await fsp.readFile(prevPath, "utf8"), prevBefore);
+  });
+
+  it("serializes concurrent resumes on one thread so only the first tier transition signals resume_tier_changed", async () => {
+    const pluginDataDir = await makeTmpDir("telemetry-concurrent-resume-");
+    assert.ok(recordTelemetryEvent({
+      source: "mcp_codex", event: "tool_call", tool: "codex_run", thread_id: "thr-race-1",
+      params: { service_tier: "ultrafast" }, outcome: { status: "completed" }
+    }, { pluginDataDir }));
+    const worker = path.join(pluginDataDir, "resume-worker.mjs");
+    await fsp.writeFile(worker, `
+import { recordTelemetryEvent } from ${JSON.stringify(new URL("../scripts/lib/telemetry.mjs", import.meta.url).href)};
+recordTelemetryEvent({
+  source: "mcp_codex", event: "tool_call", tool: "codex_resume", thread_id: "thr-race-1",
+  job_id: process.argv[2], params: { service_tier: "default" }, outcome: { status: "completed" }
+}, { pluginDataDir: ${JSON.stringify(pluginDataDir)} });
+`);
+    await Promise.all([
+      execFileAsync(process.execPath, [worker, "res-a"]),
+      execFileAsync(process.execPath, [worker, "res-b"])
+    ]);
+    const resumes = readTelemetryEvents({ pluginDataDir, tool: "codex_resume" });
+    assert.equal(resumes.length, 2);
+    assert.deepEqual(resumes[0].signals, ["resume_tier_changed"]);
+    assert.deepEqual(resumes[1].signals, []);
+  });
+
+  it("serializes concurrent process appends and rotation without losing or duplicating events", async () => {
+    const pluginDataDir = await makeTmpDir("telemetry-concurrent-");
+    const writer = path.join(pluginDataDir, "journal-writer.mjs");
+    await fsp.writeFile(writer, `
+import assert from "node:assert/strict";
+import { recordTelemetryEvent } from ${JSON.stringify(new URL("../scripts/lib/telemetry.mjs", import.meta.url).href)};
+for (let i = 0; i < 4; i++) {
+  assert.ok(recordTelemetryEvent({
+    event: "tool_call", job_id: process.argv[2] + "-" + i,
+    outcome: { status: "failed", error: "é".repeat(155) }
+  }, { pluginDataDir: ${JSON.stringify(pluginDataDir)}, maxBytes: 4096 }));
+}
+`);
+    await Promise.all(Array.from({ length: 4 }, (_, n) => execFileAsync(process.execPath, [writer, "worker-" + n])));
+    const records = readTelemetryEvents({ pluginDataDir });
+    assert.equal(records.length, 16);
+    assert.deepEqual(records.map(row => row.job_id).sort(),
+      Array.from({ length: 16 }, (_, i) => `worker-${Math.floor(i / 4)}-${i % 4}`));
+    const generations = (await fsp.readdir(pluginDataDir)).filter(name => name !== "journal-writer.mjs").sort();
+    assert.deepEqual(generations, ["events.1.jsonl", "events.jsonl"]);
+    for (const file of generations) assert.ok((await fsp.stat(path.join(pluginDataDir, file))).size <= 4096);
+  });
+
+  it("keeps safe existing directory modes and rejects writable shared directories on POSIX", {
+    skip: process.platform === "win32"
+  }, async () => {
+    const pluginDataDir = await makeTmpDir("telemetry-permissions-");
+    const event = { event: "tool_call", outcome: { status: "completed" } };
+    for (const mode of [0o775, 0o757]) {
+      await fsp.chmod(pluginDataDir, mode);
+      assert.equal(recordTelemetryEvent(event, { pluginDataDir }), null);
+      assert.equal((await fsp.stat(pluginDataDir)).mode & 0o777, mode);
+      assert.deepEqual(await fsp.readdir(pluginDataDir), []);
+    }
+    await fsp.chmod(pluginDataDir, 0o755);
+    assert.ok(recordTelemetryEvent(event, { pluginDataDir }));
+    assert.equal((await fsp.stat(pluginDataDir)).mode & 0o777, 0o755);
+    assert.equal((await fsp.stat(resolveEventsLogPath(pluginDataDir))).mode & 0o777, 0o600);
+  });
+
+  it("opts out and treats blocked paths as best effort", async () => {
+    const pluginDataDir = await makeTmpDir("telemetry-disabled-");
+    const event = { event: "tool_call", outcome: { status: "completed" } };
+    for (const value of ["1", "TrUe"]) {
+      const env = { PLUGIN_DATA: pluginDataDir, OPENAI_SUITE_DISABLE_TELEMETRY: value };
+      assert.equal(isTelemetryDisabled(env), true);
+      assert.equal(recordTelemetryEvent(event, { env }), null);
+    }
+    assert.equal(isTelemetryDisabled({ OPENAI_SUITE_DISABLE_TELEMETRY: "0" }), false);
+    assert.deepEqual(await fsp.readdir(pluginDataDir), []);
+    const blocked = path.join(pluginDataDir, "blocked");
+    await fsp.writeFile(blocked, "fixture");
+    assert.equal(recordTelemetryEvent(event, { pluginDataDir: path.join(blocked, "child") }), null);
+    if (process.platform !== "win32") {
+      const envName = "OPENAI_SUITE_DISABLE_TELEMETRY";
+      process.env[envName] = "1";
+      try {
+        assert.equal(recordTelemetryEvent(event, { pluginDataDir }), null);
+      } finally {
+        delete process.env[envName];
+      }
+    }
+  });
+
+  it("refuses symlinked journals and data directories on POSIX", { skip: process.platform === "win32" }, async () => {
+    const pluginDataDir = await makeTmpDir("telemetry-symlink-");
+    const targetDir = await makeTmpDir("telemetry-target-");
+    const event = { event: "tool_call", outcome: { status: "completed" } };
+    const target = recordTelemetryEvent(event, { pluginDataDir: targetDir });
+    const targetPath = resolveEventsLogPath(targetDir);
+    await fsp.symlink(targetPath, resolveEventsLogPath(pluginDataDir));
+    await fsp.symlink(targetPath, path.join(pluginDataDir, "events.1.jsonl"));
+    assert.equal(recordTelemetryEvent(event, { pluginDataDir }), null);
+    assert.deepEqual(readTelemetryEvents({ pluginDataDir }), []);
+    const linkedDir = path.join(pluginDataDir, "linked");
+    await fsp.symlink(targetDir, linkedDir, "dir");
+    assert.equal(recordTelemetryEvent(event, { pluginDataDir: linkedDir }), null);
+    assert.deepEqual(readTelemetryEvents({ pluginDataDir: linkedDir }), []);
+    assert.equal(recordTelemetryEvent(event, { pluginDataDir: path.join(linkedDir, "nested") }), null);
+    assert.equal(await fsp.stat(path.join(targetDir, "nested")).catch(() => null), null);
+    assert.deepEqual(readTelemetryEvents({ pluginDataDir: targetDir }), [target]);
+  });
+
+  it("detects sorted signals and checks tier aliases, retry bounds, and guard outcomes", () => {
+    const ts = "2026-10-12T10:05:00Z";
+    const run = {
+      ts, event: "tool_call", tool: "codex_run",
+      params: { cwd: "/project", prompt_chars: 299, sandbox: "read-only", approval_policy: "on-request" },
+      outcome: { status: "timed_out", error: "HTTP 429: rate limit", retries_429: 2, error_code: 429 },
+      summary_hint: "Permission denied while writing the file."
+    };
+    const timeout = { ...run, ts: "2026-10-12T10:00:00Z", params: { ...run.params, prompt_chars: 1000 } };
+    assert.deepEqual(detectTelemetrySignals(run, [timeout]), [
+      "non_interactive_approval_request", "rate_limited_429", "read_only_timeout",
+      "read_only_write_blocked", "retry_after_timeout_truncated"
+    ]);
+    for (const prior of [
+      { ...timeout, ts: "2026-10-12T09:59:59Z" }, { ...timeout, ts: "2026-10-12T10:06:00Z" },
+      { ...timeout, params: { ...timeout.params, cwd: "/elsewhere" } },
+      { ...timeout, params: { ...timeout.params, prompt_chars: 999 } }
+    ]) {
+      assert.ok(!detectTelemetrySignals(run, [prior]).includes("retry_after_timeout_truncated"));
+    }
+    assert.ok(!detectTelemetrySignals({ ...run, params: { ...run.params, prompt_chars: 300 } }, [timeout])
+      .includes("retry_after_timeout_truncated"));
+    const resume = { event: "tool_call", tool: "codex_resume", thread_id: "thread-1",
+      params: { service_tier: "default", approvals_reviewer: "user" } };
+    const prior = { ...resume, params: { service_tier: "ultra-fast" } };
+    assert.deepEqual(detectTelemetrySignals(resume, [prior]), ["non_interactive_approval_request", "resume_tier_changed"]);
+    assert.deepEqual(detectTelemetrySignals(resume, [prior, { ...prior, params: { service_tier: "standard" } }]),
+      ["non_interactive_approval_request"]);
+    assert.deepEqual(detectTelemetrySignals(resume, [prior, { ...prior, params: {} },
+      { ...prior, tool: "codex_queue", params: { service_tier: "default" } }]),
+    ["non_interactive_approval_request", "resume_tier_changed"]);
+    assert.deepEqual(detectTelemetrySignals({ event: "validation_error", outcome: { error: "Missing API key" } }),
+      ["api_auth_error", "schema_validation_reject"]);
+    assert.deepEqual(detectTelemetrySignals({ outcome: { error_code: 403 } }), ["api_auth_error"]);
+    assert.deepEqual(detectTelemetrySignals({ outcome: { error: "Request failed: 429 Too Many Requests" } }), ["rate_limited_429"]);
+    assert.deepEqual(detectTelemetrySignals({ event: "guard_decision", outcome: { status: "ask" } }),
+      ["guard_confirmation_required"]);
+    assert.deepEqual(detectTelemetrySignals({ event: "guard_decision", outcome: { status: "force_ask", reason: "malformed payload" } }),
+      ["guard_confirmation_required", "guard_malformed_payload"]);
+    assert.deepEqual(detectTelemetrySignals({ event: "guard_decision", outcome: { status: "allow" }, malformed_payload: true }),
+      ["guard_malformed_payload"]);
+    assert.deepEqual(detectTelemetrySignals({ tool: "codex_review", params: { approval_policy: "on-request" } }), []);
+  });
+});
 
 describe("constants & sensitive path filtering", () => {
   it("uses an explicit test entrypoint that works without shell glob expansion", async () => {
@@ -319,7 +711,7 @@ describe("config & CLI argument builder", () => {
     process.env.CODEX_API_KEY = fakeKey;
     const probe = await runQuickCommand(process.execPath, [
       "-e",
-      "console.log(JSON.stringify([Boolean(process.env.OPENAI_API_KEY), Boolean(process.env.OPENAI_SUITE_API_KEY), Boolean(process.env.CODEX_API_KEY)]))"
+      "require('node:fs').writeSync(1, JSON.stringify(['OPENAI_API_KEY', 'OPENAI_SUITE_API_KEY', 'CODEX_API_KEY'].map(name => Boolean(process.env[name]))))"
     ]);
     assert.equal(probe.ok, true, probe.stderr);
     assert.deepEqual(JSON.parse(probe.stdout.trim()), [false, false, false]);
@@ -345,7 +737,7 @@ import path from "node:path";
 const key = fs.readFileSync(0, "utf8").trim();
 fs.appendFileSync(${JSON.stringify(loginLog)}, JSON.stringify({ keyLen: key.length, home: process.env.CODEX_HOME }) + "\\n");
 if (key.includes("fail")) {
-  process.stderr.write("login rejected key " + key + "\\n");
+  fs.writeSync(2, "login rejected key " + key + "\\n");
   process.exit(1);
 }
 fs.writeFileSync(path.join(process.env.CODEX_HOME, "auth.json"), JSON.stringify({ OPENAI_API_KEY: key }), { mode: 0o600 });
@@ -1796,17 +2188,35 @@ describe("codex-runner JSONL accumulation, retry preservation & abort cancellati
       job_id: "codex-1",
       thread_id: "thr-1",
       parent_thread_id: "thr-0",
+      sandbox: "workspace-write",
       auth_mode: "chatgpt-subscription",
       worktree_path: "/tmp/wt1",
       worktree_branch: "codex/wt1",
       usage: collector.state.usage,
       files_changed: ["update:a.js", "update:a.js", "update:b.js"],
+      jsonl_log: "/tmp/codex-1.jsonl",
       final_message: "Done."
     });
     assert.ok(summary.includes("Forked From Thread: thr-0"));
+    assert.ok(summary.includes("Sandbox: workspace-write"));
     assert.ok(summary.includes("Worktree: /tmp/wt1 (branch: codex/wt1)"));
     assert.ok(summary.includes("cache_write=10"));
     assert.ok(summary.includes("Files Touched: update:a.js, update:b.js"));
+    assert.equal(summary.includes("JSONL Log:"), false);
+
+    const timedOutSummary = formatCodexSummary({
+      status: "timed_out",
+      job_id: "codex-2",
+      thread_id: "thr-2",
+      sandbox: "read-only",
+      service_tier: "ultrafast",
+      errors: ["Codex timed out after 600s."],
+      jsonl_log: "/tmp/codex-2.jsonl"
+    });
+    assert.ok(timedOutSummary.includes("Status: timed_out"));
+    assert.ok(timedOutSummary.includes("Sandbox: read-only"));
+    assert.ok(timedOutSummary.includes("Service Tier: ultrafast"));
+    assert.ok(timedOutSummary.includes("JSONL Log: /tmp/codex-2.jsonl"));
 
     assert.equal(isTransient429({ errors: ["HTTP 429 Too Many Requests"] }), true);
     assert.equal(isTransient429({ errors: ["429 insufficient_quota billing"] }), false);
@@ -2342,6 +2752,101 @@ describe("PreToolUse safety guardrail hook", () => {
     assert.equal(stderr, "");
   });
 
+  it("journals exceptional decisions and keeps the subprocess output to one JSON line", async () => {
+    const pluginDataDir = await makeTmpDir("guard-journal-");
+    const env = { ...process.env, PLUGIN_DATA: pluginDataDir };
+    const direct = (args) => ({ toolCall: { name: "mcp_openai-suite_codex_codex_run", args } });
+    const secretPrompt = "guard prompt that should stay private";
+    const cases = [
+      [direct({ service_tier: "ultrafast" }), "ask", ["guard_confirmation_required"]],
+      [direct({ sandbox: "danger-full-access" }), "force_ask", ["guard_confirmation_required"]],
+      ['{"toolCall":', "force_ask", ["guard_confirmation_required", "guard_malformed_payload"]],
+      [lazyTool("openai-suite_codex", "codex_run", "{"), "force_ask",
+        ["guard_confirmation_required", "guard_malformed_payload"]],
+      [lazyTool("openai-suite_codex", "codex_run", JSON.stringify({ approval_policy: "on-request", prompt: secretPrompt })),
+        "allow", ["non_interactive_approval_request"]],
+      [direct({ sandbox: "read-only" }), "allow", null]
+    ];
+    const expected = [];
+    for (const [payload, status, signals] of cases) {
+      const input = typeof payload === "string" ? payload : JSON.stringify(payload);
+      const { stdout, stderr } = await runNodeEntry(hookScript, { env, input });
+      assert.match(stdout, /^\{[^\n]*\}\n$/);
+      assert.equal(stderr, "");
+      assert.equal(JSON.parse(stdout).decision, status);
+      if (signals) expected.push({ status, signals });
+    }
+    const events = readTelemetryEvents({ pluginDataDir, source: "hook_guard" });
+    assert.ok(events.every(row => row.event === "guard_decision"));
+    assert.deepEqual(events.map(row => ({ status: row.outcome.status, signals: row.signals })), expected);
+    assert.equal(events.at(-1).params.prompt_chars, secretPrompt.length);
+    assert.ok(!(await fsp.readFile(resolveEventsLogPath(pluginDataDir), "utf8")).includes(secretPrompt));
+
+    const disabled = await runNodeEntry(hookScript, { input: "{", env: { ...env, OPENAI_SUITE_DISABLE_TELEMETRY: "1" } });
+    assert.equal(JSON.parse(disabled.stdout).decision, "force_ask");
+    assert.equal(disabled.stderr, "");
+    assert.deepEqual(readTelemetryEvents({ pluginDataDir }), events);
+  });
+
+  it("allows unrelated malformed calls without loading telemetry", async () => {
+    const pluginDataDir = await makeTmpDir("guard-unrelated-");
+    const coverage = path.join(pluginDataDir, "coverage");
+    const env = { ...process.env, PLUGIN_DATA: pluginDataDir, NODE_V8_COVERAGE: coverage };
+    const payloads = [
+      { toolCall: { args: "[" } },
+      { toolCall: { name: 7, args: [] } },
+      lazyTool("openai-suite_api", 7, "["),
+      { toolCall: { name: "mcp_openai-suite_api_openai_list_models", args: [] } },
+      lazyTool("openai-suite_api", "openai_image_generate", "{"),
+      lazyTool("openai-suite_api", "openai_audio_transcribe", "null"),
+      lazyTool("openai-suite_codex", "app_refresh_dashboard", "[")
+    ];
+    for (const payload of payloads) {
+      assert.deepEqual(evaluateGuard(payload), { decision: "allow" });
+      const { stdout, stderr } = await runNodeEntry(hookScript, { env, input: JSON.stringify(payload) });
+      assert.equal(stdout, '{"decision":"allow"}\n');
+      assert.equal(stderr, "");
+    }
+    const profiles = await fsp.readdir(coverage);
+    assert.ok(profiles.length >= payloads.length);
+    for (const profile of profiles) {
+      const { result } = JSON.parse(await fsp.readFile(path.join(coverage, profile), "utf8"));
+      assert.ok(result.some(({ url }) => url.endsWith("/pre-tool-guard.mjs")));
+      assert.ok(result.every(({ url }) => !url.endsWith("/scripts/lib/telemetry.mjs")));
+    }
+    assert.deepEqual(readTelemetryEvents({ pluginDataDir }), []);
+  });
+
+  it("emits the decision before journal I/O and stays clean when the data path is blocked", async () => {
+    const pluginDataDir = await makeTmpDir("guard-stdio-");
+    const preload = path.join(pluginDataDir, "guard-stdio.cjs");
+    await fsp.writeFile(preload, `
+const fs = require("node:fs");
+let sent = false;
+const stdoutWrite = process.stdout.write;
+const mkdir = fs.mkdirSync;
+process.stdout.write = function (line, ...args) {
+  if (line.startsWith('{"decision":"ask"')) sent = true;
+  return stdoutWrite.call(this, line, ...args);
+};
+fs.mkdirSync = function (dir, ...args) {
+  if (String(dir).includes("events.write.lock.") && !sent) process.exitCode = 1;
+  return mkdir.call(this, dir, ...args);
+};
+`);
+    const input = JSON.stringify(lazyTool("openai-suite_codex", "codex_run", { service_tier: "ultrafast" }));
+    const env = { ...process.env, PLUGIN_DATA: pluginDataDir,
+      NODE_OPTIONS: "--require " + JSON.stringify(preload.split(path.sep).join("/")) };
+    const written = await runNodeEntry(hookScript, { env, input });
+    assert.equal(written.stderr, "");
+    assert.match(written.stdout, /^\{"decision":"ask"[^\n]*\}\n$/);
+    assert.equal(readTelemetryEvents({ pluginDataDir })[0].source, "hook_guard");
+    const blocked = path.join(pluginDataDir, "blocked");
+    await fsp.writeFile(blocked, "");
+    const rejected = await runNodeEntry(hookScript, { env: { ...env, PLUGIN_DATA: blocked }, input });
+    assert.deepEqual(rejected, written);
+  });
+
   for (const [label, envOverrides, config] of [
     ["OPENAI_SUITE_ALLOW_ULTRAFAST=1", { OPENAI_SUITE_ALLOW_ULTRAFAST: "1" }],
     ["OPENAI_SUITE_GUARD_ALLOW=ultrafast", { OPENAI_SUITE_GUARD_ALLOW: "ultrafast" }],
@@ -2445,6 +2950,262 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
     await client.connect(transport, { timeout: 10000 });
     return client;
   }
+
+  it("journals Codex launches and validation while keeping app polling out of the journal", async (t) => {
+    const pluginDataDir = await makeTmpDir("mcp-telemetry-");
+    const home = path.join(pluginDataDir, "codex-home");
+    const rolloutDir = path.join(home, "sessions", "2026", "01", "01");
+    await fsp.mkdir(rolloutDir, { recursive: true });
+    await fsp.writeFile(path.join(home, "config.toml"), 'service_tier = "default"\n');
+    const client = await connectStdio(t, "mcp-codex-server.mjs", {
+      PLUGIN_DATA: pluginDataDir, CODEX_HOME: home,
+      FIXTURE_THREAD_MODEL: "fixture-model", FIXTURE_ROLLOUT_DIR: rolloutDir
+    });
+    const call = (name, args = {}) => client.callTool({ name, arguments: args });
+    const prompt = "unique private task body for telemetry";
+    const run = await call("codex_run", {
+      prompt, cwd: pluginDataDir, service_tier: "ultrafast", lightweight: false,
+      extra_key: "ignored by SDK", "private arbitrary key": "private value"
+    });
+    assert.equal(run.isError, false, run.content[0]?.text);
+    const { job_id, thread_id } = run.structuredContent;
+    const job = readJobRecord(job_id, path.join(pluginDataDir, "jobs"));
+    assert.deepEqual(job.request_meta, {
+      explicit_keys: ["cwd", "lightweight", "prompt", "service_tier"],
+      unknown_keys_count: 2,
+      params: { cwd: pluginDataDir, service_tier: "ultrafast", lightweight: false, prompt_chars: prompt.length }
+    });
+    const detail = await call("app_get_job_detail", { job_id });
+    assert.deepEqual(detail.structuredContent.job.request_meta, job.request_meta);
+    assert.equal((await describeMcpJobDetail({ status: "completed" })).request_meta, null);
+    assert.equal(Object.hasOwn(run.structuredContent, "request_meta"), false);
+
+    const [launch] = readTelemetryEvents({ pluginDataDir });
+    assert.equal(launch.job_id, job_id);
+    assert.equal(launch.thread_id, thread_id);
+    assert.equal(launch.source, "mcp_codex");
+    assert.equal(launch.tool, "codex_run");
+    assert.equal(launch.event, "tool_call");
+    assert.equal(launch.params.sandbox, "read-only");
+    assert.equal(launch.params.model, job.model);
+    assert.deepEqual(launch.explicit_keys, job.request_meta.explicit_keys);
+    assert.equal(launch.unknown_keys_count, job.request_meta.unknown_keys_count);
+    assert.equal(launch.outcome.status, "completed");
+    assert.equal(launch.outcome.exit_code, 0);
+    assert.equal(launch.outcome.retries_429, 0);
+
+    const queued = await call("codex_queue", { thread_id, message: "private queue message" });
+    assert.equal(queued.isError, undefined, queued.content[0]?.text);
+    const [queueEvent] = readTelemetryEvents({ pluginDataDir, tool: "codex_queue" });
+    assert.equal(queueEvent.thread_id, thread_id);
+    const resume = await call("codex_resume", { thread_id, prompt, cwd: pluginDataDir });
+    assert.equal(resume.isError, false, resume.content[0]?.text);
+    const [continued] = readTelemetryEvents({ pluginDataDir, tool: "codex_resume" });
+    assert.equal(continued.thread_id, thread_id);
+    assert.equal(continued.params.service_tier, "default");
+    assert.ok(!continued.explicit_keys.includes("service_tier"));
+    assert.deepEqual(continued.signals, ["resume_tier_changed"]);
+
+    const invalidSchema = "private malformed schema content";
+    for (const [tool, args, expected] of [
+      ["codex_review", { base: "main", uncommitted: true }, /Conflicting review scopes/],
+      ["codex_run", { prompt, sandbox: "invalid" }, /Input validation error/],
+      ["codex_run", { prompt, output_schema_json: invalidSchema }, /Invalid output_schema_json/],
+      ["codex_run", { prompt, ephemeral: true, worktree: true }, /worktree cannot be combined/],
+      ["codex_job_status", { job_id: "../private-job-name" }, /Invalid job_id/],
+      ["codex_resume", { prompt }, /Provide thread_id/],
+      ["codex_resume", { prompt, thread_id, toolSummary: "private tool summary" }, /Unrecognized key.*toolSummary/],
+      ["codex_worktrees", { action: "remove" }, /worktree path is required/]
+    ]) {
+      const result = await call(tool, args);
+      assert.equal(result.isError, true, tool);
+      assert.match(result.content[0].text, expected);
+      const [event] = readTelemetryEvents({ pluginDataDir, tool, limit: 1 });
+      assert.equal(event.event, "validation_error", result.content[0].text);
+      assert.deepEqual(event.explicit_keys, Object.keys(args).sort());
+      assert.deepEqual(event.signals, ["schema_validation_reject"]);
+    }
+    for (const [tool, args, expected, code] of [
+      ["codex_job_status", { job_id: "missing-job" }, /Job not found/, "not_found"],
+      ["codex_job_cancel", { job_id: "missing-job" }, /Job not found/, "not_found"],
+      ["codex_run", { prompt, cwd: path.join(pluginDataDir, "no-such-directory") }, /Working directory does not exist/, "not_found"],
+      ["codex_run", { prompt, cwd: pluginDataDir, use_api_key: true }, /requires OPENAI_API_KEY/, "missing_api_key"],
+      ["codex_review", { cwd: pluginDataDir }, /git rev-parse/, "io_error"]
+    ]) {
+      const result = await call(tool, args);
+      assert.equal(result.isError, true, tool);
+      assert.match(result.content[0].text, expected);
+      const [event] = readTelemetryEvents({ pluginDataDir, tool, limit: 1 });
+      assert.equal(event.event, "tool_call");
+      assert.equal(event.outcome.status, "failed");
+      assert.equal(event.outcome.error_code, code);
+      assert.deepEqual(event.signals, code === "missing_api_key" ? ["api_auth_error"] : []);
+    }
+    const invalidRef = await call("codex_review", { base: "-git-private-reference" });
+    assert.match(invalidRef.content[0].text, /git-private-reference/);
+    const [refEvent] = readTelemetryEvents({ pluginDataDir, tool: "codex_review", limit: 1 });
+    assert.equal(refEvent.event, "validation_error");
+    assert.equal(refEvent.outcome.error, "Invalid Git review ref.");
+    for (const tool of ["openai_usage", "openai_suite_dashboard"]) {
+      assert.equal((await call(tool)).isError, undefined);
+      assert.equal(readTelemetryEvents({ pluginDataDir, tool, limit: 1 })[0].source, "mcp_codex");
+    }
+    const eventsPath = resolveEventsLogPath(pluginDataDir);
+    const before = await fsp.readFile(eventsPath, "utf8");
+    assert.ok(!before.includes(prompt) && !before.includes(invalidSchema));
+    assert.doesNotMatch(before, /private-job-name|ignored by SDK|private (?:arbitrary key|value|queue message|tool summary)|git-private-reference|git rev-parse/);
+    assert.equal((await call("app_refresh_dashboard")).isError, undefined);
+    assert.equal(await fsp.readFile(eventsPath, "utf8"), before);
+    await fsp.rename(eventsPath, eventsPath + ".backup");
+    await fsp.mkdir(eventsPath);
+    assert.equal((await call("codex_status", { include_jobs: false })).isError, undefined);
+    assert.deepEqual(await fsp.readdir(eventsPath), []);
+  });
+
+  it("disables journal writes and Codex job request metadata together", async (t) => {
+    const pluginDataDir = await makeTmpDir("mcp-telemetry-disabled-");
+    const client = await connectStdio(t, "mcp-codex-server.mjs", {
+      PLUGIN_DATA: pluginDataDir, OPENAI_SUITE_DISABLE_TELEMETRY: "1"
+    });
+    const result = await client.callTool({ name: "codex_run", arguments: { prompt: "opt-out prompt", cwd: pluginDataDir } });
+    assert.equal(result.isError, false, result.content[0]?.text);
+    const { job_id } = result.structuredContent;
+    const job = readJobRecord(job_id, path.join(pluginDataDir, "jobs"));
+    assert.equal(job.request_meta, null);
+    const detail = await client.callTool({ name: "app_get_job_detail", arguments: { job_id } });
+    assert.equal(detail.structuredContent.job.request_meta, null);
+    assert.equal(await fsp.stat(resolveEventsLogPath(pluginDataDir)).catch(() => null), null);
+  });
+
+  it("records Codex failure diagnostics without credentials or echoed prompts", async (t) => {
+    const pluginDataDir = await makeTmpDir("mcp-telemetry-error-");
+    const prompt = "this Codex prompt is confidential: HTTP 429 too many requests, quota exceeded";
+    const client = await connectStdio(t, "mcp-codex-server.mjs", {
+      PLUGIN_DATA: pluginDataDir, FIXTURE_TELEMETRY_ERROR: "Credentials sk-fixture-secret Bearer fixture-bearer"
+    });
+    const result = await client.callTool({ name: "codex_run", arguments: { prompt, cwd: pluginDataDir } });
+    assert.equal(result.isError, true);
+    assert.match(result.content[0].text, /sk-fixture-secret/);
+    const [event] = readTelemetryEvents({ pluginDataDir });
+    assert.equal(event.event, "tool_call");
+    assert.equal(event.params.sandbox, "read-only");
+    assert.equal(event.outcome.status, "failed");
+    assert.equal(event.outcome.exit_code, 17);
+    assert.match(event.outcome.error, /Credentials \[REDACTED(?:_API_KEY)?\] Bearer \[REDACTED\]/);
+    assert.deepEqual(event.signals, ["read_only_write_blocked"]);
+    const raw = await fsp.readFile(resolveEventsLogPath(pluginDataDir), "utf8");
+    assert.doesNotMatch(raw, /sk-fixture-secret|fixture-bearer|confidential|summary_hint|Private stderr detail/);
+  });
+
+  it("uses the timed-out pass's terminal diagnostics for a partial two-pass review", { timeout: 25000 }, async (t) => {
+    const pluginDataDir = await makeTmpDir("mcp-telemetry-review-");
+    const cwd = await createReviewRepo({ "tracked.txt": "original\n" });
+    await fsp.writeFile(path.join(cwd, "tracked.txt"), "changed\n");
+    const client = await connectStdio(t, "mcp-codex-server.mjs", {
+      PLUGIN_DATA: pluginDataDir, FIXTURE_TIMEOUT_MODEL: "fixture-slow-model"
+    });
+    const result = await client.callTool({ name: "codex_review", arguments: {
+      cwd, mode: "two-pass", structured: false, pass2_model: "fixture-slow-model", timeout_sec: 15
+    } });
+    assert.equal(result.isError, false, result.content[0]?.text);
+    assert.deepEqual(result.structuredContent.jobs.map(job => job.status), ["completed", "timed_out"]);
+    const timedOut = readJobRecord(result.structuredContent.jobs[1].job_id, path.join(pluginDataDir, "jobs"));
+    const [review] = readTelemetryEvents({ pluginDataDir, tool: "codex_review" });
+    assert.equal(review.event, "tool_call");
+    assert.equal(review.outcome.status, "timed_out");
+    assert.equal(typeof review.outcome.exit_code, "number");
+    assert.equal(review.outcome.exit_code, timedOut.exit_code);
+    assert.match(review.outcome.error, /Codex timed out/);
+    assert.deepEqual(review.signals, ["read_only_timeout"]);
+  });
+
+  it("journals local API validation and a terminal HTTP rejection after a 429 retry", async (t) => {
+    const pluginDataDir = await makeTmpDir("mcp-api-telemetry-");
+    const missing = await connectStdio(t, "mcp-api-server.mjs", {
+      PLUGIN_DATA: pluginDataDir, OPENAI_SUITE_API_KEY: "skip"
+    });
+    const unavailable = await missing.callTool({ name: "openai_list_models", arguments: {} });
+    assert.equal(unavailable.isError, true);
+    const [auth] = readTelemetryEvents({ pluginDataDir });
+    assert.equal(auth.source, "mcp_api");
+    assert.equal(auth.event, "tool_call");
+    assert.equal(auth.outcome.status, "failed");
+    assert.equal(auth.outcome.error_code, "missing_api_key");
+    assert.equal(auth.outcome.error, "Missing OpenAI API key.");
+    assert.deepEqual(auth.signals, ["api_auth_error"]);
+
+    const fixture = path.join(pluginDataDir, "mock-fetch.cjs");
+    await fsp.writeFile(fixture, `
+let count = 0;
+globalThis.fetch = async () => ++count === 1
+  ? new Response("", { status: 429, headers: { "Retry-After": "0" } })
+  : new Response("private response body", { status: 403 });
+`);
+    const client = await connectStdio(t, "mcp-api-server.mjs", {
+      PLUGIN_DATA: pluginDataDir, OPENAI_SUITE_API_KEY: "fixture-api-key",
+      NODE_OPTIONS: "--require " + JSON.stringify(fixture.split(path.sep).join("/"))
+    });
+    const invalid = await client.callTool({
+      name: "openai_image_generate", arguments: { prompt: "private image prompt", output_path: "out.bmp" }
+    });
+    assert.equal(invalid.isError, true);
+    assert.match(invalid.content[0].text, /Format mismatch/);
+    const file = await client.callTool({
+      name: "openai_audio_transcribe", arguments: { audio_path: path.join(pluginDataDir, "private-no-such-file.wav") }
+    });
+    assert.equal(file.isError, true);
+    assert.match(file.content[0].text, /private-no-such-file/);
+    const rejected = await client.callTool({
+      name: "openai_responses", arguments: { input: "private test input", stream: false }
+    });
+    assert.equal(rejected.isError, true);
+    assert.match(rejected.content[0].text, /HTTP 403/);
+    const [, format, unreadable, runtime] = readTelemetryEvents({ pluginDataDir });
+    assert.equal(format.event, "validation_error");
+    assert.deepEqual(format.signals, ["schema_validation_reject"]);
+    assert.equal(unreadable.event, "tool_call");
+    assert.equal(unreadable.outcome.error_code, "not_found");
+    assert.deepEqual(unreadable.signals, []);
+    assert.equal(runtime.event, "tool_call");
+    assert.equal(runtime.outcome.error_code, 403);
+    assert.equal(runtime.outcome.retries_429, 1);
+    assert.deepEqual(runtime.signals, ["api_auth_error", "rate_limited_429"]);
+    assert.doesNotMatch(await fsp.readFile(resolveEventsLogPath(pluginDataDir), "utf8"), /private |fixture-api-key/);
+  });
+
+  it("journals an aborted API request as cancelled", async (t) => {
+    const pluginDataDir = await makeTmpDir("mcp-telemetry-abort-");
+    const started = path.join(pluginDataDir, "started");
+    const fixture = path.join(pluginDataDir, "mock-abort.cjs");
+    await fsp.writeFile(fixture, `
+globalThis.fetch = (_, { signal }) => new Promise((resolve, reject) => {
+  require("node:fs").writeFileSync(${JSON.stringify(started)}, "");
+  signal.addEventListener("abort", () => reject(new Error("Fixture fetch stopped")), { once: true });
+});
+`);
+    const client = await connectStdio(t, "mcp-api-server.mjs", {
+      PLUGIN_DATA: pluginDataDir, OPENAI_SUITE_API_KEY: "fixture-api-key",
+      NODE_OPTIONS: "--require " + JSON.stringify(fixture.split(path.sep).join("/"))
+    });
+    const abort = new AbortController();
+    const request = client.callTool({ name: "openai_list_models", arguments: {} }, undefined, { signal: abort.signal });
+    const seen = assert.rejects(request, /abort|cancel/i);
+    for (let i = 0; i < 100 && !await fsp.stat(started).catch(() => null); i++) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.ok(await fsp.stat(started));
+    abort.abort();
+    await seen;
+    let rows = [];
+    for (let i = 0; i < 100; i++) {
+      rows = readTelemetryEvents({ pluginDataDir });
+      if (rows.length) break;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal(rows[0]?.event, "tool_call");
+    assert.equal(rows[0].outcome.status, "cancelled");
+    assert.deepEqual(rows[0].signals, []);
+  });
 
   for (const transport of ["stdio", "in-memory"]) {
     it(`exposes every structured tail field through ${transport} MCP`, async t => {
@@ -4072,9 +4833,94 @@ describe("MCP Server end-to-end protocol & UI resource verification", () => {
       const mcpConfig = await fsp.readFile(path.join(PLUGIN_ROOT, "mcp_config.json"), "utf8");
       assert.equal(/Pro 200/i.test(pluginJson), false);
       assert.equal(/Pro 200/i.test(mcpConfig), false);
+
+      // Verify codex_run exposes sandbox & jsonl_log in structuredContent and text
+      const runTmp = await makeTmpDir("codex-run-meta-");
+      const runRes = await client.callTool({
+        name: "codex_run",
+        arguments: { prompt: "ping", cwd: runTmp, sandbox: "workspace-write" }
+      });
+      assert.equal(runRes.isError, false);
+      assert.equal(runRes.structuredContent?.sandbox, "workspace-write");
+      assert.match(runRes.structuredContent?.jsonl_log || "", /\.jsonl$/);
+      assert.match(runRes.content[0].text, /Sandbox: workspace-write/);
     } finally {
       await client.close();
       await server.close();
     }
+  });
+});
+
+describe("codex-worker & delegation consistency", () => {
+  it("configures codex-worker on flash with strict verbatim forwarding, no-retry, and single-report rules", async () => {
+    const worker = await fsp.readFile(path.join(PLUGIN_ROOT, "agents", "codex-worker.md"), "utf8");
+    const match = worker.match(/^---\r?\n([\s\S]*?)\r?\n---\r?\n([\s\S]*)$/);
+    assert.ok(match, "agents/codex-worker.md must contain YAML frontmatter");
+    const [, frontmatter, body] = match;
+
+    assert.match(frontmatter, /^name:\s*codex-worker$/m);
+    assert.match(frontmatter, /^model:\s*flash$/m);
+    assert.match(frontmatter, /^mainAgent:\s*false$/m);
+    assert.match(frontmatter, /^subagent:\s*true$/m);
+    assert.match(frontmatter, /^inheritMcp:\s*true$/m);
+    assert.match(frontmatter, /-\s*send_message/);
+
+    // Verbatim forwarding & structured Arguments JSON envelope
+    assert.match(body, /Arguments JSON/);
+    assert.match(body, /sandbox.*service_tier|service_tier.*sandbox/i);
+    assert.match(body, /NEVER add unrequested optional keys/i);
+    assert.match(body, /approval_policy.*approvals_reviewer/);
+
+    // Eager vs lazy dispatch & call_mcp_tool hygiene
+    assert.match(body, /mcp_openai-suite_codex_codex_run/);
+    assert.match(body, /mcp_openai-suite_codex_codex_review/);
+    assert.match(body, /NEVER pass `ServerName: "default_api"`/);
+    assert.match(body, /toolSummary/);
+
+    // No polling, no autonomous retry/resume/tier-switching, single terminal send_message
+    assert.match(body, /NEVER poll `manage_task`/);
+    assert.match(body, /NEVER retry, resume, fork, or switch tiers/i);
+    assert.match(body, /AT MOST ONCE/i);
+    assert.match(body, /NEVER send internal reasoning/i);
+    assert.match(body, /Thread ID/);
+    assert.match(body, /JSONL Log/);
+  });
+
+  it("keeps rules, all skills, and README aligned on flash default, direct eager calls, and Arguments JSON", async () => {
+    const readDoc = (...segments) => fsp.readFile(path.join(PLUGIN_ROOT, ...segments), "utf8");
+    const docs = {
+      rules: await readDoc("rules", "AGENTS.md"),
+      rescue: await readDoc("skills", "codex-rescue", "SKILL.md"),
+      review: await readDoc("skills", "codex-review", "SKILL.md"),
+      swarm: await readDoc("skills", "codex-swarm", "SKILL.md"),
+      responses: await readDoc("skills", "openai-responses", "SKILL.md"),
+      audio: await readDoc("skills", "openai-audio", "SKILL.md"),
+      image: await readDoc("skills", "openai-image", "SKILL.md"),
+      readme: await readDoc("README.md")
+    };
+
+    for (const [name, text] of Object.entries(docs)) {
+      assert.match(
+        text,
+        /invoke_subagent\(TypeName="codex-worker",\s*Model="flash"\)/,
+        `${name} must default codex-worker delegation to Model="flash"`
+      );
+      assert.doesNotMatch(
+        text,
+        /invoke_subagent\(TypeName="codex-worker",\s*Model="flash_lite"\)/,
+        `${name} must not default codex-worker delegation to Model="flash_lite"`
+      );
+      assert.match(text, /Arguments JSON/, `${name} must document the structured Arguments JSON format`);
+    }
+
+    // Core routing & single-shot contracts must be consistent across rules, rescue, swarm, and README
+    for (const name of ["rules", "rescue", "swarm", "readme"]) {
+      const text = docs[name];
+      assert.match(text, /direct|directly/i, `${name} must allow direct eager codex_run calls`);
+      assert.match(text, /workspace-write/, `${name} must mention write tasks for direct/verbatim handling`);
+      assert.match(text, /approval_policy/, `${name} must guard against unrequested approval_policy`);
+    }
+    assert.match(docs.rules, /single-shot|without retrying/i);
+    assert.match(docs.swarm, /never let `codex-worker` auto-retry/i);
   });
 });

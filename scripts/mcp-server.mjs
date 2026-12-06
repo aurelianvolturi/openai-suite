@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { CallToolRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 
 import {
@@ -39,6 +40,7 @@ import {
   ensureApiCodexEnv,
   isApiServerDisabled,
   normalizeModel,
+  redactApiSecrets,
   resolveCodexBinary,
   resolveCodexFamilyModel,
   resolvePathFrom,
@@ -85,6 +87,7 @@ import {
   handleOpenAiResponses
 } from "./lib/openai-api.mjs";
 import { formatUsd } from "./lib/pricing.mjs";
+import { extractRequestMeta, isTelemetryDisabled, recordTelemetryEvent, redactTelemetryText } from "./lib/telemetry.mjs";
 import {
   buildReviewPrompt,
   formatStructuredReview,
@@ -110,6 +113,125 @@ const readOnlyLocal = { readOnlyHint: true, idempotentHint: true, openWorldHint:
 
 function toolError(message) {
   return { isError: true, content: [{ type: "text", text: message }] };
+}
+
+function rejectToolInput(extra, message, diagnostic = message) {
+  if (extra?.suiteTelemetry) extra.suiteTelemetry.validationError = diagnostic;
+  return toolError(message);
+}
+
+function noteToolError(extra, error_code, error) {
+  const trace = extra?.suiteTelemetry;
+  if (trace) Object.assign(trace, { error_code, error });
+}
+
+function telemetryError(message, rawParams, maxLen) {
+  if (typeof message !== "string") return undefined;
+  let text = message;
+  const pending = ["prompt", "input", "instructions", "message", "focus", "output_schema_json", "api_key"]
+    .map(key => rawParams?.[key]);
+  // Error paths can echo input (including strings inside a Responses input array).
+  while (pending.length) {
+    const value = pending.pop();
+    if (value && typeof value === "object") {
+      for (const field of Object.values(value)) pending.push(field);
+    } else if (typeof value === "string" && value) {
+      for (const literal of new Set([value, JSON.stringify(value).slice(1, -1), value.replace(/\s+/g, " ").trim()])) {
+        if (literal) text = text.replaceAll(literal, "[REDACTED]");
+      }
+    }
+  }
+  for (const key of ["OPENAI_API_KEY", "OPENAI_SUITE_API_KEY", "CODEX_API_KEY"]) {
+    text = redactApiSecrets(text, process.env[key]);
+  }
+  return redactTelemetryText(text, maxLen);
+}
+
+function journalToolResult(source, tool, raw, trace, start, result, failure, aborted) {
+  try {
+    const data = result?.structuredContent ?? {};
+    const job = trace.jobs.find(row => row.status === "timed_out") ??
+      trace.jobs.find(row => row.status === "cancelled") ??
+      trace.jobs.find(row => row.status === "failed") ?? trace.jobs[0];
+    const singleJob = trace.jobs.length === 1 ? job : undefined;
+    const replyError = result?.isError && result.content?.find(block => block.type === "text")?.text;
+    const detail = typeof replyError === "string" ? replyError.replace(/^MCP error -32602: /, "") : "";
+    if (detail === `Tool ${tool} not found` || detail === `Tool ${tool} disabled`) return;
+    const schemaReject = /^(?:Input validation error: )?Invalid arguments for tool /.test(detail);
+    const validation = trace.validationError ?? (schemaReject ? "MCP input schema rejected the arguments." : undefined);
+    const success = !result?.isError && !failure;
+    const reported = trace.status ?? job?.status ?? data.status;
+    const status = aborted ? "cancelled" : validation ? "failed" :
+      reported && (reported !== "completed" || success) ? reported : success ? "completed" : "failed";
+    const jobError = status !== "completed" && job?.job_id ? job.errors?.join(" | ") : undefined;
+    let error = validation ?? (jobError || trace.error);
+    if (!error && status !== "completed" && status !== "ok") {
+      error = job
+        ? (job.status === "completed" ? "Codex returned invalid or empty output." : "Codex exited without a structured error.")
+        : data.error?.message || replyError || failure?.message;
+    }
+    const retryCount = trace.jobs.length
+      ? trace.jobs.reduce((count, row) => count + (row.retries_429 ?? 0), 0) : trace.retries_429;
+    const params = { ...trace.requestMeta.params };
+    for (const key of ["model", "service_tier", "sandbox", "cwd"]) {
+      const effective = data[key] ?? job?.[key];
+      if (effective != null) params[key] = effective;
+    }
+    if (trace.jobs.length > 1) params.sandbox = "read-only";
+    const errorCode = trace.error_code ?? data.error?.code;
+    recordTelemetryEvent({
+      source,
+      event: validation && !aborted ? "validation_error" : "tool_call",
+      tool,
+      job_id: data.job_id ?? singleJob?.job_id ?? (raw?.job_id && isValidJobId(raw.job_id) ? raw.job_id : undefined),
+      thread_id: data.thread_id ?? singleJob?.thread_id ?? (VALID_THREAD_ID_RE.test(raw?.thread_id ?? "") ? raw.thread_id : undefined),
+      parent_thread_id: data.parent_thread_id ?? singleJob?.parent_thread_id,
+      response_id: data.response_id ?? (tool.startsWith("openai_responses") ? data.id ?? raw?.response_id : undefined),
+      explicit_keys: trace.requestMeta.explicit_keys,
+      unknown_keys_count: trace.requestMeta.unknown_keys_count,
+      params,
+      outcome: {
+        status, duration_ms: data.duration_ms ?? job?.duration_ms ?? Date.now() - start,
+        exit_code: job?.exit_code ?? trace.exit_code, retries_429: retryCount,
+        error_code: typeof errorCode === "string" && /^\d{3}$/.test(errorCode) ? Number(errorCode) : errorCode,
+        error: telemetryError(error, raw)
+      },
+      summary_hint: telemetryError(job?.stderr_tail, raw, 3000)
+    });
+  } catch { /* telemetry must not affect the MCP result */ }
+}
+
+function instrumentToolCalls(server, mode) {
+  const protocol = server.server;
+  const register = protocol.setRequestHandler;
+  // Decorate the SDK's tools/call handler at registration. Its input validation
+  // and result formatting still run on the original request.
+  protocol.setRequestHandler = function (schema, handler) {
+    if (schema !== CallToolRequestSchema) return register.call(this, schema, handler);
+    delete this.setRequestHandler;
+    return register.call(this, schema, async (request, extra) => {
+      const { name: tool, arguments: raw } = request.params;
+      if (!/^(?:codex_|openai_)/.test(tool) || isTelemetryDisabled()) return handler(request, extra);
+      const source = mode === "codex" ? "mcp_codex" : mode === "api" ? "mcp_api" :
+        tool.startsWith("codex_") ? "mcp_codex" : "mcp_api";
+      let requestMeta;
+      try { requestMeta = extractRequestMeta(tool, raw); } catch { /* best effort */ }
+      if (!requestMeta) return handler(request, extra);
+      const trace = { requestMeta, jobs: [] };
+      const start = Date.now();
+      let result;
+      let failure;
+      try {
+        result = await handler(request, { ...extra, suiteTelemetry: trace });
+        return result;
+      } catch (error) {
+        failure = error;
+        throw error;
+      } finally {
+        journalToolResult(source, tool, raw, trace, start, result, failure, extra.signal?.aborted);
+      }
+    });
+  };
 }
 
 function oneLine(value, limit = 100) {
@@ -152,26 +274,45 @@ async function launchCodex(subcommand, params, extra, reviewMeta = {}) {
   const resume = subcommand === "resume";
   const fork = subcommand === "fork";
   const review = subcommand.startsWith("review:");
+  const toolName = review ? "codex_review" : subcommand === "exec" ? "codex_run" : `codex_${subcommand}`;
+  const trace = extra?.suiteTelemetry;
+  const invalid = (message, diagnostic = message) => {
+    if (trace) trace.validationError = diagnostic;
+    return new Error(message);
+  };
   if (resume && !params.thread_id && !params.last) {
-    throw new Error("Provide thread_id or set last=true.");
+    throw invalid("Provide thread_id or set last=true.");
   }
   if (params.worktree && (params.ephemeral || params.ignore_user_config)) {
-    throw new Error("worktree cannot be combined with ephemeral or ignore_user_config.");
+    throw invalid("worktree cannot be combined with ephemeral or ignore_user_config.");
   }
 
   const cwd = path.resolve(params.cwd || ".");
-  if (!fs.statSync(cwd, { throwIfNoEntry: false })?.isDirectory()) {
+  let workingDirectory;
+  try {
+    workingDirectory = fs.statSync(cwd, { throwIfNoEntry: false });
+  } catch (error) {
+    noteToolError(extra, error.code === "ENOTDIR" ? "not_found" : "io_error", "Could not inspect the working directory.");
+    throw error;
+  }
+  if (!workingDirectory?.isDirectory()) {
+    noteToolError(extra, "not_found", "Working directory does not exist.");
     throw new Error(`Working directory does not exist: ${cwd}`);
   }
   if (params.output_schema_json !== undefined) {
     try {
       JSON.parse(params.output_schema_json);
     } catch (error) {
-      throw new Error(`Invalid output_schema_json: ${error.message}`);
+      throw invalid(`Invalid output_schema_json: ${error.message}`, "Invalid output_schema_json.");
     }
   }
 
-  const env = params.use_api_key ? await ensureApiCodexEnv(await resolveCodexBinary()) : process.env;
+  const env = params.use_api_key ? await ensureApiCodexEnv(await resolveCodexBinary()).catch(error => {
+    if (error.message.startsWith("use_api_key=true requires OPENAI_API_KEY")) {
+      noteToolError(extra, "missing_api_key", "Missing OpenAI API key.");
+    }
+    throw error;
+  }) : process.env;
   let inheritedModel;
   if ((resume || fork) && !params.model && !params.ephemeral) {
     try {
@@ -227,8 +368,9 @@ async function launchCodex(subcommand, params, extra, reviewMeta = {}) {
     timeoutSec: params.timeout_sec ?? 600,
     maxOutputChars: params.max_output_chars ?? (review ? 6000 : 3500),
     tempFilesToCleanup: tempFiles,
+    request_meta: trace?.requestMeta,
     meta: {
-      toolName: review ? "codex_review" : subcommand === "exec" ? "codex_run" : `codex_${subcommand}`,
+      toolName,
       model, effort: params.effort, service_tier: params.service_tier, sandbox, addDirs,
       approval_policy: params.approval_policy, approvals_reviewer: params.approvals_reviewer,
       search: params.search, enable_features: params.enable_features, disable_features: params.disable_features,
@@ -241,6 +383,7 @@ async function launchCodex(subcommand, params, extra, reviewMeta = {}) {
       ...reviewMeta
     }
   });
+  if (trace) trace.jobs.push(job);
 
   if (!job.output_file) {
     const output = job.final_message || job.stderr_tail || job.errors.join("\n");
@@ -273,14 +416,15 @@ async function launchResult(subcommand, params, extra) {
     content: [{ type: "text", text: text.includes(job.output_file) ? text : `${text}\nOutput: ${job.output_file}` }],
     structuredContent: {
       job_id: job.job_id, status: job.status, thread_id: job.thread_id, parent_thread_id: job.parent_thread_id,
-      model: job.model, effort: job.effort, service_tier: job.service_tier, auth_mode: job.auth_mode,
+      model: job.model, effort: job.effort, service_tier: job.service_tier, sandbox: job.sandbox, auth_mode: job.auth_mode,
       speed_tier_label: job.speed_tier_label, duration_ms: job.duration_ms,
       output_tokens_per_sec: job.output_tokens_per_sec, tokens_per_sec: job.tokens_per_sec,
       cwd: job.cwd, worktree_path: job.worktree_path, worktree_branch: job.worktree_branch,
       usage: job.usage, est_api_usd, cache_savings_usd,
       files_changed: job.files_changed.slice(0, 25), files_changed_count: job.files_changed.length,
       commands_count: job.commands_run.length, retries_429: job.retries_429,
-      output_file: job.output_file, summary: job.final_message.slice(0, Math.min(200, maxChars || 200))
+      output_file: job.output_file, jsonl_log: job.jsonl_log,
+      summary: job.final_message.slice(0, Math.min(200, maxChars || 200))
     }
   };
 }
@@ -410,14 +554,14 @@ function registerCodexTools(server, { mode = "all" } = {}) {
         params.uncommitted && "uncommitted"
       ].filter(Boolean));
       if (scopes.size > 1) {
-        return toolError(`Conflicting review scopes: ${[...scopes].join(", ")}.`);
+        return rejectToolInput(extra, `Conflicting review scopes: ${[...scopes].join(", ")}.`);
       }
       const [scope = "uncommitted"] = scopes;
       if ((scope === "base" || scope === "commit") && !params[scope]) {
-        return toolError(`Scope '${scope}' requires a ${scope} ref.`);
+        return rejectToolInput(extra, `Scope '${scope}' requires a ${scope} ref.`);
       }
       if (scope === "uncommitted" && params.uncommitted === false) {
-        return toolError("When uncommitted=false, select a base, commit, or files scope.");
+        return rejectToolInput(extra, "When uncommitted=false, select a base, commit, or files scope.");
       }
 
       const cwd = path.resolve(params.cwd ?? ".");
@@ -428,8 +572,20 @@ function registerCodexTools(server, { mode = "all" } = {}) {
         files: params.files,
         allowWholeFileFallback: Boolean(params.files?.length),
         signal: extra?.signal
+      }).catch(error => {
+        noteToolError(extra, "io_error", "Could not collect Git review context.");
+        throw error;
       });
-      if (!gitCtx.ok) return toolError(gitCtx.error);
+      if (!gitCtx.ok) {
+        if (/^Invalid (?:base|commit)\b/.test(gitCtx.error)) {
+          return rejectToolInput(extra, gitCtx.error, "Invalid Git review ref.");
+        }
+        if (/^(?:Review file paths must|File review requires)/.test(gitCtx.error)) {
+          return rejectToolInput(extra, gitCtx.error, "Invalid Git review file selection.");
+        }
+        noteToolError(extra, "io_error", "Could not collect Git review context.");
+        return toolError(gitCtx.error);
+      }
 
       const mode = params.mode ?? "standard";
       const structured = params.structured ?? true;
@@ -512,6 +668,7 @@ function registerCodexTools(server, { mode = "all" } = {}) {
             return { job: { status: "failed", model: pass.model, errors: [String(error.message ?? error)] } };
           }
         }));
+        if (extra?.suiteTelemetry) extra.suiteTelemetry.jobs = results.map(({ job }) => job);
         const durationMs = Math.max(0, Date.now() - startedAt);
         const merged = mergeTwoPassReviews({
           j1: results[0].job,
@@ -576,17 +733,21 @@ function registerCodexTools(server, { mode = "all" } = {}) {
         job_id: job.job_id,
         thread_id: job.thread_id,
         model: job.model,
+        sandbox: job.sandbox,
         output_file: job.output_file,
+        jsonl_log: job.jsonl_log,
         service_tier: job.service_tier, speed_tier_label: job.speed_tier_label, duration_ms: job.duration_ms,
         output_tokens_per_sec: job.output_tokens_per_sec, tokens_per_sec: job.tokens_per_sec,
         usage: job.usage,
         est_api_usd
       };
       const outputPath = job.output_file ? `\nFull output: ${job.output_file}` : "";
+      const threadLine = job.thread_id ? `\nCodex Thread ID: ${job.thread_id}` : "";
+      const logLine = job.jsonl_log ? `\nJSONL Log: ${job.jsonl_log}` : "";
       if (job.status !== "completed") {
         const detail = job.errors?.join(" | ") || job.stderr_tail || `Exit code ${job.exit_code ?? "unknown"}`;
         return {
-          ...toolError(`Review ${job.job_id} ${job.status}: ${clipOutputText(detail, maxOutputChars)}${outputPath}`),
+          ...toolError(`Review ${job.job_id} ${job.status}: ${clipOutputText(detail, maxOutputChars)}${threadLine}${outputPath}${logLine}`),
           structuredContent: metadata
         };
       }
@@ -633,7 +794,7 @@ function registerCodexTools(server, { mode = "all" } = {}) {
         openWorldHint: false
       }
     },
-    async ({ job_id, wait_seconds = 0, max_output_chars = 6000 } = {}) => {
+    async ({ job_id, wait_seconds = 0, max_output_chars = 6000 } = {}, extra) => {
       if (!job_id) {
         const page = await listUnifiedCodexJobs({ limit: 20, activeJobIds: new Set(activeJobs.keys()) });
         const jobs = page.jobs.map((j) => ({
@@ -659,10 +820,7 @@ function registerCodexTools(server, { mode = "all" } = {}) {
       }
 
       if (!isValidJobId(job_id) && !VALID_THREAD_ID_RE.test(job_id.replace(/^local-/, ""))) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `Invalid job_id format: ${job_id}` }]
-        };
+        return rejectToolInput(extra, `Invalid job_id format: ${job_id}`, "Invalid job_id format.");
       }
 
       if (wait_seconds > 0) {
@@ -676,10 +834,8 @@ function registerCodexTools(server, { mode = "all" } = {}) {
       const job = record ? await describeMcpJobDetail(record, new Set(activeJobs.keys())) :
         (await listLocalCodexSessions({ limit: Infinity })).find((j) => j.job_id === job_id || j.thread_id === job_id);
       if (!job) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `Job not found: ${job_id}` }]
-        };
+        noteToolError(extra, "not_found", "Job not found.");
+        return toolError(`Job not found: ${job_id}`);
       }
       const summaryJob = job.structured_review && job.status !== "completed"
         ? { ...job, final_message: "" } : job;
@@ -725,21 +881,16 @@ function registerCodexTools(server, { mode = "all" } = {}) {
         openWorldHint: false
       }
     },
-    async ({ job_id }) => {
+    async ({ job_id }, extra) => {
       if (!isValidJobId(job_id)) {
-        return {
-          isError: true,
-          content: [{ type: "text", text: `Invalid job_id format: ${job_id}` }]
-        };
+        return rejectToolInput(extra, `Invalid job_id format: ${job_id}`, "Invalid job_id format.");
       }
       const entry = activeJobs.get(job_id);
       if (!entry) {
         const existing = readJobRecord(job_id);
         if (!existing) {
-          return {
-            isError: true,
-            content: [{ type: "text", text: `Job not found: ${job_id}` }]
-          };
+          noteToolError(extra, "not_found", "Job not found.");
+          return toolError(`Job not found: ${job_id}`);
         }
         return {
           content: [
@@ -772,6 +923,7 @@ function registerCodexTools(server, { mode = "all" } = {}) {
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false }
   }, async ({ thread_id, message, resume, cwd }, extra) => {
     const result = await runCodexQueue({ thread_id, message, resume, cwd, signal: extra.signal });
+    if (extra.suiteTelemetry) extra.suiteTelemetry.exit_code = result.exitCode;
     if (!result.ok) return toolError(result.stderr.trim() || `Queue failed (exit ${result.exitCode}).`);
     return { content: [{ type: "text", text: result.stdout.trim() || `Queued for ${thread_id}.` }] };
   });
@@ -785,9 +937,15 @@ function registerCodexTools(server, { mode = "all" } = {}) {
       worktree_path: z.string().optional().describe("Required for removal.")
     },
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false }
-  }, async ({ action, cwd = process.cwd(), worktree_path }) => {
+  }, async ({ action, cwd = process.cwd(), worktree_path }, extra) => {
     if (action === "remove") {
-      const result = await removeCodexWorktree(cwd, worktree_path);
+      const result = await removeCodexWorktree(cwd, worktree_path).catch(error => {
+        if (extra.suiteTelemetry && /^(?:A worktree path is required|Choose a registered linked worktree)/.test(error.message)) {
+          extra.suiteTelemetry.validationError = error.message;
+        }
+        throw error;
+      });
+      if (extra.suiteTelemetry) extra.suiteTelemetry.exit_code = result.exitCode;
       if (!result.ok) return toolError(result.stderr.trim() || `Removal failed (exit ${result.exitCode}).`);
       return { content: [{ type: "text", text: `Removed ${worktree_path}.` }] };
     }
@@ -983,10 +1141,13 @@ export function createServer({ mode = "all" } = {}) {
   const api = mode !== "codex" && !disabled;
   if (mode !== "codex") writeApiKeyStatusReport({ disabled });
   const server = new McpServer({ name: SERVER_NAME, version: SERVER_VERSION }, {
-    capabilities: { tools: {} },
-    ...(!codex && !api ? { instructions: "OpenAI API tools are disabled by OPENAI_SUITE_DISABLE_API." } : {})
+    ...(!codex && !api ? {
+      capabilities: { tools: {} },
+      instructions: "OpenAI API tools are disabled by OPENAI_SUITE_DISABLE_API."
+    } : {})
   });
   if (codex || api) {
+    instrumentToolCalls(server, mode);
     registerUiAppResourcesAndTools(server, { mode });
     server.registerTool("app_open_local_file", {
       title: "Open Local File",

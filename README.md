@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" alt="OpenAI & Codex Suite" width="96" height="96" />
   <h1>OpenAI &amp; Codex Suite for Antigravity</h1>
   <p>Codex CLI and OpenAI Platform API tools, a low-quota worker, and an interactive dashboard.</p>
-  <img src="https://img.shields.io/badge/version-2.1.5-10A37F" alt="Version 2.1.5" />
+  <img src="https://img.shields.io/badge/version-2.1.6-10A37F" alt="Version 2.1.6" />
   <img src="https://img.shields.io/badge/node-%3E%3D20.3-2563EB" alt="Node >= 20.3" />
 </div>
 
@@ -38,13 +38,24 @@ For new coding or investigation tasks use `codex_run`; pass an explicit `cwd`, a
 
 ## Low-quota delegation and swarms
 
-To keep main-model usage small, pass the task, exact `cwd` and options to:
+Call eager `codex_run` / `codex_review` **directly** for long prompts (> ~2 KB) or write/strict-flag tasks (`sandbox: "workspace-write"` / `"danger-full-access"`, `worktree: true`, exact `service_tier` / `approval_policy`) so no arguments are lost or double-generated.
+
+For lazy tools (`openai_*`, `codex_resume`, `codex_fork`, `codex_status`, etc.) or short output-heavy runs where compressing verbose output keeps main-model context small, delegate with:
 
 ```text
-invoke_subagent(TypeName="codex-worker", Model="flash_lite")
+invoke_subagent(TypeName="codex-worker", Model="flash")
 ```
 
-Always supply `Model="flash_lite"` explicitly. The worker forwards the task to the appropriate inherited MCP server and returns a compact result. Background tools report completion; avoid redundant `codex_status` or `codex_job_status` polling. Use parallel workers or parallel direct `codex_run` calls for parallel Codex work. `/swarm` uses Antigravity workers, defaulting to the coordinator's model, and does not provide native GPT workers; do not override `/swarm` worker models unless the user asks. `workspace: "share"` shares Antigravity directory storage; Codex's `worktree: true` requests a Git worktree. `swarm add{fork}` forks Antigravity worker context, while `codex_fork` forks a Codex thread. A swarm worker without MCP can fall back to local `codex exec`; its sessions are indexed into the dashboard.
+Always supply `Model="flash"` explicitly (or `Model="flash_lite"` only for trivial short lookups), and open the worker prompt with a structured forwarding envelope:
+
+```text
+Tool: openai-suite_codex / codex_resume
+Arguments JSON: {"cwd": "/path/to/repo", "thread_id": "...", "model": "sol", "service_tier": "default", "sandbox": "workspace-write"}
+Prompt:
+<exact prompt text>
+```
+
+`codex-worker` forwards arguments verbatim in a single shot — it never invents unrequested flags (`approval_policy`, `approvals_reviewer`), never polls `manage_task` / `codex_job_status`, never retries/resumes/switches tiers on timeout or error, and sends one compact final report (status, error, `thread_id`, effective `sandbox`/`service_tier`, paths, and logs). Use parallel direct `codex_run` calls (for long/write tasks) or parallel `codex-worker` calls for parallel Codex work. `/swarm` uses Antigravity workers, defaulting to the coordinator's model, and does not provide native GPT workers; do not override `/swarm` worker models unless the user asks. `workspace: "share"` shares Antigravity directory storage; Codex's `worktree: true` requests a Git worktree. `swarm add{fork}` forks Antigravity worker context, while `codex_fork` forks a Codex thread. A swarm worker without MCP can fall back to local `codex exec`; its sessions are indexed into the dashboard.
 
 The guardrail normally asks before `service_tier: "ultrafast"`. Opt out with `OPENAI_SUITE_ALLOW_ULTRAFAST=1` or set `{"allow_ultrafast": true}` in `PLUGIN_DATA/guardrails.json`. `run_workflow` automatically denies `ask` hook decisions, so plan for that when using guarded options. Respect other approval and sandbox settings.
 
@@ -59,6 +70,8 @@ Use `openai_image_generate` and `openai_image_edit` with `gpt-image-2.6-sunburst
 ## Dashboard
 
 Open `customization://openai-suite` or `openai_suite_dashboard` to view the tabbed OpenAI & Codex Dashboard. It combines live MCP jobs with local Codex CLI jobs indexed from `~/.codex/sessions`, token counts, and an API-equivalent USD cost estimator. For subscription-backed Codex jobs, the estimator is a comparison with API pricing, not the actual ChatGPT subscription bill. The MCP App also provides a review viewer and image preview.
+
+The local diagnostics journal at `PLUGIN_DATA/events.jsonl` records redacted tool outcomes, validation errors, and guard decisions as versioned JSON lines (`v: 1`). It retains two generations (`events.jsonl` and `events.1.jsonl`) and rotates at 512 KiB by default. Set `OPENAI_SUITE_MAX_EVENTS_BYTES` to change the rotation threshold. Codex job details expose `request_meta` with safe argument names, selected controls, and prompt and file counts. Set `OPENAI_SUITE_DISABLE_TELEMETRY=1` to disable journal writes and leave `request_meta` set to `null` on new Codex jobs.
 
 ## Slash commands
 

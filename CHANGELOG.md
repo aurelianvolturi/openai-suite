@@ -2,6 +2,29 @@
 
 All notable changes to **OpenAI & Codex Suite** are documented in this file.
 
+## [2.1.6] - 2026-12-06
+
+### Reliability & Delegation Hardening
+- **Hardened `codex-worker` subagent (`agents/codex-worker.md`) and upgraded default tier to `flash`:**
+  - Enforced strict verbatim parameter forwarding with a structured `Tool: <server>/<tool>` + `Arguments JSON` (+ separate `Prompt` / `Input`) envelope and explicit verification of trailing keys (`sandbox`, `service_tier`, `timeout_sec`, `use_api_key`, `worktree`) so long prompts no longer drop trailing flags.
+  - Explicitly prohibited inventing unrequested optional parameters (`approval_policy`, `approvals_reviewer`, `service_tier`, `sandbox`, `use_api_key`, `trust`), calling `call_mcp_tool` with `ServerName: "default_api"`, or injecting `toolSummary` into `call_mcp_tool` `Arguments` (which caused `codex_resume` `z.strictObject` rejections).
+  - Enforced strict single-shot behavior: banned autonomous retries, `codex_resume`/`codex_fork`, or `service_tier` downgrades on timeout/error; banned `manage_task`/`codex_job_status` polling; restricted `send_message` to at most one compact final report (no chain-of-thought leaks or premature "started" parent wakeups).
+- **Aligned routing across `rules/AGENTS.md`, all 6 skills, and `README.md`:**
+  - Direct eager `codex_run` / `codex_review` calls are now recommended for long prompts (> ~2 KB) or write/strict-flag tasks (`sandbox: "workspace-write"` / `"danger-full-access"`, `worktree: true`, exact `service_tier` / `approval_policy`) to guarantee lossless parameters and eliminate double prompt generation.
+  - Delegated lazy tools and output-compressed runs standardize on `invoke_subagent(TypeName="codex-worker", Model="flash")` with the `Tool` + `Arguments JSON` forwarding envelope (`Model="flash_lite"` optional only for trivial short lookups).
+
+### Added — Structured Diagnostics & Telemetry Layer
+- **Private versioned diagnostics journal (`scripts/lib/telemetry.mjs` → `PLUGIN_DATA/events.jsonl`, `v: 1`):**
+  - Dependency-free pure-Node module with `0600` permissions, `O_NOFOLLOW` symlink checks, existing-directory safety verification (without `chmod`-ing shared directories), a single bounded inter-process lock (`events.write.lock`) serializing history lookup, torn-tail repair, staged two-generation rotation (`events.jsonl` → `events.1.jsonl`, 512 KiB cap, fail-closed if rotation is blocked), and partial-write rollback.
+  - Strictly privacy-preserving `extractRequestMeta()`: retains only allowlisted key names (`explicit_keys` + `unknown_keys_count`), validated enum/control values (`"<invalid>"` on bad strings), and `prompt_chars`/`files_count` — never persisting raw prompts, inputs, instructions, or secrets. Disable via `OPENAI_SUITE_DISABLE_TELEMETRY=1` (also suppresses `request_meta` on new Codex jobs).
+  - Deterministic diagnostic signals (`detectTelemetrySignals` & `summarizeTelemetryEvents`) for debugging and future automated audits: `non_interactive_approval_request`, `read_only_timeout`, `read_only_write_blocked`, `resume_tier_changed`, `retry_after_timeout_truncated`, `schema_validation_reject`, `guard_malformed_payload`, `guard_confirmation_required`, `rate_limited_429`, and `api_auth_error`.
+- **MCP & Guard instrumentation + Codex summary observability:**
+  - Persisted `request_meta` in `PLUGIN_DATA/jobs/codex-*.json` and surfaced it in `app_get_job_detail`.
+  - Instrumented all model-facing `codex_*` and `openai_*` tools (excluding `app_*` UI polling) with accurate server-mode `source` attribution (`mcp_codex` vs `mcp_api`), separated validation vs auth/not-found/I/O failures, preserved `two-pass` timeout outcomes, and applied request-aware secret/prompt redaction to all persisted diagnostics.
+  - Instrumented `hooks/pre-tool-guard.mjs` (`source: "hook_guard"`) while keeping its exact tool confirmation scope unchanged, emitting the JSON stdout decision before lazy-loading telemetry only for qualifying events.
+  - Added effective `Sandbox:` and failure `JSONL Log:` lines to `formatCodexSummary` and failed `codex_review` responses, plus `sandbox` and `jsonl_log` in `structuredContent`.
+- Expanded automated test suite from 113 to **136 passing tests**.
+
 ## [2.1.5] - 2026-12-05
 
 ### Fixed

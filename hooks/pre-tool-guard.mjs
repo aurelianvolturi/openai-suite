@@ -23,10 +23,10 @@ function allowsUltrafast(env, guardrailsConfig) {
   );
 }
 
-export function evaluateGuard(payload, options = {}) {
+function parseGuardCall(payload) {
   const toolCall = payload?.toolCall;
   const name = toolCall?.name;
-  if (typeof name !== "string") return { decision: "allow" };
+  if (typeof name !== "string") return {};
 
   let toolName = DIRECT_TOOL.exec(name)?.[1];
   let args = toolCall?.args;
@@ -38,22 +38,27 @@ export function evaluateGuard(payload, options = {}) {
     toolName = args.ToolName;
     args = args.Arguments;
   }
-  if (
-    typeof toolName !== "string" ||
-    (toolName !== "openai_responses" && toolName !== "codex-worker" && !toolName.startsWith("codex_"))
-  ) {
-    return { decision: "allow" };
-  }
-
+  if (typeof toolName !== "string" ||
+      (toolName !== "openai_responses" && toolName !== "codex-worker" && !toolName.startsWith("codex_"))) return {};
   args ??= {};
   try {
     if (typeof args === "string") args = JSON.parse(args);
   } catch {
-    return { ...MALFORMED_PAYLOAD };
+    return { toolName, malformed: true };
   }
   if (!args || typeof args !== "object" || Array.isArray(args)) {
-    return { ...MALFORMED_PAYLOAD };
+    return { toolName, malformed: true };
   }
+  return { toolName, args };
+}
+
+export function evaluateGuard(payload, options = {}) {
+  return evaluateCall(parseGuardCall(payload), options);
+}
+
+function evaluateCall({ toolName, args, malformed }, options) {
+  if (malformed) return { ...MALFORMED_PAYLOAD };
+  if (!toolName) return { decision: "allow" };
 
   const reasons = [];
   if (args.sandbox === "danger-full-access") {
@@ -91,12 +96,19 @@ export function evaluateGuard(payload, options = {}) {
   return { decision: "allow" };
 }
 
-function readGuardrailsConfig(env) {
-  const dataDir =
-    env.PLUGIN_DATA ||
+function requestsNonInteractiveApproval({ toolName, args }) {
+  return (toolName === "codex_run" || toolName === "codex_resume" || toolName === "codex_fork") &&
+    (args?.approval_policy === "on-request" || args?.approvals_reviewer === "user");
+}
+
+function guardDataDir(env) {
+  return env.PLUGIN_DATA ||
     path.join(os.homedir(), ".gemini", "antigravity", "plugin_data", "openai-suite");
+}
+
+function readGuardrailsConfig(env) {
   try {
-    return JSON.parse(fs.readFileSync(path.join(dataDir, "guardrails.json"), "utf8"));
+    return JSON.parse(fs.readFileSync(path.join(guardDataDir(env), "guardrails.json"), "utf8"));
   } catch {
     return {};
   }
@@ -106,14 +118,29 @@ const isDirectRun =
   process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 
 if (isDirectRun) {
+  const env = process.env;
+  let call;
   let decision;
   try {
     const raw = fs.readFileSync(0, "utf8");
     const payload = raw ? JSON.parse(raw) : {};
-    const env = process.env;
-    decision = evaluateGuard(payload, { env, guardrailsConfig: readGuardrailsConfig(env) });
+    call = parseGuardCall(payload);
+    decision = evaluateCall(call, { env, guardrailsConfig: readGuardrailsConfig(env) });
   } catch {
+    call = { malformed: true };
     decision = MALFORMED_PAYLOAD;
   }
   process.stdout.write(`${JSON.stringify(decision)}\n`);
+  if ((call.malformed || decision.decision !== "allow" || requestsNonInteractiveApproval(call)) &&
+      !/^(?:1|true)$/i.test((env.OPENAI_SUITE_DISABLE_TELEMETRY ?? "").trim())) {
+    try {
+      const { extractRequestMeta, recordTelemetryEvent } = await import("../scripts/lib/telemetry.mjs");
+      recordTelemetryEvent({
+        source: "hook_guard", event: "guard_decision", tool: call.toolName,
+        ...extractRequestMeta(call.toolName, call.args),
+        outcome: { status: decision.decision, error: decision.reason },
+        malformed_payload: call.malformed
+      }, { env, pluginDataDir: guardDataDir(env) });
+    } catch { /* telemetry must not affect the hook decision */ }
+  }
 }

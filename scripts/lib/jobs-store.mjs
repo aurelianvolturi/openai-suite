@@ -528,7 +528,7 @@ export function describeMcpJob(job, activeJobIds = new Set(), localSession) {
 export async function describeMcpJobDetail(job, activeJobIds) {
   const local = job.thread_id && liveStatus(job, activeJobIds) === "running"
     ? (await listLocalCodexSessions({ limit: Infinity })).find(row => row.thread_id === job.thread_id) : null;
-  return describeMcpJob(job, activeJobIds, local);
+  return { ...describeMcpJob(job, activeJobIds, local), request_meta: job.request_meta ?? null };
 }
 
 export async function listUnifiedCodexJobs({

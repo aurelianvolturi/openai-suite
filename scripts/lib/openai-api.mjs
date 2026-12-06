@@ -44,6 +44,21 @@ const FORMAT_BY_EXT = new Map([
   [".svg", "svg"]
 ]);
 
+class ApiInputError extends Error {
+  constructor(message, diagnostic = message) {
+    super(message);
+    this.diagnostic = diagnostic;
+  }
+}
+
+class ApiFileError extends Error {
+  constructor(message, action, cause) {
+    super(message, { cause });
+    this.diagnostic = `Could not ${action}.`;
+    this.errorCode = ["ENOENT", "ENOTDIR"].includes(cause.code) ? "not_found" : "io_error";
+  }
+}
+
 function retryAfterDelay(headerVal) {
   const value = String(headerVal ?? "").trim();
   if (!value) return null;
@@ -84,7 +99,8 @@ export async function fetchWithRetry(
     timeoutMs = 120000,
     maxAttempts = 3,
     retryStatuses,
-    retryOnTimeout = true
+    retryOnTimeout = true,
+    onRetry
   } = {}
 ) {
   const request = url instanceof Request ? url : null;
@@ -116,6 +132,7 @@ export async function fetchWithRetry(
         return res;
       }
       await res.body?.cancel().catch(() => {});
+      onRetry?.(res.status);
     } catch (err) {
       const isTimeout = err?.name === "TimeoutError" || timeoutSignal.aborted;
       if (!isGet || callerSignal?.aborted || (isTimeout && !retryOnTimeout) || attempt === maxAttempts) {
@@ -184,13 +201,13 @@ function fileError(action, file, err) {
     EPERM: "Check file and directory permissions.",
     EROFS: "Choose a writable output directory."
   }[err.code];
-  return new Error(`Cannot ${action} '${file}': ${err.message}${hint ? " " + hint : ""}`, { cause: err });
+  return new ApiFileError(`Cannot ${action} '${file}': ${err.message}${hint ? " " + hint : ""}`, action, err);
 }
 
 function resolveFilePath(cwd, file, label) {
-  if (typeof file !== "string" || !file.trim() || /[\\/]$/.test(file) ||
+  if (typeof file !== "string" || !file.trim() || file.includes("\0") || /[\\/]$/.test(file) ||
       [".", ".."].includes(path.basename(file))) {
-    throw new Error(`${label} requires a filename. Include the filename after the directory.`);
+    throw new ApiInputError(`${label} requires a filename. Include the filename after the directory.`);
   }
   return resolvePathFrom(cwd, file);
 }
@@ -204,7 +221,8 @@ function outputFilePath(cwd, outputPath) {
     throw fileError("inspect output path", resolved, err);
   }
   if (stat?.isDirectory()) {
-    throw new Error(`output_path '${resolved}' is a directory. Include an output filename.`);
+    throw new ApiInputError(`output_path '${resolved}' is a directory. Include an output filename.`,
+      "output_path is a directory. Include an output filename.");
   }
   return resolved;
 }
@@ -237,10 +255,12 @@ export function resolveImageFormatAndPaths(outputPath, count, explicitFormat, cw
   const inferred = FORMAT_BY_EXT.get(ext);
   const outputFormat = explicitFormat || inferred || "png";
   if (![...FORMAT_BY_EXT.values()].includes(outputFormat)) {
-    throw new Error(`Unsupported output_format '${outputFormat}'. Choose png, webp, jpeg, gif or svg.`);
+    throw new ApiInputError(`Unsupported output_format '${outputFormat}'. Choose png, webp, jpeg, gif or svg.`,
+      "Unsupported output_format.");
   }
   if ((inferred && inferred !== outputFormat) || /^\.(bmp|tiff?|ico|avif|heic|heif|jxl)$/i.test(ext)) {
-    throw new Error(`Format mismatch: output_path '${outputPath}' has extension '${ext}'. Choose an extension matching '${outputFormat}'.`);
+    throw new ApiInputError(`Format mismatch: output_path '${outputPath}' has extension '${ext}'. Choose an extension matching '${outputFormat}'.`,
+      "Format mismatch: output_path extension does not match output_format.");
   }
   const suffix = inferred ? path.extname(resolved) : `.${outputFormat === "jpeg" ? "jpg" : outputFormat}`;
   const stem = inferred ? resolved.slice(0, -suffix.length) : resolved;
@@ -307,6 +327,18 @@ function toolError(message, details = {}) {
   };
 }
 
+function inputError(ctx, message, diagnostic = message) {
+  if (ctx.trace) ctx.trace.validationError = diagnostic;
+  return toolError(message);
+}
+
+function noteFileError(trace, error) {
+  if (trace && error instanceof ApiFileError) {
+    trace.error = error.diagnostic;
+    trace.error_code = error.errorCode;
+  }
+}
+
 function toolResult(payload) {
   return {
     content: [{ type: "text", text: JSON.stringify(payload, null, 2) }],
@@ -315,13 +347,31 @@ function toolResult(payload) {
 }
 
 async function withOpenAI(extra, operation) {
+  const trace = extra?.suiteTelemetry;
   const apiKey = getOpenAiApiKey();
-  if (!apiKey) return missingApiKeyError();
+  if (!apiKey) {
+    if (trace) {
+      trace.error = "Missing OpenAI API key.";
+      trace.error_code = "missing_api_key";
+    }
+    return missingApiKeyError();
+  }
   try {
     extra?.signal?.throwIfAborted();
-    return await operation({ apiKey, baseUrl: getOpenAiBaseUrl(), signal: extra?.signal });
+    const result = await operation({ apiKey, baseUrl: getOpenAiBaseUrl(), signal: extra?.signal, trace });
+    if (trace && result.isError && !trace.error) {
+      const error = result.structuredContent?.error?.message ?? result.content?.find(block => block.type === "text")?.text;
+      if (typeof error === "string") trace.error = redactApiSecrets(error, apiKey);
+    }
+    return result;
   } catch (err) {
-    return toolError(extra?.signal?.aborted ? "OpenAI request cancelled." : redactApiSecrets(err.message, apiKey));
+    const cancelled = extra?.signal?.aborted;
+    if (trace && !cancelled) {
+      if (err instanceof ApiInputError) trace.validationError = err.diagnostic;
+      noteFileError(trace, err);
+      if (err.name === "TimeoutError") trace.status = "timed_out";
+    }
+    return toolError(cancelled ? "OpenAI request cancelled." : redactApiSecrets(err.message, apiKey));
   }
 }
 
@@ -333,9 +383,17 @@ async function apiRequest(ctx, endpoint, { method = "GET", body, signal = ctx.si
   }
   const res = await fetchWithRetry(`${ctx.baseUrl}${endpoint}`, { method, headers, body, signal }, {
     timeoutMs,
-    retryOnTimeout: method === "GET"
+    retryOnTimeout: method === "GET",
+    onRetry: ctx.trace && (status => {
+      if (status === 429) ctx.trace.retries_429 = (ctx.trace.retries_429 ?? 0) + 1;
+    })
   });
   if (!res.ok) {
+    if (ctx.trace) {
+      ctx.trace.error_code = res.status;
+      // The response body can echo request text or contain provider diagnostics.
+      ctx.trace.error = `OpenAI request failed (HTTP ${res.status}).`;
+    }
     const details = redactApiSecrets((await res.text()).slice(0, 4000), ctx.apiKey);
     throw new Error(`OpenAI ${endpoint} error (HTTP ${res.status}): ${details || res.statusText}`);
   }
@@ -573,7 +631,7 @@ export async function runOpenAIResponses(params, extra) {
   return withOpenAI(extra, async (ctx) => {
     const background = params.background ?? params.async_background;
     if (background === true && params.store === false) {
-      return toolError("background: true requires store: true; pass store: true or background: false");
+      return inputError(ctx, "background: true requires store: true; pass store: true or background: false");
     }
     const useAsyncBg = background ?? (params.store !== false && ["xhigh", "max"].includes(params.reasoning_effort));
     const onProgress = extra?.onProgress ?? params.onProgress;
@@ -601,7 +659,7 @@ export async function runOpenAIResponses(params, extra) {
           type: "json_schema", name: "structured_response", strict: true, schema: JSON.parse(params.output_schema_json)
         } };
       } catch (err) {
-        return toolError(`Invalid output_schema_json: ${err.message}`);
+        return inputError(ctx, `Invalid output_schema_json: ${err.message}`, "Invalid output_schema_json.");
       }
     }
 
@@ -636,7 +694,7 @@ export { runOpenAIResponses as handleOpenAiResponses };
 
 function responseEndpoint(id) {
   if (typeof id !== "string" || !id.trim() || id === "." || id === "..") {
-    throw new Error("Provide a valid response_id.");
+    throw new ApiInputError("Provide a valid response_id.");
   }
   return `/responses/${encodeURIComponent(id)}`;
 }
@@ -726,7 +784,7 @@ async function editForm(params, fields) {
   const form = new FormData();
   for (const [key, value] of Object.entries(fields)) form.append(key, String(value));
   if (params.input_fidelity) form.append("input_fidelity", params.input_fidelity);
-  if (!params.image_paths?.length) throw new Error("Provide at least one image in image_paths.");
+  if (!params.image_paths?.length) throw new ApiInputError("Provide at least one image in image_paths.");
   const imageField = params.image_paths.length > 1 ? "image[]" : "image";
   for (const file of params.image_paths) {
     const resolved = resolveFilePath(params.cwd, file, "image_paths");
@@ -818,13 +876,13 @@ export async function handleOpenAiAudioSpeech(params, extra) {
   return withOpenAI(extra, async (ctx) => {
     const text = params.input;
     if (typeof text !== "string" || !text.length || text.length > 4096) {
-      return toolError("Speech input must contain between 1 and 4096 characters.");
+      return inputError(ctx, "Speech input must contain between 1 and 4096 characters.");
     }
     const output = outputFilePath(params.cwd, params.output_path);
     const ext = path.extname(output).slice(1).toLowerCase();
     const responseFormat = params.response_format || ext || "mp3";
     if (!speechFormats.has(responseFormat) || (ext && ext !== responseFormat)) {
-      return toolError(`Format mismatch: use a speech output extension matching response_format (mp3, opus, aac, flac, wav or pcm).`);
+      return inputError(ctx, "Format mismatch: use a speech output extension matching response_format (mp3, opus, aac, flac, wav or pcm).");
     }
     const file = ext ? output : `${output}.${responseFormat}`;
     const model = params.model || "gpt-4o-mini-tts";
@@ -839,6 +897,7 @@ export async function handleOpenAiAudioSpeech(params, extra) {
       bytes = Buffer.from(await res.arrayBuffer());
       await writeLocalFile(file, bytes);
     } catch (err) {
+      noteFileError(ctx.trace, err);
       const cost = await recordApiUsage({ ...entry, status: "failed" });
       return toolError(err.message, cost);
     }

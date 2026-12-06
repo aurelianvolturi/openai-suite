@@ -2,9 +2,10 @@ import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import { z } from "zod";
+import { resolveEventsLogPath } from "./telemetry.mjs";
 
 export const SERVER_NAME = "openai-suite";
-export const SERVER_VERSION = "2.1.5";
+export const SERVER_VERSION = "2.1.6";
 
 export const UI_APP_URI = "ui://openai-suite/app.html";
 export const UI_MIME_TYPE = "text/html;profile=mcp-app";
@@ -22,6 +23,7 @@ export const PRICING_CONFIG_PATH = path.join(PLUGIN_DATA_DIR, "pricing.json");
 export const API_CONFIG_PATH = path.join(PLUGIN_DATA_DIR, "api-config.json");
 export const API_STATUS_PATH = path.join(PLUGIN_DATA_DIR, "api-status.json");
 export const USAGE_LEDGER_PATH = path.join(PLUGIN_DATA_DIR, "usage.jsonl");
+export const EVENTS_LOG_PATH = resolveEventsLogPath(PLUGIN_DATA_DIR);
 export const API_CODEX_HOME = path.join(PLUGIN_DATA_DIR, "codex-api-home");
 
 export const MAX_JOBS_RETAINED = Math.max(

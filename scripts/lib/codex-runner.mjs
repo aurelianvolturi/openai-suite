@@ -23,6 +23,7 @@ import {
 } from "./config.mjs";
 import { listLocalCodexSessions } from "./codex-sessions.mjs";
 import { listGitWorktrees } from "./git-context.mjs";
+import { isTelemetryDisabled } from "./telemetry.mjs";
 import {
   appendUsageRecord,
   ensureJobsDirSync,
@@ -528,6 +529,7 @@ export function formatCodexSummary(
   if (job.service_tier && job.service_tier !== "(codex config default)") {
     lines.push(`Service Tier: ${job.service_tier}`);
   }
+  if (job.sandbox) lines.push(`Sandbox: ${job.sandbox}`);
   if (job.auth_mode) lines.push(`Auth Mode: ${job.auth_mode}`);
   if (job.cwd) lines.push(`Working Dir: ${job.cwd}`);
   if (job.worktree_path) {
@@ -586,6 +588,9 @@ export function formatCodexSummary(
   }
   if (job.errors?.length) {
     lines.push(`Errors: ${job.errors.join(" | ")}`);
+  }
+  if (job.status && job.status !== "completed" && job.jsonl_log) {
+    lines.push(`JSONL Log: ${job.jsonl_log}`);
   }
 
   let body = job.final_message || "";
@@ -826,7 +831,7 @@ export async function executeCodexCommand(options) {
 }
 
 async function executePreparedCommand({
-  subcommand, args, prompt, cwd, env, timeoutSec, maxOutputChars = 6000, meta,
+  subcommand, args, prompt, cwd, env, timeoutSec, maxOutputChars = 6000, meta, request_meta,
   lastMessageFile, schemaFile = null, extra = null, onProgress
 }) {
   const codexBin = await resolveCodexBinary();
@@ -865,6 +870,7 @@ async function executePreparedCommand({
     thread_id: meta.initialThreadId || null,
     ...(resumeBaselines && meta.initialThreadId ? { usage_at_start: resumeBaselines.get(meta.initialThreadId) ?? null } : {}),
     parent_thread_id: meta.parentThreadId || null,
+    request_meta: isTelemetryDisabled() ? null : request_meta ?? null,
     worktree_path: null,
     worktree_branch: null,
     exit_code: null,
