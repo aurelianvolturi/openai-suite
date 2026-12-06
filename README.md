@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" alt="OpenAI & Codex Suite" width="96" height="96" />
   <h1>OpenAI &amp; Codex Suite for Antigravity</h1>
   <p>Codex CLI and OpenAI Platform API tools, a low-quota worker, and an interactive dashboard.</p>
-  <img src="https://img.shields.io/badge/version-2.1.6-10A37F" alt="Version 2.1.6" />
+  <img src="https://img.shields.io/badge/version-2.1.7-10A37F" alt="Version 2.1.7" />
   <img src="https://img.shields.io/badge/node-%3E%3D20.3-2563EB" alt="Node >= 20.3" />
 </div>
 
@@ -40,13 +40,15 @@ For new coding or investigation tasks use `codex_run`; pass an explicit `cwd`, a
 
 Call eager `codex_run` / `codex_review` **directly** for long prompts (> ~2 KB) or write/strict-flag tasks (`sandbox: "workspace-write"` / `"danger-full-access"`, `worktree: true`, exact `service_tier` / `approval_policy`) so no arguments are lost or double-generated.
 
-For lazy tools (`openai_*`, `codex_resume`, `codex_fork`, `codex_status`, etc.) or short output-heavy runs where compressing verbose output keeps main-model context small, delegate with:
+For lazy tools (`openai_*`, `codex_resume`, `codex_fork`, `codex_status`, etc.) or verbose/output-heavy runs where compressing verbose output keeps main-model context small, delegate with:
 
 ```text
 invoke_subagent(TypeName="codex-worker", Model="flash")
 ```
 
-Always supply `Model="flash"` explicitly (or `Model="flash_lite"` only for trivial short lookups), and open the worker prompt with a structured forwarding envelope:
+When already running as a fast Orchestrator executor (e.g., Hydrogen), call short or inline-UI lazy tools (`codex_resume`, `openai_usage`, `openai_suite_dashboard`, `openai_image_*`) directly to avoid redundant subagent overhead and preserve the inline MCP App UI, keeping `codex-worker` for verbose/output-heavy calls or parallel batches so raw output does not bloat shared planner `[plan review]` context. When planning Codex calls in Orchestrator plan mode, specify explicit `cwd`, `model`, `effort`, `service_tier`, `sandbox`, `lightweight: true` (unless Codex plugins/MCPs are needed), and `timeout_sec` so executors do not unintentionally fall back to heavy `~/.codex/config.toml` defaults.
+
+Always supply `Model="flash"` explicitly (matching `codex-worker`'s pinned `flash` tier), and open the worker prompt with a structured forwarding envelope:
 
 ```text
 Tool: openai-suite_codex / codex_resume

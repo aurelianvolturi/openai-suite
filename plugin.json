@@ -1,7 +1,7 @@
 {
   "name": "openai-suite",
   "displayName": "OpenAI & Codex Suite",
-  "version": "2.1.6",
+  "version": "2.1.7",
   "description": "Dual-engine Codex CLI (any ChatGPT subscription: Plus / Pro) and OpenAI Platform API (GPT-Image, Responses, Audio) bridge with interactive MCP App UI for Antigravity and /swarm.",
   "author": {
     "name": "aurelianvolturi",

@@ -5,7 +5,7 @@ import { z } from "zod";
 import { resolveEventsLogPath } from "./telemetry.mjs";
 
 export const SERVER_NAME = "openai-suite";
-export const SERVER_VERSION = "2.1.6";
+export const SERVER_VERSION = "2.1.7";
 
 export const UI_APP_URI = "ui://openai-suite/app.html";
 export const UI_MIME_TYPE = "text/html;profile=mcp-app";

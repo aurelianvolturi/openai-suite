@@ -2,6 +2,16 @@
 
 All notable changes to **OpenAI & Codex Suite** are documented in this file.
 
+## [2.1.7] - 2026-12-06
+
+### Improved — Orchestrator Delegation & Planner Defaults
+- **Orchestrator-aware delegation guidance across `rules/AGENTS.md`, all 6 skills (`codex-rescue`, `codex-review`, `codex-swarm`, `openai-responses`, `openai-audio`, `openai-image`), and `README.md`:**
+  - Allowed fast Orchestrator executors (e.g., Hydrogen) to call short and inline-UI lazy tools (`codex_resume`, `openai_usage`, `openai_suite_dashboard`, `openai_image_*`) directly to eliminate redundant subagent overhead and preserve inline MCP App previews, while keeping `codex-worker` (`Model="flash"`) for heavy single-model parents, parallel batches, and isolating verbose outputs from shared planner `[plan review]` context.
+- **Explicit planner-handoff defaults against heavy `~/.codex/config.toml` fallbacks:**
+  - Instructed planners (including Orchestrator plan mode) to explicitly specify `cwd`, `model`, `effort`, `service_tier`, `sandbox`, `lightweight: true` (unless Codex plugins/MCPs are needed), and `timeout_sec` so executors do not unintentionally inherit heavy `~/.codex/config.toml` defaults.
+- **Documentation & test consistency:**
+  - Removed the ineffective `Model="flash_lite"` delegation option across all plugin docs (matching `agents/codex-worker.md`'s pinned `model: flash` frontmatter) and tightened automated consistency assertions in `tests/suite.test.mjs`.
+
 ## [2.1.6] - 2026-12-06
 
 ### Reliability & Delegation Hardening

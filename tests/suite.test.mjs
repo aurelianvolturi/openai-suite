@@ -4884,6 +4884,7 @@ describe("codex-worker & delegation consistency", () => {
     assert.match(body, /NEVER send internal reasoning/i);
     assert.match(body, /Thread ID/);
     assert.match(body, /JSONL Log/);
+    assert.doesNotMatch(worker, /flash_lite/, "agents/codex-worker.md must not mention or recommend flash_lite");
   });
 
   it("keeps rules, all skills, and README aligned on flash default, direct eager calls, and Arguments JSON", async () => {
@@ -4907,8 +4908,8 @@ describe("codex-worker & delegation consistency", () => {
       );
       assert.doesNotMatch(
         text,
-        /invoke_subagent\(TypeName="codex-worker",\s*Model="flash_lite"\)/,
-        `${name} must not default codex-worker delegation to Model="flash_lite"`
+        /flash_lite/,
+        `${name} must not recommend Model="flash_lite"`
       );
       assert.match(text, /Arguments JSON/, `${name} must document the structured Arguments JSON format`);
     }
@@ -4919,6 +4920,12 @@ describe("codex-worker & delegation consistency", () => {
       assert.match(text, /direct|directly/i, `${name} must allow direct eager codex_run calls`);
       assert.match(text, /workspace-write/, `${name} must mention write tasks for direct/verbatim handling`);
       assert.match(text, /approval_policy/, `${name} must guard against unrequested approval_policy`);
+    }
+    for (const name of ["rules", "rescue", "readme"]) {
+      const text = docs[name];
+      assert.match(text, /Orchestrator/i, `${name} must document Orchestrator executor direct/delegation guidance`);
+      assert.match(text, /lightweight:\s*true/, `${name} must specify lightweight: true in explicit planning defaults`);
+      assert.match(text, /config\.toml/, `${name} must warn against unintended ~/.codex/config.toml default fallback`);
     }
     assert.match(docs.rules, /single-shot|without retrying/i);
     assert.match(docs.swarm, /never let `codex-worker` auto-retry/i);

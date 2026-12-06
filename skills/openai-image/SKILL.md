@@ -10,7 +10,7 @@ description: >-
 
 # OpenAI GPT-Image Generation & Editing
 
-Use `openai_image_generate` and `openai_image_edit` from the `openai-suite_api` MCP server to create and edit visual assets using your OpenAI Platform API credits (`OPENAI_API_KEY`). Calling them directly renders the inline Asset Preview UI (with light/dark/checkerboard backdrop toggles); if delegating via `invoke_subagent(TypeName="codex-worker", Model="flash")`, pass an explicit `Tool` + `Arguments JSON` block.
+Use `openai_image_generate` and `openai_image_edit` from the `openai-suite_api` MCP server to create and edit visual assets using your OpenAI Platform API credits (`OPENAI_API_KEY`). Calling them directly renders the inline Asset Preview UI (with light/dark/checkerboard backdrop toggles) — direct calls are preferred in Orchestrator executor mode as well to preserve the inline Asset Preview UI; if delegating via `invoke_subagent(TypeName="codex-worker", Model="flash")`, pass an explicit `Tool` + `Arguments JSON` block.
 
 ## Model Selection
 
