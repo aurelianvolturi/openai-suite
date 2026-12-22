@@ -3,6 +3,7 @@ import {
   clipOutputText,
   formatUsageLine
 } from "./codex-runner.mjs";
+import { redactApiSecrets } from "./config.mjs";
 import { saveOutputArtifact } from "./jobs-store.mjs";
 
 const VERDICT_RANK = { APPROVE: 0, NEEDS_CHANGES: 1, BLOCK: 2 };
@@ -220,12 +221,24 @@ export function deduplicateFindings(findings) {
     );
 }
 
+function sanitizeReviewDiagnostic(text) {
+  let clean = typeof text === "string" ? text : String(text ?? "");
+  for (const key of ["OPENAI_API_KEY", "OPENAI_SUITE_API_KEY", "CODEX_API_KEY"]) {
+    clean = redactApiSecrets(clean, process.env[key]);
+  }
+  clean = clean
+    .replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/gi, "[REDACTED]")
+    .replace(/\b(?:gh[pousr]_[\w-]{12,}|github_pat_[\w-]{12,}|AKIA[A-Z0-9]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+)/g, "[REDACTED]")
+    .trim();
+  return clean.length > 1000 ? `${clean.slice(0, 999)}…` : clean;
+}
+
 function readReviewPass(job, structured) {
   if (job.status !== "completed") {
     const errors = Array.isArray(job.errors) ? job.errors.join(" | ") : job.errors;
+    const rawDetail = errors || job.stderr_tail || `Pass ended with status ${job.status}.`;
     return {
-      error: errors || job.stderr_tail ||
-        `Pass ended with status ${job.status}.`
+      error: sanitizeReviewDiagnostic(rawDetail) || `Pass ended with status ${job.status}.`
     };
   }
   if (structured) {

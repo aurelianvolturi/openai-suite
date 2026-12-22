@@ -114,6 +114,7 @@ Object.assign(process.env, {
 });
 
 const {
+  EFFORT_ENUM,
   isSensitiveRelativePath,
   jobSpeedTier,
   jobThroughput,
@@ -130,13 +131,17 @@ const {
 const {
   buildConfigArgs,
   ensureApiCodexEnv,
+  getCodexModelCapabilities,
   getLocalOpenAiApiKeyInfo,
   getOpenAiApiKey,
   getOpenAiApiKeyStatus,
+  normalizeApiModel,
   parseConfiguredMcpServerNames,
+  readCodexConfigSummary,
   redactApiSecrets,
   resolvePathFrom,
-  runQuickCommand
+  runQuickCommand,
+  validateCodexModelOptions
 } = await import("../scripts/lib/config.mjs");
 const {
   buildResumeArgsForRetry,
@@ -177,11 +182,14 @@ const { buildFriendlyDoctorReport, openLocalFileInOs, sameLocalPath } = await im
 const {
   cancelOpenAIResponse,
   compactOpenAIResponse,
+  encodePcm16ToWav,
   extractResponsesOutput,
   fetchWithRetry,
+  getModelLifecycleInfo,
   getOpenAIResponse,
   handleOpenAiAudioSpeech,
   handleOpenAiAudioTranscribe,
+  handleOpenAiImageEdit,
   handleOpenAiImageGenerate,
   handleOpenAiListModels,
   resolveImageFormatAndPaths,
@@ -818,6 +826,71 @@ mcp_servers = { inline_one = { command = "a" }, "inline-two" = { command = "b" }
       absolute
     );
   });
+
+  it("supports persistent effort, priority fast_mode, independent API aliases, and cache capability validation", async () => {
+    assert.equal(EFFORT_ENUM.safeParse("persistent").success, true);
+    assert.equal(extractRequestMeta("codex_run", { effort: "persistent" }).params.effort, "persistent");
+    assert.equal(normalizeApiModel("astra"), "gpt-6.3-astra");
+
+    const prioArgs = buildConfigArgs({ model: "gpt-6.3-astra", effort: "persistent", service_tier: "priority" });
+    assert.ok(prioArgs.includes("fast_mode"));
+    assert.ok(prioArgs.includes('model_reasoning_effort="persistent"'));
+
+    const cacheHome = await makeTmpDir("models-cache-");
+    await fsp.writeFile(path.join(cacheHome, "models_cache.json"), JSON.stringify({
+      models: [
+        {
+          slug: "gpt-6.3-astra",
+          priority: 1,
+          visibility: "list",
+          supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }, { effort: "persistent" }],
+          additional_speed_tiers: ["fast"],
+          input_modalities: ["text", "image", "audio"]
+        },
+        {
+          slug: "gpt-6.2-sol",
+          priority: 3,
+          visibility: "list",
+          supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }],
+          additional_speed_tiers: ["fast", "ultrafast"]
+        }
+      ]
+    }));
+    assert.equal(validateCodexModelOptions({ model: "gpt-6.3-astra", effort: "persistent", service_tier: "fast", codexHome: cacheHome }), null);
+    assert.match(
+      validateCodexModelOptions({ model: "gpt-6.2-sol", effort: "persistent", codexHome: cacheHome }),
+      /does not support effort 'persistent'/
+    );
+    assert.match(
+      validateCodexModelOptions({ model: "gpt-6.3-astra", service_tier: "ultrafast", codexHome: cacheHome }),
+      /does not advertise service_tier 'ultrafast'/
+    );
+    assert.equal(validateCodexModelOptions({ model: "gpt-6.3-astra", service_tier: "default", codexHome: cacheHome }), null);
+
+    // Mixed cache shapes: non-array service_tiers alongside valid additional_speed_tiers and string efforts
+    const mixedHome = await makeTmpDir("models-cache-mixed-");
+    await fsp.writeFile(path.join(mixedHome, "models_cache.json"), JSON.stringify({
+      models: [
+        {
+          slug: "gpt-6.3-mixed",
+          display_name: "GPT-6.3 Mixed",
+          visibility: "list",
+          supported_reasoning_levels: ["low", { effort: "persistent" }, null],
+          additional_speed_tiers: ["fast"],
+          service_tiers: { invalid: true },
+          input_modalities: ["text", 42, "audio"]
+        }
+      ]
+    }));
+    const caps = getCodexModelCapabilities("gpt-6.3-mixed", mixedHome);
+    assert.deepEqual(caps.efforts, ["low", "persistent"]);
+    assert.deepEqual(caps.speed_tiers, ["fast"]);
+    assert.deepEqual(caps.input_modalities, ["text", "audio"]);
+    const summary = readCodexConfigSummary(mixedHome);
+    assert.equal(summary.models.length, 1);
+    assert.deepEqual(summary.models[0].efforts, ["low", "persistent"]);
+    assert.deepEqual(summary.models[0].speed_tiers, ["fast"]);
+  });
 });
 
 describe("jobs-store & usage ledger", () => {
@@ -963,6 +1036,21 @@ describe("API-equivalent pricing", () => {
     assertUsd(estimateTokenCostUsd(speech).media_usd, 0.03);
     assertUsd(estimateTokenCostUsd({ ...speech, audio_seconds: 0 }).media_usd, 0.015);
     assertUsd(estimateTokenCostUsd({ ...speech, output_tokens: 1_000 }).estimated_usd, 0.012);
+
+    const astra63 = estimateTokenCostUsd({ model: "gpt-6.3-astra", input_tokens: 100_000, output_tokens: 10_000 });
+    assert.equal(astra63.matched_model, "gpt-6.3-astra");
+    assertUsd(astra63.estimated_usd, 1.2);
+
+    const realtime = estimateTokenCostUsd({
+      model: "gpt-realtime-2.1-mini",
+      input_tokens: 1_000_000,
+      audio_input_tokens: 0,
+      output_tokens: 500_000,
+      audio_output_tokens: 400_000
+    });
+    assert.equal(realtime.matched_model, "gpt-realtime-2.1-mini");
+    // Text in: 1M * 0.6 = 0.6; Text out: 0.1M * 2.4 = 0.24; Audio out: 0.4M * 20 = 8.0 => 8.84
+    assertUsd(realtime.estimated_usd, 8.84);
   });
 
   it("merges file and environment overrides while retaining valid default rates", async (t) => {
@@ -2008,6 +2096,85 @@ describe("git-context, diff review and secret exclusion", () => {
     assert.equal(ctx.context.match(/^@@ /gm)?.length, 1);
     assert.match(ctx.context, /^-line 20\n\+KEPT_START\n\+KEPT_END\n line 21$/m);
   });
+
+  it("conservatively redacts truncated unclosed PEM private key blocks in diffs", async () => {
+    const repo = await createReviewRepo({
+      "cert.txt": [
+        "line 1",
+        "-----BEGIN PRIVATE KEY-----",
+        "UNCLOSED_SECRET_BODY_LINE_1",
+        "UNCLOSED_SECRET_BODY_LINE_2",
+        ...Array.from({ length: 12 }, (_, i) => `filler-${i}`),
+        "-----END PRIVATE KEY-----",
+        ""
+      ].join("\n")
+    });
+    await fsp.writeFile(path.join(repo, "cert.txt"), [
+      "line 1",
+      "-----BEGIN PRIVATE KEY-----",
+      "ROTATED_UNCLOSED_SECRET_BODY",
+      "UNCLOSED_SECRET_BODY_LINE_2",
+      ...Array.from({ length: 12 }, (_, i) => `filler-${i}`),
+      "-----END PRIVATE KEY-----",
+      ""
+    ].join("\n"));
+    const ctx = await collectGitReviewContext(repo);
+    assert.equal(ctx.ok, true, ctx.error);
+    assert.doesNotMatch(ctx.context, /UNCLOSED_SECRET_BODY|ROTATED_UNCLOSED_SECRET_BODY/);
+    assert.ok(ctx.redactedSecretsCount >= 1);
+  });
+
+  it("keeps PEM private-key redaction state active across separate hunks within one file", async () => {
+    const repo = await createReviewRepo({
+      "multi-hunk-cert.txt": [
+        "header",
+        "-----BEGIN PRIVATE KEY-----",
+        "HUNK1_OLD_SECRET",
+        ...Array.from({ length: 12 }, (_, i) => `unchanged-key-body-${i}`),
+        "HUNK2_OLD_SECRET",
+        "-----END PRIVATE KEY-----",
+        "footer",
+        ""
+      ].join("\n")
+    });
+    await fsp.writeFile(path.join(repo, "multi-hunk-cert.txt"), [
+      "header",
+      "-----BEGIN PRIVATE KEY-----",
+      "HUNK1_NEW_SECRET",
+      ...Array.from({ length: 12 }, (_, i) => `unchanged-key-body-${i}`),
+      "HUNK2_NEW_SECRET",
+      "-----END PRIVATE KEY-----",
+      "footer",
+      ""
+    ].join("\n"));
+    const ctx = await collectGitReviewContext(repo);
+    assert.equal(ctx.ok, true, ctx.error);
+    assert.ok((ctx.context.match(/^@@ /gm)?.length ?? 0) >= 2, "expected multiple hunks in fixture");
+    assert.doesNotMatch(ctx.context, /HUNK1_OLD_SECRET|HUNK1_NEW_SECRET|HUNK2_OLD_SECRET|HUNK2_NEW_SECRET/);
+
+    // Hunk containing only the tail of a PEM block (unmatched END without visible BEGIN)
+    const tailRepo = await createReviewRepo({
+      "tail-cert.txt": [
+        "-----BEGIN PRIVATE KEY-----",
+        ...Array.from({ length: 12 }, (_, i) => `top-secret-key-line-${i}`),
+        "TAIL_SECRET_OLD",
+        "-----END PRIVATE KEY-----",
+        "after-key",
+        ""
+      ].join("\n")
+    });
+    await fsp.writeFile(path.join(tailRepo, "tail-cert.txt"), [
+      "-----BEGIN PRIVATE KEY-----",
+      ...Array.from({ length: 12 }, (_, i) => `top-secret-key-line-${i}`),
+      "TAIL_SECRET_NEW",
+      "-----END PRIVATE KEY-----",
+      "after-key",
+      ""
+    ].join("\n"));
+    const tailCtx = await collectGitReviewContext(tailRepo);
+    assert.equal(tailCtx.ok, true, tailCtx.error);
+    assert.doesNotMatch(tailCtx.context, /TAIL_SECRET_OLD|TAIL_SECRET_NEW|top-secret-key-line-/);
+  });
 });
 
 describe("review parsing, deduplication and two-pass merge", () => {
@@ -2123,6 +2290,18 @@ describe("review parsing, deduplication and two-pass merge", () => {
     assert.deepEqual(parseStructuredReview(raw).findings, [finding]);
     assert.match(formatStructuredReview(raw), /Unused argument/);
     assert.equal(deduplicateFindings([null, finding]).length, 1);
+  });
+
+  it("redacts secrets from failed pass stderr diagnostics during two-pass merge", () => {
+    const secret = "sk-proj-ReviewStderrLeakCheck1234567890";
+    const merged = mergeTwoPassReviews({
+      j1: { status: "failed", stderr_tail: `Auth failed with ${secret} Bearer tok_xyz123` },
+      j2: { status: "failed", errors: [`Upstream echoed ${secret}`] }
+    });
+    assert.equal(merged.isError, true);
+    assert.equal(merged.text.includes(secret), false);
+    assert.equal(JSON.stringify(merged.structuredContent).includes(secret), false);
+    assert.match(merged.text, /\[REDACTED_API_KEY\]/);
   });
 });
 
@@ -2518,9 +2697,78 @@ describe("openai-api helpers", () => {
       {
         method: "POST",
         url: "https://openai-suite.test/v1/responses/compact",
-        body: { model: "gpt-6.2-astra", input: "Keep context", previous_response_id: responseId }
+        body: { model: "gpt-6.3-astra", input: "Keep context", previous_response_id: responseId }
       }
     ]);
+  });
+
+  it("redacts echoed secrets in HTTP 200 failed responses and rejects unsupported GPT-6.3 API tiers", async (t) => {
+    const secret = "sk-proj-Http200FailLeakCheck1234567890";
+    const requests = mockOpenAi(t, () => Response.json({
+      id: "resp_fail_200",
+      status: "failed",
+      error: { code: "invalid_request", message: `Key rejected: ${secret} Bearer secret_tok_999` }
+    }));
+
+    const badTier = await runOpenAIResponses({ input: "test", model: "gpt-6.3-astra", service_tier: "flex" });
+    assert.equal(badTier.isError, true);
+    assert.match(badTier.content[0].text, /does not support service_tier 'flex'/);
+    assert.equal(requests.length, 0);
+
+    const res = await runOpenAIResponses({ input: "test", stream: false, background: false });
+    assert.equal(res.isError, true);
+    assert.equal(res.content[0].text.includes(secret), false);
+    assert.equal(JSON.stringify(res.structuredContent).includes(secret), false);
+    assert.match(res.content[0].text, /\[REDACTED_API_KEY\]/);
+    assert.match(res.structuredContent.error.message, /Bearer \[REDACTED\]/);
+  });
+
+  it("rejects HTTP 200 error-only envelopes in GET/POST responses and redacts secret keys before clipping", async (t) => {
+    const keySecret = "sk-proj-EnvelopeKeyNameLeak999999";
+    const valSecret = "sk-proj-EnvelopeValueLeak888888";
+    const replies = [
+      Response.json({ error: { [keySecret]: `echo ${valSecret} ${"x".repeat(500)}` } }),
+      Response.json({
+        id: "resp_clip_fail",
+        status: "failed",
+        error: { [keySecret]: `${"a".repeat(200)} ${valSecret}` }
+      }),
+      Response.json({
+        id: "resp_completed_with_err",
+        status: "completed",
+        output_text: "ok",
+        error: { message: `leaked ${valSecret}` }
+      }),
+      Response.json({ id: "resp_cancel_err", error: { message: `leaked ${valSecret}` } }),
+      Response.json({ id: "resp_compact_err", error: { message: `leaked ${valSecret}` } })
+    ];
+    mockOpenAi(t, () => replies.shift());
+
+    const getErr = await getOpenAIResponse({ response_id: "resp_missing" });
+    assert.equal(getErr.isError, true);
+    assert.equal(getErr.content[0].text.includes(keySecret), false);
+    assert.equal(getErr.content[0].text.includes(valSecret), false);
+    assert.equal(JSON.stringify(getErr.structuredContent).includes(keySecret), false);
+    assert.equal(JSON.stringify(getErr.structuredContent).includes(valSecret), false);
+
+    const postErr = await runOpenAIResponses({ input: "test", stream: false, background: false, max_output_chars: 120 });
+    assert.equal(postErr.isError, true);
+    assert.equal(postErr.content[0].text.includes(keySecret), false);
+    assert.equal(postErr.content[0].text.includes(valSecret), false);
+    assert.equal(JSON.stringify(postErr.structuredContent).includes(keySecret), false);
+    assert.equal(JSON.stringify(postErr.structuredContent).includes(valSecret), false);
+
+    const getCompletedWithErr = await getOpenAIResponse({ response_id: "resp_completed_with_err" });
+    assert.equal(getCompletedWithErr.isError, true);
+    assert.equal(JSON.stringify(getCompletedWithErr).includes(valSecret), false);
+
+    const cancelWithErr = await cancelOpenAIResponse({ response_id: "resp_cancel_err" });
+    assert.equal(cancelWithErr.isError, true);
+    assert.equal(JSON.stringify(cancelWithErr).includes(valSecret), false);
+
+    const compactWithErr = await compactOpenAIResponse({ input: "keep" });
+    assert.equal(compactWithErr.isError, true);
+    assert.equal(JSON.stringify(compactWithErr).includes(valSecret), false);
   });
 
   it("keeps structured response JSON parseable while returning citations separately", async (t) => {
@@ -2630,37 +2878,380 @@ describe("openai-api helpers", () => {
     assert.equal(requests[0].body.n, 3);
   });
 
-  it("validates speech length and extension before charging and accepts the boundary length", async (t) => {
+  it("validates speech length, format, overwrite, Realtime WS, Chat Audio REST, and legacy TTS shutdown", async (t) => {
     const cwd = await makeTmpDir();
     t.after(() => fsp.rm(cwd, { recursive: true, force: true }));
-    const audio = Uint8Array.of(1, 2, 3);
-    const requests = mockOpenAi(t, () => new Response(audio, {
-      headers: { "content-type": "audio/wav" }
-    }));
+    const rawPcm = Buffer.from([1, 0, 2, 0, 3, 0, 4, 0]);
+    const mp3Audio = Buffer.from("ID3-mock-mp3");
+    const legacyAudio = Uint8Array.of(9, 8, 7);
+
+    const requests = mockOpenAi(t, (init) => {
+      const last = requests.at(-1);
+      if (last.url.endsWith("/realtime/client_secrets")) {
+        return Response.json({ value: "ek_synthetic_realtime_token" });
+      }
+      if (last.url.endsWith("/chat/completions")) {
+        return Response.json({
+          id: "chatcmpl_audio_1",
+          choices: [{ finish_reason: "stop", message: { audio: { data: mp3Audio.toString("base64") } } }],
+          usage: { prompt_tokens: 12, completion_tokens: 40, completion_tokens_details: { audio_tokens: 35 } }
+        });
+      }
+      return new Response(legacyAudio, { headers: { "content-type": "audio/wav" } });
+    });
+
+    const sentFrames = [];
+    class MockRealtimeWebSocket {
+      constructor(url, protocols) {
+        this.url = url;
+        this.protocols = protocols;
+        this.readyState = 0;
+        this.listeners = new Map();
+        queueMicrotask(() => {
+          this.readyState = 1;
+          this.emit("open", {});
+        });
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      emit(type, evt) {
+        for (const fn of this.listeners.get(type) || []) fn(evt);
+      }
+      send(data) {
+        const frame = JSON.parse(data);
+        sentFrames.push(frame);
+        if (frame.type === "response.create") {
+          queueMicrotask(() => {
+            this.emit("message", { data: JSON.stringify({ type: "response.output_audio.delta", delta: rawPcm.toString("base64") }) });
+            this.emit("message", {
+              data: JSON.stringify({
+                type: "response.done",
+                response: {
+                  id: "resp_rt_1",
+                  status: "completed",
+                  usage: { input_tokens: 15, output_tokens: 50, output_token_details: { audio_tokens: 45 } }
+                }
+              })
+            });
+          });
+        }
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
 
     for (const input of ["", "a".repeat(4097)]) {
-      const result = await handleOpenAiAudioSpeech({ cwd, output_path: "speech.wav", input });
+      const result = await handleOpenAiAudioSpeech({ cwd, output_path: "speech.wav", input }, { createWebSocket: MockRealtimeWebSocket });
       assert.equal(result.isError, true);
       assert.match(result.content[0].text, /between 1 and 4096 characters/);
     }
     for (const args of [
       { output_path: "speech.wav", response_format: "mp3" },
-      { output_path: "speech.txt" }
+      { output_path: "speech.txt" },
+      { output_path: "speech.aac" }
     ]) {
-      const result = await handleOpenAiAudioSpeech({ cwd, input: "test", ...args });
+      const result = await handleOpenAiAudioSpeech({ cwd, input: "test", ...args }, { createWebSocket: MockRealtimeWebSocket });
       assert.equal(result.isError, true);
-      assert.match(result.content[0].text, /Format mismatch/);
     }
     assert.equal(requests.length, 0);
     assert.deepEqual(await fsp.readdir(cwd), []);
 
-    const result = await handleOpenAiAudioSpeech({ cwd, output_path: "speech.wav", input: "a".repeat(4096) });
-    assert.equal(result.isError, undefined, result.content[0].text);
-    assert.equal(result.structuredContent.output_path, path.join(cwd, "speech.wav"));
-    assert.deepEqual(await fsp.readFile(result.structuredContent.output_path), Buffer.from(audio));
-    assert.equal(requests.length, 1);
-    assert.equal(requests[0].body.response_format, "wav");
-    assert.equal(requests[0].body.input.length, 4096);
+    // Default wav routes to gpt-realtime-2.1-mini with 44-byte WAV header + boundary length 4096
+    const rtResult = await handleOpenAiAudioSpeech(
+      { cwd, output_path: "draft.v2", input: "a".repeat(4096) },
+      { createWebSocket: MockRealtimeWebSocket }
+    );
+    assert.equal(rtResult.isError, undefined, rtResult.content[0].text);
+    assert.equal(rtResult.structuredContent.model, "gpt-realtime-2.1-mini");
+    assert.equal(rtResult.structuredContent.endpoint_used, "realtime");
+    assert.equal(rtResult.structuredContent.output_path, path.join(cwd, "draft.v2.wav"));
+    const wavBytes = await fsp.readFile(rtResult.structuredContent.output_path);
+    assert.deepEqual(wavBytes, encodePcm16ToWav(rawPcm, 24000, 1));
+    assert.equal(wavBytes.subarray(0, 4).toString("ascii"), "RIFF");
+    assert.equal(sentFrames.some((f) => f.type === "conversation.item.create" && f.item.content[0].text.length === 4096), true);
+
+    // Overwrite protection blocks replacing existing file unless overwrite: true
+    const blockedOverwrite = await handleOpenAiAudioSpeech(
+      { cwd, output_path: "draft.v2.wav", input: "second" },
+      { createWebSocket: MockRealtimeWebSocket }
+    );
+    assert.equal(blockedOverwrite.isError, true);
+    assert.match(blockedOverwrite.content[0].text, /already exists.*overwrite: true/i);
+
+    const allowedOverwrite = await handleOpenAiAudioSpeech(
+      { cwd, output_path: "draft.v2.wav", input: "second", overwrite: true },
+      { createWebSocket: MockRealtimeWebSocket }
+    );
+    assert.equal(allowedOverwrite.isError, undefined, allowedOverwrite.content[0].text);
+
+    // Default mp3 routes to gpt-audio-mini over /chat/completions
+    const mp3Result = await handleOpenAiAudioSpeech({ cwd, output_path: "clip.mp3", input: "hello mp3" });
+    assert.equal(mp3Result.isError, undefined, mp3Result.content[0].text);
+    assert.equal(mp3Result.structuredContent.model, "gpt-audio-mini");
+    assert.equal(mp3Result.structuredContent.endpoint_used, "chat_audio");
+    assert.deepEqual(await fsp.readFile(path.join(cwd, "clip.mp3")), mp3Audio);
+
+    // Legacy TTS warns before 2027-01-06 and blocks on/after 2027-01-06
+    const beforeShutdown = await handleOpenAiAudioSpeech(
+      { cwd, output_path: "legacy.wav", input: "old tts", model: "gpt-4o-mini-tts" },
+      { nowMs: Date.parse("2026-12-22T12:00:00Z") }
+    );
+    assert.equal(beforeShutdown.isError, undefined, beforeShutdown.content[0].text);
+    assert.equal(beforeShutdown.structuredContent.endpoint_used, "audio_speech");
+    assert.match(beforeShutdown.structuredContent.deprecation_warning, /2027-01-06/);
+
+    const afterShutdown = await handleOpenAiAudioSpeech(
+      { cwd, output_path: "legacy-after.wav", input: "old tts", model: "gpt-4o-mini-tts" },
+      { nowMs: Date.parse("2027-01-06T00:00:00Z") }
+    );
+    assert.equal(afterShutdown.isError, true);
+    assert.match(afterShutdown.content[0].text, /shut down on 2027-01-06/i);
+  });
+
+  it("handles Node without WebSocket, malformed Realtime/Chat Audio payloads, and atomic file permissions/symlinks", async (t) => {
+    const cwd = await makeTmpDir("speech-hardening-");
+    t.after(() => fsp.rm(cwd, { recursive: true, force: true }));
+
+    // 1. Node 20 fallback (no global WebSocket): implicit wav routes to gpt-audio-mini; explicit realtime errors cleanly
+    const prevWs = globalThis.WebSocket;
+    globalThis.WebSocket = undefined;
+    t.after(() => { globalThis.WebSocket = prevWs; });
+
+    const validWav = encodePcm16ToWav(Buffer.from([1, 0, 2, 0]));
+    let chatReply = () => Response.json({
+      id: "chatcmpl_fallback",
+      choices: [{ finish_reason: "stop", message: { audio: { data: validWav.toString("base64") } } }],
+      usage: { prompt_tokens: 5, completion_tokens: 10 }
+    });
+    mockOpenAi(t, () => {
+      if (globalThis.__mockRealtimeSecret) {
+        globalThis.__mockRealtimeSecret = false;
+        return Response.json({ value: "ek_secret_token_never_leak_12345" });
+      }
+      return chatReply();
+    });
+
+    // Stem sibling directory must not block writing draft.v2.wav
+    await fsp.mkdir(path.join(cwd, "stem-dir"));
+    const stemWav = await handleOpenAiAudioSpeech({ cwd, output_path: "stem-dir", input: "hello" });
+    assert.equal(stemWav.isError, undefined, stemWav.content[0]?.text);
+    assert.equal(stemWav.structuredContent.output_path, path.join(cwd, "stem-dir.wav"));
+
+    const node20Wav = await handleOpenAiAudioSpeech({ cwd, output_path: "node20.wav", input: "hello" });
+    assert.equal(node20Wav.isError, undefined, node20Wav.content[0]?.text);
+    assert.equal(node20Wav.structuredContent.model, "gpt-audio-mini");
+    assert.equal(node20Wav.structuredContent.endpoint_used, "chat_audio");
+
+    // Multi-megabyte valid base64 audio (6 MiB decoded / 8 MiB base64) must not overflow V8 regex stack
+    const largePayload = Buffer.alloc(6 * 1024 * 1024, 0x2a);
+    chatReply = () => Response.json({
+      id: "chatcmpl_large",
+      choices: [{ finish_reason: "stop", message: { audio: { data: largePayload.toString("base64") } } }]
+    });
+    const largeMp3 = await handleOpenAiAudioSpeech({ cwd, output_path: "large.mp3", input: "big" });
+    assert.equal(largeMp3.isError, undefined, largeMp3.content[0]?.text);
+    assert.equal(largeMp3.structuredContent.bytes, largePayload.length);
+
+    const explicitRtNoWs = await handleOpenAiAudioSpeech({
+      cwd, output_path: "rt-fail.wav", input: "hello", model: "gpt-realtime-2.1-mini"
+    });
+    assert.equal(explicitRtNoWs.isError, true);
+    assert.match(explicitRtNoWs.content[0].text, /WebSocket support.*gpt-audio-mini/i);
+
+    // 2. Chat Audio rejects truncated/missing finish_reason, odd PCM16, bad WAV, and malformed base64
+    const protectedFile = path.join(cwd, "keep.mp3");
+    await fsp.writeFile(protectedFile, Buffer.from("ORIGINAL"), { mode: 0o640 });
+    for (const [label, outPath, replyFn, pattern] of [
+      ["length finish", "keep.mp3", () => Response.json({
+        id: "chatcmpl_len",
+        choices: [{ finish_reason: "length", message: { audio: { data: Buffer.from("PARTIAL").toString("base64") } } }]
+      }), /finish_reason='length'/],
+      ["missing finish", "keep.mp3", () => Response.json({
+        id: "chatcmpl_nofinish",
+        choices: [{ message: { audio: { data: Buffer.from("PARTIAL").toString("base64") } } }]
+      }), /finish_reason='missing'/],
+      ["bad b64", "keep.mp3", () => Response.json({
+        id: "chatcmpl_b64",
+        choices: [{ finish_reason: "stop", message: { audio: { data: "%%%not-base64%%%" } } }]
+      }), /malformed base64/i],
+      ["odd pcm16", "odd.pcm", () => Response.json({
+        id: "chatcmpl_oddpcm",
+        choices: [{ finish_reason: "stop", message: { audio: { data: Buffer.from([1]).toString("base64") } } }]
+      }), /truncated PCM16/i],
+      ["bad wav", "bad.wav", () => Response.json({
+        id: "chatcmpl_badwav",
+        choices: [{ finish_reason: "stop", message: { audio: { data: Buffer.from("NOT-A-WAV").toString("base64") } } }]
+      }), /invalid WAV/i]
+    ]) {
+      chatReply = replyFn;
+      const bad = await handleOpenAiAudioSpeech({ cwd, output_path: outPath, input: "hi", overwrite: true });
+      assert.equal(bad.isError, true, label);
+      assert.match(bad.content[0].text, pattern, label);
+    }
+    assert.equal((await fsp.readFile(protectedFile)).toString(), "ORIGINAL");
+
+    // 3. Overwrite preserves POSIX file mode and rejects symlink destination
+    chatReply = () => Response.json({
+      id: "chatcmpl_ok",
+      choices: [{ finish_reason: "stop", message: { audio: { data: Buffer.from("UPDATED").toString("base64") } } }]
+    });
+    const okOverwrite = await handleOpenAiAudioSpeech({ cwd, output_path: "keep.mp3", input: "hi", overwrite: true });
+    assert.equal(okOverwrite.isError, undefined, okOverwrite.content[0]?.text);
+    assert.equal((await fsp.readFile(protectedFile)).toString(), "UPDATED");
+    if (process.platform !== "win32") {
+      assert.equal((await fsp.stat(protectedFile)).mode & 0o777, 0o640);
+      assert.equal((await fsp.stat(path.join(cwd, "node20.wav"))).mode & 0o777, 0o600);
+      const linkPath = path.join(cwd, "link.mp3");
+      await fsp.symlink(protectedFile, linkPath);
+      const symlinkBlocked = await handleOpenAiAudioSpeech({ cwd, output_path: "link.mp3", input: "hi", overwrite: true });
+      assert.equal(symlinkBlocked.isError, true);
+      assert.match(symlinkBlocked.content[0].text, /symlink/i);
+    }
+
+    // 4. Realtime rejects malformed JSON null frame, empty audio delta, missing status, and odd-byte PCM16, and detaches listeners
+    for (const [label, emitFrames, expectedErr] of [
+      ["null frame", (ws) => ws.emit("message", { data: "null" }), /invalid WebSocket frame/i],
+      ["empty delta", (ws) => {
+        ws.emit("message", { data: JSON.stringify({ type: "response.output_audio.delta", delta: "" }) });
+      }, /empty audio data/i],
+      ["missing done status", (ws) => {
+        ws.emit("message", { data: JSON.stringify({ type: "response.output_audio.delta", delta: Buffer.from([1, 0]).toString("base64") }) });
+        ws.emit("message", { data: JSON.stringify({ type: "response.done", response: { id: "rt_nostatus" } }) });
+      }, /missing status/i],
+      ["odd PCM16", (ws) => {
+        ws.emit("message", { data: JSON.stringify({ type: "response.output_audio.delta", delta: Buffer.from([1, 2, 3]).toString("base64") }) });
+        ws.emit("message", { data: JSON.stringify({ type: "response.done", response: { id: "rt_odd", status: "completed" } }) });
+      }, /truncated PCM16 audio/i]
+    ]) {
+      let removedCount = 0;
+      let closedCount = 0;
+      class BadFrameWs {
+        constructor() {
+          this.readyState = 1;
+          this.listeners = new Map();
+          queueMicrotask(() => this.emit("open", {}));
+        }
+        addEventListener(type, fn) {
+          if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+          this.listeners.get(type).add(fn);
+        }
+        removeEventListener(type, fn) {
+          if (this.listeners.get(type)?.delete(fn)) removedCount++;
+        }
+        emit(type, evt) {
+          for (const fn of [...(this.listeners.get(type) || [])]) fn(evt);
+        }
+        send(raw) {
+          if (JSON.parse(raw).type === "response.create") queueMicrotask(() => emitFrames(this));
+        }
+        close() {
+          closedCount++;
+          this.readyState = 3;
+        }
+      }
+      globalThis.__mockRealtimeSecret = true;
+      const res = await handleOpenAiAudioSpeech(
+        { cwd, output_path: `bad-${label.replace(/\s+/g, "-")}.wav`, input: "hi", model: "gpt-realtime-2.1-mini" },
+        { createWebSocket: BadFrameWs }
+      );
+      assert.equal(res.isError, true, label);
+      assert.match(res.content[0].text, expectedErr, label);
+      assert.equal(closedCount, 1, label);
+      assert.ok(removedCount >= 4, `${label} should detach all listeners`);
+    }
+    assert.throws(() => encodePcm16ToWav(Buffer.from([1, 2, 3])), /Incomplete PCM16/);
+  });
+
+  it("validates gpt-transcribe languages/formats, image options, overwrite safety, and model lifecycle snapshots", async (t) => {
+    const cwd = await makeTmpDir();
+    t.after(() => fsp.rm(cwd, { recursive: true, force: true }));
+    const audioFile = path.join(cwd, "clip.mp3");
+    const imgFile = path.join(cwd, "src.png");
+    const maskFile = path.join(cwd, "mask.png");
+    await Promise.all([
+      fsp.writeFile(audioFile, Buffer.from("ID3")),
+      fsp.writeFile(imgFile, Buffer.from([137, 80, 78, 71])),
+      fsp.writeFile(maskFile, Buffer.from([137, 80, 78, 71]))
+    ]);
+
+    const capturedForms = [];
+    const requests = mockOpenAi(t, (init) => {
+      if (init.body instanceof FormData) capturedForms.push(init.body);
+      const last = requests.at(-1);
+      if (last.url.endsWith("/models")) {
+        return Response.json({
+          data: [
+            { id: "gpt-4o-mini-tts-2025-12-15" },
+            { id: "gpt-image-2-2026-04-21" },
+            { id: "gpt-4o-mini-transcribe-2025-12-15" },
+            { id: "gpt-6.3-astra" }
+          ]
+        });
+      }
+      if (last.url.endsWith("/audio/transcriptions")) {
+        return Response.json({ text: "hello", languages: [{ code: "en" }] });
+      }
+      return Response.json({ data: [{ b64_json: Buffer.from("img").toString("base64") }] });
+    });
+
+    // Transcribe contract checks
+    const badFmt = await handleOpenAiAudioTranscribe({ cwd, audio_path: "clip.mp3", response_format: "verbose_json" });
+    assert.equal(badFmt.isError, true);
+    assert.match(badFmt.content[0].text, /does not support response_format 'verbose_json'/);
+
+    const bothLangs = await handleOpenAiAudioTranscribe({ cwd, audio_path: "clip.mp3", language: "en", languages: ["en"] });
+    assert.equal(bothLangs.isError, true);
+
+    for (const invalidLang of ["not a code 123", "eng", "en-US"]) {
+      const badLang = await handleOpenAiAudioTranscribe({ cwd, audio_path: "clip.mp3", language: invalidLang });
+      assert.equal(badLang.isError, true, invalidLang);
+      assert.match(badLang.content[0].text, /ISO 639-1/i, invalidLang);
+    }
+
+    const okTranscribe = await handleOpenAiAudioTranscribe({ cwd, audio_path: "clip.mp3", language: "EN" });
+    assert.equal(okTranscribe.isError, undefined, okTranscribe.content[0].text);
+    assert.equal(capturedForms[0].get("language"), null);
+    assert.equal(capturedForms[0].get("languages"), JSON.stringify(["en"]));
+
+    // Image option validation + overwrite protection + GPT Image 2+ input_fidelity omission
+    const retiredImg = await handleOpenAiImageGenerate({ cwd, output_path: "ret.png", prompt: "x", model: "gpt-image-1" });
+    assert.equal(retiredImg.isError, true);
+    assert.match(retiredImg.content[0].text, /retired on 2026-10-23/i);
+
+    const gifMask = await handleOpenAiImageEdit({ cwd, image_paths: ["src.png"], mask_path: "mask.png", output_path: "out.gif", prompt: "x" });
+    assert.equal(gifMask.isError, true);
+    assert.match(gifMask.content[0].text, /GIF image edits do not support mask_path/i);
+
+    const jpegTrans = await handleOpenAiImageGenerate({ cwd, output_path: "out.jpg", prompt: "x", background: "transparent" });
+    assert.equal(jpegTrans.isError, true);
+
+    const svgMulti = await handleOpenAiImageGenerate({ cwd, output_path: "out.svg", prompt: "x", n: 2 });
+    assert.equal(svgMulti.isError, true);
+
+    const editRes = await handleOpenAiImageEdit({
+      cwd, image_paths: ["src.png"], output_path: "edited.png", prompt: "brighten", input_fidelity: "high"
+    });
+    assert.equal(editRes.isError, false, editRes.content[0].text);
+    assert.equal(capturedForms.at(-1).get("input_fidelity"), null);
+    assert.match(editRes.structuredContent.warnings[0], /Omitted input_fidelity/);
+
+    // Overwrite refusal on existing edited.png
+    const blockedImg = await handleOpenAiImageGenerate({ cwd, output_path: "edited.png", prompt: "replace" });
+    assert.equal(blockedImg.isError, true);
+    assert.match(blockedImg.content[0].text, /already exists.*overwrite: true/i);
+
+    // Model lifecycle prefix matching for dated snapshots
+    const listed = await handleOpenAiListModels({});
+    assert.equal(listed.isError, undefined);
+    const byId = Object.fromEntries(listed.structuredContent.model_details.map((d) => [d.id, d]));
+    assert.equal(byId["gpt-4o-mini-tts-2025-12-15"].shutdown_date, "2027-01-06");
+    assert.equal(byId["gpt-image-2-2026-04-21"].shutdown_date, "2027-02-10");
+    assert.equal(byId["gpt-4o-mini-transcribe-2025-12-15"].shutdown_date, "2027-02-26");
+    assert.equal(byId["gpt-6.3-astra"].shutdown_date, undefined);
+    assert.equal(getModelLifecycleInfo("gpt-image-2.6-sunburst"), null);
   });
 });
 

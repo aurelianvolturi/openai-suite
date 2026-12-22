@@ -19,7 +19,7 @@ const { O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_NOFOLLOW = 0, O_NONBLOCK 
 const CONTROL_ENUMS = {
   sandbox: ["read-only", "workspace-write", "danger-full-access"],
   service_tier: ["auto", "default", "priority", "fast", "ultrafast", "flex"],
-  effort: ["low", "medium", "high", "xhigh", "max", "ultra"],
+  effort: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
   reasoning_effort: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
   approval_policy: ["on-request", "never"],
   approvals_reviewer: ["user", "auto_review", "guardian_subagent"],
@@ -40,7 +40,7 @@ const NUMBER_CONTROLS = ["timeout_sec", "max_output_chars", "max_output_tokens",
 const BOOLEAN_CONTROLS = [
   "lightweight", "ignore_user_config", "ephemeral", "worktree", "use_api_key", "trust", "search",
   "structured", "store", "stream", "background", "async_background", "diagnose", "last", "all",
-  "resume", "include_jobs", "include_local_sessions"
+  "resume", "include_jobs", "include_local_sessions", "overwrite"
 ];
 const FILE_KEYS = ["files", "image_paths", "file_paths", "add_dirs"];
 const KNOWN_REQUEST_KEYS = new Set([
@@ -49,7 +49,7 @@ const KNOWN_REQUEST_KEYS = new Set([
   "output_path", "mask_path", "audio_path", "worktree_path", "images", "profile",
   "base", "commit", "uncommitted", "skip_git_repo_check", "enable_features", "disable_features",
   "web_search", "code_interpreter", "moderation", "output_compression", "n", "return_preview",
-  "wait_seconds", "filter", "toolSummary",
+  "wait_seconds", "filter", "toolSummary", "languages",
   ...Object.keys(CONTROL_ENUMS), ...STRING_CONTROLS, ...NUMBER_CONTROLS, ...BOOLEAN_CONTROLS, ...FILE_KEYS
 ]);
 const APPROVAL_TOOLS = new Set(["codex_run", "codex_resume", "codex_fork"]);

@@ -2,6 +2,23 @@
 
 All notable changes to **OpenAI & Codex Suite** are documented in this file.
 
+## [2.1.8] - 2026-12-22
+
+### Added & Fixed — Emergency API Compatibility & Security Hardening
+- **Migrated `openai_audio_speech` ahead of the 2027-01-06 legacy TTS shutdown (`gpt-4o-mini-tts*`, `tts-1*`):**
+  - Added a zero-dependency Realtime API WebSocket adapter (`gpt-realtime-2.1-mini` via `/realtime/client_secrets` + native `WebSocket` + pure-JS 24 kHz PCM16 → WAV encoder) as the default for `wav`/`pcm` speech output, plus an HTTP `/chat/completions` audio adapter (`gpt-audio-mini` / `gpt-audio-1.5`) as the default for `mp3`/`opus`/`flac`.
+  - Preserved legacy `/audio/speech` only when explicitly requested before `2027-01-06` (with a `deprecation_warning`), rejecting retired TTS models cleanly after shutdown, and fixed dot-in-stem output filenames (e.g. `draft.v2`).
+- **Fixed `gpt-transcribe` multipart contract & expanded model lifecycle registry:**
+  - Added `languages` array support in `openai_audio_transcribe`, translated singular `language` → `languages` on `gpt-transcribe`, rejected unsupported `verbose_json`/`diarized_json` on `gpt-transcribe` and `prompt` on `gpt-4o-transcribe-diarize`.
+  - Upgraded `getModelLifecycleInfo()` to prefix-match dated TTS/transcription/image snapshots (`gpt-image-1`, `gpt-image-1.5`, `gpt-image-2`, `gpt-4o-mini-tts*`, `tts-1*`, `whisper-1`, `gpt-4o-transcribe*`), blocked retired models preflight, validated incompatible image option combinations (GIF masks, JPEG transparency, SVG `n > 1`, non-JPEG/WEBP compression), and omitted legacy `input_fidelity` on GPT Image 2+ edits.
+- **GPT-6.3 Astra & Codex CLI 0.179.0 capability alignment:**
+  - Added `"persistent"` to `EFFORT_ENUM` and telemetry `CONTROL_ENUMS.effort`, updated fallback `"astra"` alias to `gpt-6.3-astra`, and added `models_cache.json`-backed preflight validation for unsupported model `effort` and `service_tier` combinations.
+  - Added independent Platform API model resolution (`normalizeApiModel` + `OPENAI_SUITE_DEFAULT_API_MODEL`, defaulting to `gpt-6.3-astra`), blocked unsupported Platform API `flex`/`ultrafast` tiers on `gpt-6.3-astra`, enabled `fast_mode` for `"priority"` alongside `"fast"`, and fixed the `openai_responses_compact` usage tool-name typo.
+- **Security & redaction hardening:**
+  - Recursively redacted API secrets in HTTP 200 failed/incomplete `openai_responses` / `openai_responses_get` payloads (both text and `structuredContent`).
+  - Conservatively redacted truncated/unclosed PEM private-key blocks at diff/hunk boundaries in `git-context.mjs`, and sanitized `stderr_tail`/`errors` in `review.mjs`.
+  - Added symlink/TOCTOU-safe atomic file writes with default overwrite protection (`overwrite: false`; opt-in via `overwrite: true`) across `openai_image_generate`, `openai_image_edit`, and `openai_audio_speech`.
+
 ## [2.1.7] - 2026-12-06
 
 ### Improved — Orchestrator Delegation & Planner Defaults

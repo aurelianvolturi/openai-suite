@@ -6,7 +6,7 @@ function tokens(input_per_1m, cached_input_per_1m, cache_write_per_1m, output_pe
   return { input_per_1m, cached_input_per_1m, cache_write_per_1m, output_per_1m };
 }
 
-// USD at Standard, short-context rates with 30-minute cache writes, 2026-12-04.
+// USD at Standard, short-context rates with 30-minute cache writes, updated 2026-12-22.
 // https://developers.openai.com/api/docs/pricing
 // Images use text prompt rates and image output rates. When output tokens are
 // absent, use the guide's 1024x1024 estimates, assuming medium for auto.
@@ -17,6 +17,7 @@ const image26 = {
 };
 
 export const DEFAULT_MODEL_PRICING = Object.freeze({
+  "gpt-6.3-astra": tokens(8, 0.4, 10, 40),
   "gpt-6.2-astra": tokens(8, 0.4, 10, 40),
   "gpt-6.2-sol": tokens(2, 0.1, 2.5, 10),
   "gpt-6.1-terra": tokens(1, 0.05, 1.25, 5),
@@ -32,9 +33,30 @@ export const DEFAULT_MODEL_PRICING = Object.freeze({
   "o4-mini": tokens(1.1, 0.275, 0, 4.4),
   "gpt-image-2.6-sunburst": image26,
   "gpt-image-2.6-flare": image26,
+  "gpt-image-2.5-sunburst": image26,
+  "gpt-image-2.5-flare": image26,
+  "gpt-image-2": image26,
   "gpt-image-1": {
     ...tokens(5, 1.25, 0, 40),
     image_per_unit: { auto: 0.042, low: 0.011, medium: 0.042, high: 0.167 }
+  },
+  "gpt-realtime-2.1-mini": {
+    ...tokens(0.6, 0.06, 0, 2.4),
+    audio_input_per_1m: 10,
+    cached_audio_input_per_1m: 0.3,
+    audio_output_per_1m: 20
+  },
+  "gpt-audio-mini": {
+    ...tokens(0.6, 0.06, 0, 2.4),
+    audio_input_per_1m: 10,
+    cached_audio_input_per_1m: 0.3,
+    audio_output_per_1m: 20
+  },
+  "gpt-audio-1.5": {
+    ...tokens(2.5, 0.25, 0, 10),
+    audio_input_per_1m: 40,
+    cached_audio_input_per_1m: 2.5,
+    audio_output_per_1m: 80
   },
   "gpt-transcribe": { audio_per_min: 0.0045 },
   "gpt-4o-transcribe": { ...tokens(2.5, 2.5, 0, 10), audio_per_min: 0.006 },
@@ -50,7 +72,11 @@ for (const price of Object.values(DEFAULT_MODEL_PRICING)) {
   Object.freeze(price);
 }
 
-const numericRates = ["input_per_1m", "cached_input_per_1m", "cache_write_per_1m", "output_per_1m", "audio_per_min", "tts_per_1m_chars"];
+const numericRates = [
+  "input_per_1m", "cached_input_per_1m", "cache_write_per_1m", "output_per_1m",
+  "audio_input_per_1m", "cached_audio_input_per_1m", "audio_output_per_1m",
+  "audio_per_min", "tts_per_1m_chars"
+];
 let cached;
 
 function isMap(value) {
@@ -145,18 +171,29 @@ export function estimateTokenCostUsd(params = {}) {
   const writes = number(p.cache_write_input_tokens) ?? 0;
   // Reasoning is included in output_tokens. Use it as a lower bound for partial telemetry.
   const output = Math.max(number(p.output_tokens) ?? 0, number(p.reasoning_output_tokens) ?? 0);
-  const uncached = Math.max(0, input - cachedInput);
+  const audioInput = Math.min(input, number(p.audio_input_tokens) ?? 0);
+  const cachedAudioInput = Math.min(audioInput, cachedInput, number(p.cached_audio_input_tokens) ?? 0);
+  const uncachedAudioInput = Math.max(0, audioInput - cachedAudioInput);
+  const textInput = Math.max(0, input - audioInput);
+  const cachedTextInput = Math.max(0, cachedInput - cachedAudioInput);
+  const uncachedTextInput = Math.max(0, textInput - cachedTextInput);
   const inputRate = rate.input_per_1m ?? 0;
   const cachedRate = rate.cached_input_per_1m ?? inputRate;
+  const audioInputRate = rate.audio_input_per_1m ?? inputRate;
+  const cachedAudioInputRate = rate.cached_audio_input_per_1m ?? cachedRate;
   // Cache writes are part of input_tokens, too. Charge a separately priced
   // write once at its full write rate. Older models bill all misses as input.
   // https://developers.openai.com/api/docs/guides/prompt-caching
-  const ordinaryInput = rate.cache_write_per_1m ? Math.max(0, uncached - writes) : uncached;
-  const uncached_input_usd = ordinaryInput / 1e6 * inputRate;
-  const cached_input_usd = cachedInput / 1e6 * cachedRate;
+  const ordinaryTextInput = rate.cache_write_per_1m ? Math.max(0, uncachedTextInput - writes) : uncachedTextInput;
+  const uncached_input_usd = ordinaryTextInput / 1e6 * inputRate + uncachedAudioInput / 1e6 * audioInputRate;
+  const cached_input_usd = cachedTextInput / 1e6 * cachedRate + cachedAudioInput / 1e6 * cachedAudioInputRate;
   const cache_write_usd = writes / 1e6 * (rate.cache_write_per_1m ?? 0);
-  const output_usd = output / 1e6 * (rate.output_per_1m ?? 0);
-  const cache_savings_usd = cachedInput / 1e6 * Math.max(0, inputRate - cachedRate);
+  const audioOutput = rate.audio_output_per_1m != null ? Math.min(output, number(p.audio_output_tokens) ?? 0) : 0;
+  const textOutput = Math.max(0, output - audioOutput);
+  const output_usd = textOutput / 1e6 * (rate.output_per_1m ?? 0) + audioOutput / 1e6 * (rate.audio_output_per_1m ?? 0);
+  const cache_savings_usd =
+    cachedTextInput / 1e6 * Math.max(0, inputRate - cachedRate) +
+    cachedAudioInput / 1e6 * Math.max(0, audioInputRate - cachedAudioInputRate);
 
   // Unit estimates fill gaps in token telemetry. The same image or audio
   // output must only be charged once when the caller provides both measures.

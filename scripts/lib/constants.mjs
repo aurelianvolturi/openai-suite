@@ -5,7 +5,7 @@ import { z } from "zod";
 import { resolveEventsLogPath } from "./telemetry.mjs";
 
 export const SERVER_NAME = "openai-suite";
-export const SERVER_VERSION = "2.1.7";
+export const SERVER_VERSION = "2.1.8";
 
 export const UI_APP_URI = "ui://openai-suite/app.html";
 export const UI_MIME_TYPE = "text/html;profile=mcp-app";
@@ -39,7 +39,16 @@ export const MAX_TIMEOUT_SEC = 1800;
 export const CODEX_FAMILIES = new Set(["sol", "astra", "terra", "luna"]);
 export const MODEL_ALIASES = new Map([
   ["sol", "gpt-6.2-sol"],
-  ["astra", "gpt-6.2-astra"],
+  ["astra", "gpt-6.3-astra"],
+  ["terra", "gpt-6.1-terra"],
+  ["luna", "gpt-6-luna"],
+  ["sunburst", "gpt-image-2.6-sunburst"],
+  ["flare", "gpt-image-2.6-flare"]
+]);
+
+export const API_MODEL_ALIASES = new Map([
+  ["sol", "gpt-6.2-sol"],
+  ["astra", "gpt-6.3-astra"],
   ["terra", "gpt-6.1-terra"],
   ["luna", "gpt-6-luna"],
   ["sunburst", "gpt-image-2.6-sunburst"],
@@ -52,7 +61,8 @@ export const EFFORT_ENUM = z.enum([
   "high",
   "xhigh",
   "max",
-  "ultra"
+  "ultra",
+  "persistent"
 ]);
 
 export const API_EFFORT_ENUM = z.enum([
@@ -72,6 +82,8 @@ export const CODEX_TIER_ENUM = z.enum([
   "ultrafast",
   "flex"
 ]);
+
+export const ISO_639_1_RE = /^[a-z]{2}$/i;
 
 export function normalizeSpeedTier(rawTier) {
   const tier = typeof rawTier === "string" ? rawTier.trim().toLowerCase() : "";
@@ -125,7 +137,7 @@ export const SANDBOX_ENUM = z.enum([
   "danger-full-access"
 ]);
 
-// codex-cli 0.174.0 accepts these string policies through --ask-for-approval.
+// codex-cli 0.174.0+ (verified through 0.179.0) accepts these string policies through --ask-for-approval.
 export const APPROVAL_POLICY_ENUM = z.enum(["on-request", "never"]);
 export const APPROVALS_REVIEWER_ENUM = z.enum(["user", "auto_review", "guardian_subagent"]);
 

@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" alt="OpenAI & Codex Suite" width="96" height="96" />
   <h1>OpenAI &amp; Codex Suite for Antigravity</h1>
   <p>Codex CLI and OpenAI Platform API tools, a low-quota worker, and an interactive dashboard.</p>
-  <img src="https://img.shields.io/badge/version-2.1.7-10A37F" alt="Version 2.1.7" />
+  <img src="https://img.shields.io/badge/version-2.1.8-10A37F" alt="Version 2.1.8" />
   <img src="https://img.shields.io/badge/node-%3E%3D20.3-2563EB" alt="Node >= 20.3" />
 </div>
 
@@ -67,7 +67,7 @@ The `api` server declares the native `OPENAI_API_KEY` setup variable. Antigravit
 
 `openai_responses` supports SSE streaming, reasoning, structured output and continuation with `previous_response_id`; `openai_responses_get`, `openai_responses_cancel` and `openai_responses_compact` manage response lifecycles. Set `store: false` for privacy when storage is not needed; retrieval, continuation and background operation can depend on stored responses.
 
-Use `openai_image_generate` and `openai_image_edit` with `gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, or `gpt-image-1` where available. Supply an output path and the appropriate format and transparency options. Use `openai_audio_transcribe` (defaults to `gpt-transcribe`) for speech to text and `openai_audio_speech` for speech output. Plan for the announced January–February 2027 sunsets of `tts-1`, `whisper-1` and `gpt-4o-transcribe*`. `openai_list_models` shows models available to your API account.
+Use `openai_image_generate` and `openai_image_edit` with `gpt-image-2.6-sunburst` or `gpt-image-2.6-flare`. Supply an output path, format/transparency options, and `overwrite: true` if replacing an existing file. Use `openai_audio_transcribe` (defaults to `gpt-transcribe` with `languages` hints) for speech to text and `openai_audio_speech` (defaults to `gpt-realtime-2.1-mini` over the Realtime API for `wav`/`pcm`, or `gpt-audio-mini` for `mp3`/`opus`/`flac`) for speech output. Legacy TTS (`tts-1*`, `gpt-4o-mini-tts*`) shuts down on 2027-01-06 and legacy transcription (`whisper-1`, `gpt-4o-transcribe*`) on 2027-02-26. `openai_list_models` shows models available to your API account.
 
 ## Dashboard
 

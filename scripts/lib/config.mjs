@@ -10,12 +10,14 @@ import { promisify } from "node:util";
 import {
   API_CODEX_HOME,
   API_CONFIG_PATH,
+  API_MODEL_ALIASES,
   API_STATUS_PATH,
   CODEX_FAMILIES,
   GUARDRAILS_CONFIG_PATH,
   JOBS_DIR,
   JOBS_TMP_DIR,
   MODEL_ALIASES,
+  normalizeSpeedTier,
   PLUGIN_DATA_DIR
 } from "./constants.mjs";
 
@@ -97,6 +99,85 @@ export function normalizeModel(model) {
     return resolveCodexFamilyModel(lower);
   }
   return MODEL_ALIASES.get(lower) ?? trimmed;
+}
+
+export function normalizeApiModel(model) {
+  if (!model) return undefined;
+  const trimmed = String(model).trim();
+  if (!trimmed) return undefined;
+  const lower = trimmed.toLowerCase();
+  return API_MODEL_ALIASES.get(lower) ?? trimmed;
+}
+
+export function getDefaultOpenAiApiModel() {
+  return normalizeApiModel(process.env.OPENAI_SUITE_DEFAULT_API_MODEL) || "gpt-6.3-astra";
+}
+
+function extractModelSpeedTiers(modelRecord) {
+  const additional = Array.isArray(modelRecord?.additional_speed_tiers)
+    ? modelRecord.additional_speed_tiers
+    : null;
+  const serviceTiers = Array.isArray(modelRecord?.service_tiers)
+    ? modelRecord.service_tiers
+    : null;
+  if (!additional && !serviceTiers) return null;
+  const tiers = new Set();
+  for (const raw of additional || []) {
+    const norm = normalizeSpeedTier(raw);
+    if (norm.speed_tier_label && norm.service_tier) tiers.add(norm.service_tier);
+  }
+  for (const entry of serviceTiers || []) {
+    const raw = typeof entry === "string" ? entry : entry?.id || entry?.name;
+    const norm = normalizeSpeedTier(raw);
+    if (norm.speed_tier_label && norm.service_tier) tiers.add(norm.service_tier);
+  }
+  return [...tiers];
+}
+
+function projectModelCapabilities(entry) {
+  const efforts = Array.isArray(entry?.supported_reasoning_levels)
+    ? entry.supported_reasoning_levels
+      .map((l) => (typeof l === "string" ? l : l?.effort))
+      .filter((e) => typeof e === "string" && e)
+    : [];
+  const speedTiers = extractModelSpeedTiers(entry);
+  const inputModalities = Array.isArray(entry?.input_modalities)
+    ? entry.input_modalities.filter((m) => typeof m === "string" && m)
+    : [];
+  return {
+    slug: entry.slug,
+    display_name: entry.display_name || entry.slug,
+    efforts,
+    speed_tiers: speedTiers,
+    input_modalities: inputModalities,
+    context_window: Number.isFinite(entry.context_window) ? entry.context_window : null,
+    max_context_window: Number.isFinite(entry.max_context_window) ? entry.max_context_window : null
+  };
+}
+
+export function getCodexModelCapabilities(modelSlug, codexHome = getCodexHome()) {
+  if (!modelSlug) return null;
+  const target = String(modelSlug).trim().toLowerCase();
+  if (!target) return null;
+  const entry = readModelsCache(codexHome).find((m) => String(m.slug).toLowerCase() === target);
+  if (!entry) return null;
+  return projectModelCapabilities(entry);
+}
+
+export function validateCodexModelOptions({ model, effort, service_tier, codexHome = getCodexHome() } = {}) {
+  const caps = getCodexModelCapabilities(model, codexHome);
+  if (!caps) return null;
+  if (effort && caps.efforts.length > 0 && !caps.efforts.includes(effort)) {
+    return `Model '${caps.slug}' does not support effort '${effort}'. Supported efforts: ${caps.efforts.join(", ")}.`;
+  }
+  if (service_tier && Array.isArray(caps.speed_tiers)) {
+    const norm = normalizeSpeedTier(service_tier);
+    if (norm.speed_tier_label && !caps.speed_tiers.includes(norm.service_tier)) {
+      const supported = ["default", ...caps.speed_tiers];
+      return `Model '${caps.slug}' does not advertise service_tier '${service_tier}'. Supported tiers: ${supported.join(", ")}.`;
+    }
+  }
+  return null;
 }
 
 export function invalidateCodexBinaryCache() {
@@ -657,13 +738,17 @@ export function readCodexConfigSummary(codexHome = getCodexHome()) {
     // A profile may have no readable config file.
   }
 
-  const models = readModelsCache(codexHome).map((m) => ({
-    slug: m.slug,
-    display_name: m.display_name,
-    efforts: Array.isArray(m.supported_reasoning_levels)
-      ? m.supported_reasoning_levels.map((l) => l.effort)
-      : []
-  }));
+  const models = readModelsCache(codexHome).map((m) => {
+    const projected = projectModelCapabilities(m);
+    return {
+      slug: projected.slug,
+      display_name: m.display_name,
+      efforts: projected.efforts,
+      speed_tiers: projected.speed_tiers ?? [],
+      input_modalities: projected.input_modalities,
+      context_window: projected.context_window
+    };
+  });
 
   return { codexHome, defaults, models };
 }
@@ -686,7 +771,7 @@ export function buildConfigArgs({
   }
   if (service_tier) {
     args.push("-c", `service_tier="${service_tier}"`);
-    if (service_tier === "fast") {
+    if (service_tier === "fast" || service_tier === "priority") {
       args.push("--enable", "fast_mode");
     } else if (service_tier === "ultrafast") {
       args.push("--enable", "ultrafast_mode");
