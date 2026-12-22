@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" alt="OpenAI & Codex Suite" width="96" height="96" />
   <h1>OpenAI &amp; Codex Suite for Antigravity</h1>
   <p>Codex CLI and OpenAI Platform API tools, a low-quota worker, and an interactive dashboard.</p>
-  <img src="https://img.shields.io/badge/version-2.1.8-10A37F" alt="Version 2.1.8" />
+  <img src="https://img.shields.io/badge/version-2.2.0-10A37F" alt="Version 2.2.0" />
   <img src="https://img.shields.io/badge/node-%3E%3D20.3-2563EB" alt="Node >= 20.3" />
 </div>
 
@@ -71,7 +71,7 @@ Use `openai_image_generate` and `openai_image_edit` with `gpt-image-2.6-sunburst
 
 ## Dashboard
 
-Open `customization://openai-suite` or `openai_suite_dashboard` to view the tabbed OpenAI & Codex Dashboard. It combines live MCP jobs with local Codex CLI jobs indexed from `~/.codex/sessions`, token counts, and an API-equivalent USD cost estimator. For subscription-backed Codex jobs, the estimator is a comparison with API pricing, not the actual ChatGPT subscription bill. The MCP App also provides a review viewer and image preview.
+Open `customization://openai-suite` or `openai_suite_dashboard` to view the tabbed OpenAI & Codex Dashboard. It combines live MCP jobs with local Codex CLI jobs indexed from `~/.codex/sessions` (both `.jsonl` and Zstd-compressed `.jsonl.zst` on Node ≥ 22.15, cached in `PLUGIN_DATA/sessions-index.json`), per-interval model/tier token counts, and a tier-aware API-equivalent USD cost estimator. For subscription-backed Codex jobs, the estimator is a comparison with API pricing, not the actual ChatGPT subscription bill. The MCP App also provides a review viewer and image preview.
 
 The local diagnostics journal at `PLUGIN_DATA/events.jsonl` records redacted tool outcomes, validation errors, and guard decisions as versioned JSON lines (`v: 1`). It retains two generations (`events.jsonl` and `events.1.jsonl`) and rotates at 512 KiB by default. Set `OPENAI_SUITE_MAX_EVENTS_BYTES` to change the rotation threshold. Codex job details expose `request_meta` with safe argument names, selected controls, and prompt and file counts. Set `OPENAI_SUITE_DISABLE_TELEMETRY=1` to disable journal writes and leave `request_meta` set to `null` on new Codex jobs.
 

@@ -652,14 +652,15 @@ async function recordApiUsage(entry, usage) {
   };
   let estimate;
   try {
-    estimate = pricing.estimateTokenCostUsd?.(record);
+    estimate = pricing.estimateTokenCostUsd?.({ ...record, single_call: true });
   } catch {
     // The API operation and raw usage remain available if pricing is unavailable.
   }
   const cost = {
     estimated_usd: estimate?.estimated_usd ?? null,
     cache_savings_usd: estimate?.cache_savings_usd ?? null,
-    priced: estimate?.priced ?? false
+    priced: estimate?.priced ?? false,
+    pricing_confidence: estimate?.pricing_confidence ?? "unknown"
   };
   const recordUsage = jobsStore.recordUsage ?? jobsStore.appendUsageRecord;
   await recordUsage({ ...record, ...cost });

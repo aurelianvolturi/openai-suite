@@ -2,6 +2,25 @@
 
 All notable changes to **OpenAI & Codex Suite** are documented in this file.
 
+## [2.2.0] - 2026-12-22
+
+### Added & Improved — Compressed Session Indexing, Segment Merging, Accurate Resume Accounting & Pricing v2
+- **Native `.jsonl.zst` Codex session support & persistent metadata index (`PLUGIN_DATA/sessions-index.json`):**
+  - Added zero-dependency streaming Zstd decompression (`node:zlib.createZstdDecompress`, feature-detected for Node ≥ 22.15 with graceful Node 20 fallback and `skipped_compressed_sessions_count` reporting) in `codex-sessions.mjs` with a 512 MiB decompressed zip-bomb cap and corrupt-archive resilience.
+  - Added streaming ring-buffer log tailing for `.jsonl.zst` in `readLogTailWindow()` and O(1) filename-priority lookup in `findLocalSessionLog()`.
+  - Added a private (`0600`), versioned, stat-validated persistent index (`SESSIONS_INDEX_PATH`) so immutable `.jsonl.zst` rollouts are parsed once and subsequent scans complete in milliseconds across server restarts.
+  - Merged segmented rollouts (`<thread_id>.jsonl[.zst]` + `<thread_id>_<segment_id>.jsonl[.zst]`) by canonical `thread_id` (earliest `started_at`, deduplicated `turn_id` durations, chronological monotonic snapshots, and newest segment terminal state).
+- **Per-interval `(model, service_tier)` tracking & accurate multi-model attribution:**
+  - Recorded active `model` and normalized `service_tier` alongside compacted hourly token snapshots, computed `usage_by_bucket` and `models_used` per local session, and attributed each bucket to its actual model and tier in `summarizeUsage()` without inflating session call counts.
+- **Exact incremental `codex_resume` accounting across Dashboard UI and `usage.jsonl`:**
+  - Expanded `readResumeBaselines()` to capture all 5 token counters (`input_tokens`, `cached_input_tokens`, `cache_write_input_tokens`, `output_tokens`, `reasoning_output_tokens`) + `total_tokens` across both `.jsonl` and `.jsonl.zst` rollouts.
+  - Added `incrementalJobUsage()` and applied it consistently in `mcpJobThroughput()`, `describeMcpJob()`, and `priceThreadRows()` (via `baseline_usage`), fixing inflated Dashboard job costs and preventing historical CLI tokens from shifting into `today` on the first MCP resume of a CLI-originated thread.
+- **Pricing v2 & Dashboard visibility:**
+  - Added `service_tier` multipliers (`fast`/`priority`: 2×, `flex`: 0.5×, `default`/`standard`/`auto`: 1×; overridable via `tier_multipliers` in `pricing.json` / `OPENAI_SUITE_PRICING_JSON`), `gpt-6.3-astra` long-context (>272k single-call input) pricing, and explicit `pricing_confidence` (`exact`, `override`, `estimated`, `unknown`).
+  - Fixed media-only model pricing (`gpt-transcribe`, `whisper-1`) so non-zero `output_tokens` no longer suppresses per-minute billing, and returned `priced: false` (`pricing_confidence: "unknown"`) when required duration/character telemetry is absent.
+  - Canonicalized alias overrides in `applyOverrides()` so overriding `"astra"` applies to `"gpt-6.3-astra"` while preserving explicit-slug and env-over-file precedence.
+  - Surfaced all 4 model families (`sol`, `astra`, `terra`, `luna`), default `service_tier`, and pricing/skipped-session notes in the MCP App Dashboard and Doctor report.
+
 ## [2.1.8] - 2026-12-22
 
 ### Added & Fixed — Emergency API Compatibility & Security Hardening

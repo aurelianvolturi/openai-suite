@@ -73,12 +73,14 @@ function mcpDurationMs(job, status) {
   return Number.isFinite(elapsed) && elapsed >= 0 ? elapsed : null;
 }
 
-function speedCounters(usage) {
-  const output_tokens = quantity(usage?.output_tokens);
-  return { output_tokens, total_tokens: quantity(usage?.total_tokens ?? (quantity(usage?.input_tokens) + output_tokens)) };
+function usageSnapshot(usage) {
+  const out = {};
+  for (const key of TOKEN_FIELDS) out[key] = quantity(usage?.[key]);
+  out.total_tokens = quantity(usage?.total_tokens ?? (out.input_tokens + out.output_tokens));
+  return out;
 }
 
-// Capture the counters before spawning a resume. With --last the CLI only
+// Capture all token counters before spawning a resume. With --last the CLI only
 // identifies the selected thread after it starts.
 export async function readResumeBaselines(codexHome) {
   const [sessions, ledger] = await Promise.all([
@@ -87,11 +89,12 @@ export async function readResumeBaselines(codexHome) {
   const byThread = new Map();
   function observe(threadId, usage) {
     const previous = byThread.get(threadId);
-    const current = speedCounters(usage);
-    byThread.set(threadId, {
-      output_tokens: Math.max(previous?.output_tokens ?? 0, current.output_tokens),
-      total_tokens: Math.max(previous?.total_tokens ?? 0, current.total_tokens)
-    });
+    const current = usageSnapshot(usage);
+    const merged = {};
+    for (const key of [...TOKEN_FIELDS, "total_tokens"]) {
+      merged[key] = Math.max(previous?.[key] ?? 0, current[key]);
+    }
+    byThread.set(threadId, merged);
   }
   for (const { rec } of parseLedger(ledger)) {
     if (rec?.thread_id && rec.cumulative_usage) observe(rec.thread_id, rec.cumulative_usage);
@@ -100,14 +103,58 @@ export async function readResumeBaselines(codexHome) {
   return byThread;
 }
 
+export function resolveResumeBaseline(job) {
+  if (job?.subcommand !== "resume" || !isRecord(job.usage_at_start)) return null;
+  const before = job.usage_at_start;
+  if (Object.hasOwn(before, "input_tokens")) {
+    return Object.fromEntries(TOKEN_FIELDS.map((key) => [key, quantity(before[key])]));
+  }
+  // Legacy v2.1 job records only captured output_tokens and total_tokens.
+  // Derive consistent baseline counters from incrementalJobUsage rather than
+  // fabricating zero input tokens.
+  if (!isRecord(job.usage)) return null;
+  const current = usageSnapshot(job.usage);
+  const delta = incrementalJobUsage(job);
+  if (!delta) return null;
+  return Object.fromEntries(TOKEN_FIELDS.map((key) => [key, Math.max(0, current[key] - quantity(delta[key]))]));
+}
+
+export function incrementalJobUsage(job) {
+  if (!job?.usage) return null;
+  if (job.subcommand !== "resume") return job.usage;
+  const before = job.usage_at_start;
+  if (!isRecord(before)) return job.usage;
+  const current = usageSnapshot(job.usage);
+  const hasFullBaseline = Object.hasOwn(before, "input_tokens");
+  if (hasFullBaseline) {
+    const delta = {};
+    for (const key of [...TOKEN_FIELDS, "total_tokens"]) {
+      delta[key] = Math.max(0, current[key] - quantity(before[key]));
+    }
+    return delta;
+  }
+  // Legacy v2.1 job records only captured output_tokens and total_tokens.
+  const deltaOutput = Math.max(0, current.output_tokens - quantity(before.output_tokens));
+  const deltaTotal = Math.max(0, current.total_tokens - quantity(before.total_tokens));
+  const deltaInput = Math.min(current.input_tokens, Math.max(0, deltaTotal - deltaOutput));
+  const deltaCached = Math.min(current.cached_input_tokens, deltaInput);
+  const deltaCacheWrite = Math.min(current.cache_write_input_tokens, Math.max(0, deltaInput - deltaCached));
+  return {
+    ...current,
+    input_tokens: deltaInput,
+    cached_input_tokens: deltaCached,
+    cache_write_input_tokens: deltaCacheWrite,
+    output_tokens: deltaOutput,
+    reasoning_output_tokens: Math.min(current.reasoning_output_tokens, deltaOutput),
+    total_tokens: deltaTotal
+  };
+}
+
 export function mcpJobThroughput(job, durationMs) {
   if (job.subcommand !== "resume") return jobThroughput(job.usage, durationMs);
-  const before = job.usage_at_start;
-  const current = speedCounters(job.usage);
-  return jobThroughput(before && {
-    output_tokens: current.output_tokens - before.output_tokens,
-    total_tokens: current.total_tokens - before.total_tokens
-  }, durationMs);
+  if (!isRecord(job.usage_at_start)) return jobThroughput(null, durationMs);
+  const delta = incrementalJobUsage(job);
+  return jobThroughput(delta, durationMs);
 }
 
 export function saveJobRecord(job, jobsDir = JOBS_DIR) {
@@ -346,9 +393,11 @@ function rowForEntry(entry) {
 }
 
 function priceRecord(rec) {
-  const { estimated_usd, cache_savings_usd } = estimateTokenCostUsd(rec);
+  const { estimated_usd, cache_savings_usd, priced, pricing_confidence } = estimateTokenCostUsd(rec);
   rec.estimated_usd = estimated_usd;
   rec.cache_savings_usd = cache_savings_usd;
+  rec.priced = priced;
+  rec.pricing_confidence = pricing_confidence;
 }
 
 function priceThreadRows(rows, affectedThreads) {
@@ -365,6 +414,12 @@ function priceThreadRows(rows, affectedThreads) {
     const high = Object.create(null);
     for (const row of thread) {
       const rec = row.rec;
+      // Seed high-water mark from any pre-MCP CLI baseline recorded at resume start.
+      if (isRecord(rec.baseline_usage)) {
+        for (const key of TOKEN_FIELDS) {
+          high[key] = Math.max(high[key] || 0, quantity(rec.baseline_usage[key]));
+        }
+      }
       const raw = rec.cumulative_usage || rec;
       const cumulative = {};
       let changed = !rec.cumulative_usage;
@@ -393,8 +448,11 @@ function toolForJob(job) {
 }
 
 function entryForJob(job) {
+  const baseline = resolveResumeBaseline(job);
   return {
-    ...job.usage, ts: job.finished_at || job.started_at || null,
+    ...job.usage,
+    ...(baseline ? { baseline_usage: baseline } : {}),
+    ts: job.finished_at || job.started_at || null,
     job_id: job.job_id, thread_id: job.thread_id || null,
     tool: toolForJob(job), model: job.model, service_tier: job.service_tier,
     status: job.status,
@@ -518,11 +576,27 @@ export function describeMcpJob(job, activeJobIds = new Set(), localSession) {
   // exec emits turn.completed at the end. Its own rollout can report usage earlier.
   const liveTurn = status === "running" && localSession?.status === "running" &&
     job.thread_id === localSession.thread_id && timestamp(localSession.active_turn_started_at) >= timestamp(job.started_at);
-  const usage = job.usage ?? (liveTurn ? localSession.usage : null);
-  const costs = estimateTokenCostUsd({ ...usage, model: job.model });
-  return { ...job, usage, source: "mcp", status, ...jobSpeedTier(liveTurn ? localSession.service_tier ?? job.service_tier : job.service_tier),
-    ...mcpJobThroughput({ ...job, usage }, mcpDurationMs(job, status)),
-    estimated_api_usd: costs.estimated_usd, cache_savings_usd: costs.cache_savings_usd };
+  const rawUsage = job.usage ?? (liveTurn ? localSession.usage : null);
+  const jobWithUsage = { ...job, usage: rawUsage };
+  const costUsage = incrementalJobUsage(jobWithUsage);
+  const tierMeta = jobSpeedTier(liveTurn ? localSession.service_tier ?? job.service_tier : job.service_tier);
+  const costs = estimateTokenCostUsd({
+    ...costUsage,
+    model: job.model,
+    service_tier: tierMeta.service_tier || "default"
+  });
+  return {
+    ...job,
+    usage: rawUsage,
+    ...(job.subcommand === "resume" && isRecord(job.usage_at_start) ? { incremental_usage: costUsage } : {}),
+    source: "mcp",
+    status,
+    ...tierMeta,
+    ...mcpJobThroughput(jobWithUsage, mcpDurationMs(job, status)),
+    estimated_api_usd: costs.estimated_usd,
+    cache_savings_usd: costs.cache_savings_usd,
+    pricing_confidence: costs.pricing_confidence
+  };
 }
 
 export async function describeMcpJobDetail(job, activeJobIds) {
@@ -580,45 +654,81 @@ function emptyPool() {
     by_tier: newCounts(), by_model: newCounts() };
 }
 
-function addToSummary(summary, modelsByPool, rec) {
+function addToSummary(summary, modelsByPool, rec, flags) {
   const api = rec.pool === "openai_platform_api";
   const poolName = api ? "openai_platform_api" : "chatgpt_subscription";
   const pool = summary.pools[poolName];
-  const model = typeof rec.model === "string" && rec.model || "unknown";
-  const tier = typeof rec.service_tier === "string" && rec.service_tier || "default";
   const tool = typeof rec.tool === "string" && rec.tool || "unknown";
-  const estimate = rec.estimated_usd == null || rec.cache_savings_usd == null
-    ? estimateTokenCostUsd(rec) : {};
-  const usd = quantity(rec.estimated_usd ?? estimate.estimated_usd);
-  const savings = quantity(rec.cache_savings_usd ?? estimate.cache_savings_usd);
+  const buckets = Array.isArray(rec.usage_by_bucket) && rec.usage_by_bucket.length > 0
+    ? rec.usage_by_bucket.map((b) => ({
+      ...b.usage,
+      model: b.model || rec.model,
+      service_tier: b.service_tier || rec.service_tier,
+      estimated_usd: b.estimated_api_usd,
+      cache_savings_usd: b.cache_savings_usd,
+      priced: b.priced,
+      pricing_confidence: b.pricing_confidence
+    }))
+    : [rec];
+
   summary.total_calls++;
   pool.calls++;
-  for (const field of TOKEN_FIELDS) pool[field] += quantity(rec[field]);
+  summary.by_tool[tool] = (summary.by_tool[tool] || 0) + 1;
   if (api) {
-    pool.estimated_usd += usd;
     pool.images_generated += quantity(rec.images_generated);
     if (tool.startsWith("openai_audio_")) pool.audio_calls++;
+  } else if (rec.source === "codex-cli") {
+    pool.local_cli_calls++;
   } else {
-    pool.estimated_api_usd += usd;
-    if (rec.source === "codex-cli") pool.local_cli_calls++;
-    else pool.mcp_calls++;
+    pool.mcp_calls++;
   }
-  pool.cache_savings_usd += savings;
-  pool.by_tier[tier] = (pool.by_tier[tier] || 0) + 1;
-  pool.by_model[model] = (pool.by_model[model] || 0) + 1;
-  summary.by_tool[tool] = (summary.by_tool[tool] || 0) + 1;
+
+  const seenModels = new Set();
+  const seenTiers = new Set();
   const modelCosts = modelsByPool[poolName];
   const costField = api ? "estimated_usd" : "estimated_api_usd";
-  if (!modelCosts.has(model)) {
-    modelCosts.set(model, { model, pool: poolName, calls: 0, total_tokens: 0,
-      input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, [costField]: 0, cache_savings_usd: 0 });
+
+  for (const item of buckets) {
+    const model = typeof item.model === "string" && item.model || "unknown";
+    const tier = typeof item.service_tier === "string" && item.service_tier || "default";
+    const hasStoredUsd = item.estimated_usd != null;
+    const hasStoredSavings = item.cache_savings_usd != null;
+    const estimate = !hasStoredUsd || !hasStoredSavings ? estimateTokenCostUsd(item) : null;
+    const usd = quantity(hasStoredUsd ? item.estimated_usd : estimate.estimated_usd);
+    const savings = quantity(hasStoredSavings ? item.cache_savings_usd : estimate.cache_savings_usd);
+    // Do not label pre-v2 stored dollar amounts as current "exact" pricing.
+    const confidence = hasStoredUsd
+      ? (item.pricing_confidence ?? (item.priced === false ? "unknown" : "estimated"))
+      : (estimate.pricing_confidence ?? "unknown");
+    if (flags) {
+      if (confidence === "unknown" || item.priced === false) flags.hasUnpriced = true;
+      else if (confidence === "estimated") flags.hasEstimated = true;
+    }
+
+    for (const field of TOKEN_FIELDS) pool[field] += quantity(item[field]);
+    if (api) pool.estimated_usd += usd;
+    else pool.estimated_api_usd += usd;
+    pool.cache_savings_usd += savings;
+
+    if (!seenTiers.has(tier)) {
+      seenTiers.add(tier);
+      pool.by_tier[tier] = (pool.by_tier[tier] || 0) + 1;
+    }
+    if (!modelCosts.has(model)) {
+      modelCosts.set(model, { model, pool: poolName, calls: 0, total_tokens: 0,
+        input_tokens: 0, cached_input_tokens: 0, output_tokens: 0, [costField]: 0, cache_savings_usd: 0 });
+    }
+    const costs = modelCosts.get(model);
+    if (!seenModels.has(model)) {
+      seenModels.add(model);
+      pool.by_model[model] = (pool.by_model[model] || 0) + 1;
+      costs.calls++;
+    }
+    for (const key of ["input_tokens", "cached_input_tokens", "output_tokens"]) costs[key] += quantity(item[key]);
+    costs.total_tokens = costs.input_tokens + costs.output_tokens;
+    costs[costField] += usd;
+    costs.cache_savings_usd += savings;
   }
-  const costs = modelCosts.get(model);
-  costs.calls++;
-  for (const key of ["input_tokens", "cached_input_tokens", "output_tokens"]) costs[key] += quantity(rec[key]);
-  costs.total_tokens = costs.input_tokens + costs.output_tokens;
-  costs[costField] += usd;
-  costs.cache_savings_usd += savings;
 }
 
 export async function summarizeUsage({
@@ -631,9 +741,11 @@ export async function summarizeUsage({
   const platform = { ...emptyPool(), estimated_usd: 0, images_generated: 0, audio_calls: 0 };
   const summary = { period, total_calls: 0,
     pools: { chatgpt_subscription: subscription, openai_platform_api: platform },
-    by_tool: newCounts(), by_model_costs: [], totals: {} };
+    by_tool: newCounts(), by_model_costs: [], totals: {},
+    skipped_compressed_sessions_count: 0, corrupt_sessions_count: 0 };
   const modelsByPool = { chatgpt_subscription: new Map(), openai_platform_api: new Map() };
   const ledgerTotalsByThread = new Map();
+  const flags = { hasUnpriced: false, hasEstimated: false };
   const sinceMs = periodStart(period);
   for (const { rec } of parseLedger(await readOptional(ledgerPath))) {
     if (!rec) continue;
@@ -641,21 +753,53 @@ export async function summarizeUsage({
     if (includeLocalSessions && typeof rec.thread_id === "string" && rec.thread_id) {
       let totals = ledgerTotalsByThread.get(rec.thread_id);
       if (!totals) {
-        totals = { calls: 0 };
+        totals = { calls: 0, in_period: {}, ranges: [] };
         ledgerTotalsByThread.set(rec.thread_id, totals);
       }
       totals.calls++;
+      const rangeStart = {};
+      const rangeEnd = {};
       for (const key of TOKEN_FIELDS) {
-        totals[key] = (totals[key] ?? 0) + quantity(rec[key]);
+        const qty = quantity(rec[key]);
+        totals[key] = (totals[key] ?? 0) + qty;
+        if (inPeriod) totals.in_period[key] = (totals.in_period[key] ?? 0) + qty;
+        const endVal = isRecord(rec.cumulative_usage) ? quantity(rec.cumulative_usage[key]) : totals[key];
+        rangeEnd[key] = endVal;
+        rangeStart[key] = Math.max(0, endVal - qty);
       }
+      const totalDelta = quantity(rec.input_tokens) + quantity(rec.output_tokens);
+      const totalEnd = isRecord(rec.cumulative_usage)
+        ? quantity(rec.cumulative_usage.input_tokens) + quantity(rec.cumulative_usage.output_tokens)
+        : (totals.input_tokens ?? 0) + (totals.output_tokens ?? 0);
+      rangeEnd.total_tokens = totalEnd;
+      rangeStart.total_tokens = Math.max(0, totalEnd - totalDelta);
+      const baseline = isRecord(rec.baseline_usage)
+        ? {
+          ...Object.fromEntries(TOKEN_FIELDS.map((key) => [key, quantity(rec.baseline_usage[key])])),
+          total_tokens: quantity(rec.baseline_usage.input_tokens) + quantity(rec.baseline_usage.output_tokens)
+        }
+        : null;
+      totals.ranges.push({ start: rangeStart, end: rangeEnd, in_period: inPeriod, baseline });
     }
-    if (inPeriod) addToSummary(summary, modelsByPool, rec);
+    if (inPeriod) addToSummary(summary, modelsByPool, rec, flags);
   }
   if (includeLocalSessions) {
     const local = await getLocalSessionUsageSummary({ period, sinceMs, ledgerTotalsByThread, codexHome });
+    summary.skipped_compressed_sessions_count = local.skipped_compressed_sessions_count || 0;
+    summary.corrupt_sessions_count = local.corrupt_sessions_count || 0;
     for (const job of local.sessions) {
-      addToSummary(summary, modelsByPool, { ...job.usage, model: job.model, service_tier: job.service_tier, source: "codex-cli",
-        tool: "codex-cli", estimated_usd: job.estimated_api_usd, cache_savings_usd: job.cache_savings_usd });
+      addToSummary(summary, modelsByPool, {
+        ...job.usage,
+        model: job.model,
+        service_tier: job.service_tier,
+        source: "codex-cli",
+        tool: "codex-cli",
+        estimated_usd: job.estimated_api_usd,
+        cache_savings_usd: job.cache_savings_usd,
+        priced: job.priced,
+        pricing_confidence: job.pricing_confidence,
+        usage_by_bucket: job.usage_by_bucket
+      }, flags);
     }
   }
   summary.by_model_costs = [...modelsByPool.chatgpt_subscription.values(), ...modelsByPool.openai_platform_api.values()];
@@ -668,6 +812,8 @@ export async function summarizeUsage({
   totals.total_api_equivalent_usd = subscription.estimated_api_usd + platform.estimated_usd;
   totals.total_cache_savings_usd = subscription.cache_savings_usd + platform.cache_savings_usd;
   totals.cache_hit_ratio = totals.input_tokens ? Math.min(1, totals.cached_input_tokens / totals.input_tokens) : 0;
+  totals.has_unpriced_usage = flags.hasUnpriced;
+  totals.has_estimated_usage = flags.hasEstimated;
   return summary;
 }
 

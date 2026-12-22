@@ -6,6 +6,7 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import zlib from "node:zlib";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -125,6 +126,7 @@ const {
   JOBS_DIR,
   JOBS_TMP_DIR,
   PRICING_CONFIG_PATH,
+  SESSIONS_INDEX_PATH,
   UI_APP_URI,
   UI_MIME_TYPE
 } = await import("../scripts/lib/constants.mjs");
@@ -162,6 +164,7 @@ const {
   describeMcpJob,
   describeMcpJobDetail,
   getAssetManifestEntry,
+  incrementalJobUsage,
   isValidJobId,
   listAssetManifest,
   listJobRecords,
@@ -169,6 +172,7 @@ const {
   listUnifiedCodexJobs,
   pruneJobArtifacts,
   readJobRecord,
+  readResumeBaselines,
   reconcileStaleJobs,
   saveAssetManifestEntry,
   saveJobRecord,
@@ -177,7 +181,13 @@ const {
   tailJobLog
 } = await import("../scripts/lib/jobs-store.mjs");
 const { estimateTokenCostUsd, formatUsd } = await import("../scripts/lib/pricing.mjs");
-const { listLocalCodexSessions, parseJobLogEntries } = await import("../scripts/lib/codex-sessions.mjs");
+const {
+  clearSessionsMemoryCache,
+  HAS_ZSTD,
+  listLocalCodexSessions,
+  parseJobLogEntries,
+  readLogTailWindow
+} = await import("../scripts/lib/codex-sessions.mjs");
 const { buildFriendlyDoctorReport, openLocalFileInOs, sameLocalPath } = await import("../scripts/lib/ui-app.mjs");
 const {
   cancelOpenAIResponse,
@@ -1110,6 +1120,88 @@ describe("API-equivalent pricing", () => {
     assert.equal(formatUsd(null), "$0.00");
     assert.equal(formatUsd("not a number"), "$0.00");
   });
+
+  it("applies service_tier multipliers, GPT-6.3 long-context rates, media-only fixes, and alias overrides", async (t) => {
+    const oldOverrides = process.env.OPENAI_SUITE_PRICING_JSON;
+    t.after(async () => {
+      if (oldOverrides === undefined) delete process.env.OPENAI_SUITE_PRICING_JSON;
+      else process.env.OPENAI_SUITE_PRICING_JSON = oldOverrides;
+      await fsp.rm(PRICING_CONFIG_PATH, { force: true });
+    });
+
+    // Standard vs Fast (2x) vs Flex (0.5x) vs Long-Context (>272k single_call)
+    const baseUsage = { model: "gpt-6.3-astra", input_tokens: 100_000, cached_input_tokens: 20_000, output_tokens: 10_000 };
+    const std = estimateTokenCostUsd({ ...baseUsage, service_tier: "default" });
+    const fast = estimateTokenCostUsd({ ...baseUsage, service_tier: "fast" });
+    const prio = estimateTokenCostUsd({ ...baseUsage, service_tier: "priority" });
+    const flex = estimateTokenCostUsd({ ...baseUsage, service_tier: "flex" });
+    const ultra = estimateTokenCostUsd({ ...baseUsage, service_tier: "ultrafast" });
+    assert.equal(std.pricing_confidence, "exact");
+    assert.equal(fast.pricing_confidence, "exact");
+    assert.equal(ultra.pricing_confidence, "estimated");
+    assertUsd(fast.estimated_usd, std.estimated_usd * 2);
+    assertUsd(prio.estimated_usd, fast.estimated_usd);
+    assertUsd(fast.cache_savings_usd, std.cache_savings_usd * 2);
+    assertUsd(flex.estimated_usd, std.estimated_usd * 0.5);
+
+    const longSingle = estimateTokenCostUsd({
+      model: "gpt-6.3-astra", input_tokens: 300_000, output_tokens: 10_000, single_call: true
+    });
+    const longMultiTurn = estimateTokenCostUsd({
+      model: "gpt-6.3-astra", input_tokens: 300_000, output_tokens: 10_000
+    });
+    // Single call >272k: 0.3M * $16 + 0.01M * $60 = $4.80 + $0.60 = $5.40
+    assertUsd(longSingle.estimated_usd, 5.4);
+    // Aggregated multi-turn: 0.3M * $8 + 0.01M * $40 = $2.40 + $0.40 = $2.80
+    assertUsd(longMultiTurn.estimated_usd, 2.8);
+
+    // Media-only models: non-zero output_tokens must NOT suppress per-minute billing;
+    // missing audio_seconds must return priced: false and pricing_confidence: "unknown".
+    const transcribeWithOut = estimateTokenCostUsd({ model: "gpt-transcribe", output_tokens: 120, audio_seconds: 60 });
+    assert.equal(transcribeWithOut.priced, true);
+    assert.equal(transcribeWithOut.pricing_confidence, "exact");
+    assertUsd(transcribeWithOut.estimated_usd, 0.0045);
+
+    const transcribeMissingDur = estimateTokenCostUsd({ model: "gpt-transcribe", output_tokens: 120 });
+    assert.equal(transcribeMissingDur.priced, false);
+    assert.equal(transcribeMissingDur.pricing_confidence, "unknown");
+    assert.equal(transcribeMissingDur.estimated_usd, 0);
+
+    // Alias override "astra" applies to canonical "gpt-6.3-astra", while explicit slug wins in same source
+    process.env.OPENAI_SUITE_PRICING_JSON = JSON.stringify({
+      tier_multipliers: { fast: 1.5 },
+      models: {
+        astra: { output_per_1m: 50 }
+      }
+    });
+    const aliasOverridden = estimateTokenCostUsd({ model: "gpt-6.3-astra", output_tokens: 1_000_000, service_tier: "fast" });
+    assert.equal(aliasOverridden.pricing_confidence, "override");
+    assertUsd(aliasOverridden.estimated_usd, 75);
+
+    process.env.OPENAI_SUITE_PRICING_JSON = JSON.stringify({
+      tier_multipliers: { default: 1.25 },
+      models: {
+        "gpt-6.3-astra": { cached_input_per_1m: 0.25 },
+        astra: { output_per_1m: 50 }
+      }
+    });
+    // Explicit canonical slug overrides alias even on dated alias lookups; partial
+    // override retains built-in long_context rates on non-overridden fields and
+    // honors default tier multiplier override.
+    const defaultMult = estimateTokenCostUsd({ model: "gpt-6.2-sol", output_tokens: 1_000_000 });
+    assert.equal(defaultMult.pricing_confidence, "override");
+    assertUsd(defaultMult.estimated_usd, 12.5);
+    assertUsd(
+      estimateTokenCostUsd({ model: "astra-2026-12-01", input_tokens: 1_000_000, cached_input_tokens: 1_000_000, service_tier: "api" }).estimated_usd,
+      0.25
+    );
+    const partialLong = estimateTokenCostUsd({
+      model: "gpt-6.3-astra", input_tokens: 300_000, cached_input_tokens: 100_000, output_tokens: 10_000,
+      service_tier: "api", single_call: true
+    });
+    // Uncached 0.2M * $16 (long-context default) + cached 0.1M * $0.25 (override) + out 0.01M * $50 (alias override)
+    assertUsd(partialLong.estimated_usd, 3.2 + 0.025 + 0.5);
+  });
 });
 
 const throughputUsage = { input_tokens: 300, cached_input_tokens: 100, output_tokens: 60, reasoning_output_tokens: 40 };
@@ -1328,6 +1420,416 @@ describe("local Codex sessions and unified jobs", () => {
     assert.equal((await tailJobLog(running.job_id, { tailLines: 1 })).text,
       JSON.stringify(task("task_started")));
     assert.equal((await tailJobLog("missing-thread")).ok, false);
+  });
+
+  it("indexes .jsonl.zst sessions, merges segmented rollouts, caches in sessions-index.json, and tracks per-interval buckets", {
+    skip: !HAS_ZSTD
+  }, async (t) => {
+    const codexHome = await makeTmpDir("zstd-sessions-");
+    const day1Dir = path.join(codexHome, "sessions", "2026", "12", "01");
+    const day2Dir = path.join(codexHome, "sessions", "2026", "12", "22");
+    await Promise.all([fsp.mkdir(day1Dir, { recursive: true }), fsp.mkdir(day2Dir, { recursive: true })]);
+
+    const threadId = "01a26604-bd9f-7651-88de-518ed53430d1";
+    const now = new Date();
+    const tenDaysAgo = new Date(now.getTime() - 10 * 86_400_000);
+    const fiveMinAgo = new Date(now.getTime() - 300_000);
+    const oneMinAgo = new Date(now.getTime() - 60_000);
+    const jsonl = (...rows) => rows.map((r) => JSON.stringify(r)).join("\n") + "\n";
+
+    // Segment 1 (10 days ago, gpt-6.2-sol, default): 1000 in / 200 out, 1 turn (1500ms)
+    const seg1Path = path.join(day1Dir, `rollout-2026-12-01T10-00-00-${threadId}.jsonl.zst`);
+    const seg1Raw = jsonl(
+      { timestamp: tenDaysAgo.toISOString(), type: "session_meta", payload: { id: threadId, cwd: TEST_ROOT, timestamp: tenDaysAgo.toISOString() } },
+      { timestamp: tenDaysAgo.toISOString(), type: "turn_context", payload: { model: "gpt-6.2-sol", service_tier: "default", effort: "high" } },
+      { timestamp: tenDaysAgo.toISOString(), type: "event_msg", payload: { type: "task_started", turn_id: "turn-1" } },
+      { timestamp: tenDaysAgo.toISOString(), type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 1000, cached_input_tokens: 200, output_tokens: 200, total_tokens: 1200 } } } },
+      { timestamp: tenDaysAgo.toISOString(), type: "event_msg", payload: { type: "task_complete", turn_id: "turn-1", duration_ms: 1500 } }
+    );
+    await fsp.writeFile(seg1Path, zlib.zstdCompressSync(Buffer.from(seg1Raw)));
+    await fsp.utimes(seg1Path, tenDaysAgo, tenDaysAgo);
+
+    // Segment 2 (today, switched to gpt-6.3-astra fast): +500 in / +100 out (cum 1500/300), duplicate turn-1 + new turn-2 (2500ms)
+    const seg2Path = path.join(day2Dir, `rollout-2026-12-22T10-00-00-${threadId}_seg2.jsonl.zst`);
+    const seg2Raw = jsonl(
+      { timestamp: fiveMinAgo.toISOString(), type: "session_meta", payload: { id: threadId, cwd: TEST_ROOT, timestamp: fiveMinAgo.toISOString() } },
+      { timestamp: fiveMinAgo.toISOString(), type: "turn_context", payload: { model: "gpt-6.3-astra", service_tier: "fast", effort: "persistent" } },
+      { timestamp: fiveMinAgo.toISOString(), type: "event_msg", payload: { type: "task_complete", turn_id: "turn-1", duration_ms: 1500 } },
+      { timestamp: fiveMinAgo.toISOString(), type: "event_msg", payload: { type: "task_started", turn_id: "turn-2" } },
+      { timestamp: oneMinAgo.toISOString(), type: "event_msg", payload: { type: "item_completed", item: { id: "msg-zst", type: "AgentMessage", text: "Compressed hello!" } } },
+      { timestamp: oneMinAgo.toISOString(), type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 1500, cached_input_tokens: 300, output_tokens: 300, total_tokens: 1800 } } } },
+      { timestamp: oneMinAgo.toISOString(), type: "event_msg", payload: { type: "task_complete", turn_id: "turn-2", duration_ms: 2500 } }
+    );
+    await fsp.writeFile(seg2Path, zlib.zstdCompressSync(Buffer.from(seg2Raw)));
+    await fsp.utimes(seg2Path, now, now);
+
+    // Corrupt .jsonl.zst must be skipped without throwing
+    const corruptPath = path.join(day2Dir, "rollout-2026-12-22T09-00-00-corrupt-thread.jsonl.zst");
+    await fsp.writeFile(corruptPath, Buffer.from("not-valid-zstd-bytes"));
+
+    const sessions = await listLocalCodexSessions({ codexHome, limit: 50 });
+    assert.equal(sessions.length, 1);
+    const merged = sessions[0];
+    assert.equal(merged.thread_id, threadId);
+    assert.equal(merged.started_at, tenDaysAgo.toISOString());
+    assert.equal(merged.rollout_path, seg2Path);
+    assert.equal(merged.duration_ms, 4000); // 1500 + 2500 without double-counting turn-1
+    assert.equal(merged.model, "gpt-6.3-astra");
+    assert.equal(merged.service_tier, "fast");
+    assert.deepEqual(merged.models_used.sort(), ["gpt-6.2-sol", "gpt-6.3-astra"]);
+    assert.equal(merged.usage.input_tokens, 1500);
+    assert.equal(merged.usage.output_tokens, 300);
+    assert.equal(merged.usage_by_bucket.length, 2);
+
+    const solCost = estimateTokenCostUsd({ model: "gpt-6.2-sol", service_tier: "default", input_tokens: 1000, cached_input_tokens: 200, output_tokens: 200 });
+    const astraCost = estimateTokenCostUsd({ model: "gpt-6.3-astra", service_tier: "fast", input_tokens: 500, cached_input_tokens: 100, output_tokens: 100 });
+    assert.ok(Math.abs(merged.estimated_api_usd - (solCost.estimated_usd + astraCost.estimated_usd)) < 1e-12);
+
+    // Tail works directly on .jsonl.zst (including >1 MiB compressed log streaming ring buffer)
+    const tail = await tailJobLog(threadId, { codexHome });
+    assert.equal(tail.ok, true);
+    assert.equal(tail.source, "codex-cli");
+    assert.ok(tail.entries.some((e) => e.summary === "Compressed hello!"));
+
+    const bigZst = path.join(day2Dir, "big-tail.jsonl.zst");
+    const bigPayload = jsonl({ type: "event_msg", payload: { type: "world_state", blob: "x".repeat(1200 * 1024) } }) +
+      jsonl({ type: "event_msg", payload: { type: "item_completed", item: { id: "end-1", type: "AgentMessage", text: "Tail end" } } });
+    await fsp.writeFile(bigZst, zlib.zstdCompressSync(Buffer.from(bigPayload)));
+    const bigWindow = await readLogTailWindow(bigZst, { tailLines: 20, maxChars: 2000 });
+    assert.equal(bigWindow.truncated, true);
+    assert.ok(bigWindow.offset > 0);
+    assert.match(bigWindow.records, /Tail end/);
+
+    // Persistent sessions-index.json survives cold memory without corrupting results
+    const indexStat = await fsp.stat(SESSIONS_INDEX_PATH);
+    assert.ok(indexStat.size > 0);
+    if (process.platform !== "win32") assert.equal(indexStat.mode & 0o777, 0o600);
+    clearSessionsMemoryCache();
+    const warmSessions = await listLocalCodexSessions({ codexHome, limit: 50 });
+    assert.equal(warmSessions.length, 1);
+    assert.equal(warmSessions[0].duration_ms, 4000);
+    assert.equal(warmSessions[0].usage_by_bucket.length, 2);
+
+    // summarizeUsage today only counts Segment 2 (+500 in / +100 out on gpt-6.3-astra fast),
+    // while "all" attributes both models without inflating local_cli_calls.
+    const ledgerPath = path.join(codexHome, "empty-usage.jsonl");
+    const todaySum = await summarizeUsage({ period: "today", ledgerPath, codexHome });
+    assert.equal(todaySum.pools.chatgpt_subscription.local_cli_calls, 1);
+    assert.equal(todaySum.totals.input_tokens, 500);
+    assert.equal(todaySum.totals.output_tokens, 100);
+    assert.ok(Math.abs(todaySum.totals.subscription_api_equivalent_usd - astraCost.estimated_usd) < 1e-12);
+
+    const allSum = await summarizeUsage({ period: "all", ledgerPath, codexHome });
+    assert.equal(allSum.pools.chatgpt_subscription.local_cli_calls, 1);
+    assert.equal(allSum.totals.input_tokens, 1500);
+    assert.equal(allSum.totals.output_tokens, 300);
+    assert.deepEqual(allSum.by_model_costs.map((m) => m.model).sort(), ["gpt-6.2-sol", "gpt-6.3-astra"]);
+  });
+
+  it("accounts for first MCP resume of a CLI-originated thread incrementally without shifting history into today", async () => {
+    const dir = await makeTmpDir("cli-resume-baseline-");
+    const ledgerPath = path.join(dir, "usage.jsonl");
+    const codexHome = path.join(dir, ".codex");
+    const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "01");
+    await fsp.mkdir(rolloutDir, { recursive: true });
+
+    const threadId = "cli-origin-thread-1";
+    const tenDaysAgo = new Date(Date.now() - 10 * 86_400_000);
+    const now = new Date();
+    const cliInitial = {
+      input_tokens: 100_000, cached_input_tokens: 40_000, cache_write_input_tokens: 0,
+      output_tokens: 20_000, reasoning_output_tokens: 5_000, total_tokens: 120_000
+    };
+    const afterMcpResume = {
+      input_tokens: 120_000, cached_input_tokens: 50_000, cache_write_input_tokens: 0,
+      output_tokens: 25_000, reasoning_output_tokens: 6_000, total_tokens: 145_000
+    };
+    const expectedDelta = {
+      input_tokens: 20_000, cached_input_tokens: 10_000, cache_write_input_tokens: 0,
+      output_tokens: 5_000, reasoning_output_tokens: 1_000, total_tokens: 25_000
+    };
+
+    const rolloutFile = path.join(rolloutDir, `rollout-2026-12-01T10-00-00-${threadId}.jsonl`);
+    await fsp.writeFile(rolloutFile, [
+      { timestamp: tenDaysAgo.toISOString(), type: "session_meta", payload: { id: threadId, cwd: TEST_ROOT } },
+      { timestamp: tenDaysAgo.toISOString(), type: "turn_context", payload: { model: "gpt-6.2-sol", service_tier: "default" } },
+      { timestamp: tenDaysAgo.toISOString(), type: "event_msg", payload: { type: "token_count", info: { total_token_usage: cliInitial } } },
+      { timestamp: tenDaysAgo.toISOString(), type: "event_msg", payload: { type: "task_complete", duration_ms: 5000 } }
+    ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+    await fsp.utimes(rolloutFile, tenDaysAgo, tenDaysAgo);
+
+    // Capture full 5-field baseline before MCP resume runs
+    const baselines = await readResumeBaselines(codexHome);
+    const baseline = baselines.get(threadId);
+    assert.deepEqual(baseline, cliInitial);
+
+    // Simulate MCP resume completing today and updating rollout with cumulative tokens
+    await fsp.appendFile(rolloutFile, [
+      { timestamp: now.toISOString(), type: "event_msg", payload: { type: "token_count", info: { total_token_usage: afterMcpResume } } },
+      { timestamp: now.toISOString(), type: "event_msg", payload: { type: "task_complete", duration_ms: 2000 } }
+    ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+    await fsp.utimes(rolloutFile, now, now);
+
+    const resumeJob = {
+      job_id: "codex-resume-cli-1",
+      subcommand: "resume",
+      thread_id: threadId,
+      model: "gpt-6.2-sol",
+      service_tier: "fast",
+      status: "completed",
+      started_at: new Date(now.getTime() - 2000).toISOString(),
+      finished_at: now.toISOString(),
+      duration_ms: 2000,
+      usage_at_start: baseline,
+      usage: afterMcpResume
+    };
+    assert.deepEqual(incrementalJobUsage(resumeJob), expectedDelta);
+    const described = describeMcpJob(resumeJob);
+    assert.deepEqual(described.usage, afterMcpResume);
+    assert.deepEqual(described.incremental_usage, expectedDelta);
+    const expectedMcpCost = estimateTokenCostUsd({ ...expectedDelta, model: "gpt-6.2-sol", service_tier: "fast" });
+    assert.ok(Math.abs(described.estimated_api_usd - expectedMcpCost.estimated_usd) < 1e-12);
+
+    await appendUsageRecord({
+      job_id: resumeJob.job_id,
+      thread_id: threadId,
+      ts: now.toISOString(),
+      tool: "codex_resume",
+      pool: "chatgpt_subscription",
+      model: "gpt-6.2-sol",
+      service_tier: "fast",
+      status: "completed",
+      baseline_usage: baseline,
+      ...afterMcpResume
+    }, ledgerPath);
+
+    // Today window must show ONLY the incremental 20k/5k MCP tokens (0 local CLI double-count!)
+    const today = await summarizeUsage({ period: "today", ledgerPath, codexHome });
+    assert.equal(today.pools.chatgpt_subscription.mcp_calls, 1);
+    assert.equal(today.pools.chatgpt_subscription.local_cli_calls, 0);
+    assert.equal(today.totals.input_tokens, expectedDelta.input_tokens);
+    assert.equal(today.totals.output_tokens, expectedDelta.output_tokens);
+    assert.ok(Math.abs(today.totals.subscription_api_equivalent_usd - expectedMcpCost.estimated_usd) < 1e-12);
+
+    // All-time window must show CLI 100k/20k + MCP 20k/5k = 120k/25k total (no double-count!)
+    const all = await summarizeUsage({ period: "all", ledgerPath, codexHome });
+    assert.equal(all.pools.chatgpt_subscription.mcp_calls, 1);
+    assert.equal(all.pools.chatgpt_subscription.local_cli_calls, 1);
+    assert.equal(all.totals.input_tokens, afterMcpResume.input_tokens);
+    assert.equal(all.totals.output_tokens, afterMcpResume.output_tokens);
+  });
+
+  it("handles cumulative-range model switches, rolling cutoffs, monotonic segments, missing history, legacy v2.1 backfills, and empty-dir pruning", {
+    skip: !HAS_ZSTD
+  }, async () => {
+    const dir = await makeTmpDir("v220-edge-cases-");
+    const codexHome = path.join(dir, ".codex");
+    const ledgerPath = path.join(dir, "usage.jsonl");
+    const jobsDir = path.join(dir, "jobs");
+    const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "22");
+    await fsp.mkdir(rolloutDir, { recursive: true });
+    const jsonl = (...rows) => rows.map((r) => JSON.stringify(r)).join("\n") + "\n";
+
+    // 1. CLI (0..1000 on gpt-6.2-sol default) -> MCP resume (1000..1200 on gpt-6.3-astra fast):
+    // Ledger range [1000,1200] must subtract from gpt-6.3-astra fast, NOT from gpt-6.2-sol default!
+    const switchThread = "switch-cli-to-mcp-thread";
+    const now = Date.now();
+    const t0 = new Date(now - 2 * 86_400_000).toISOString();
+    const t1 = new Date(now - 10_000).toISOString();
+    const switchFile = path.join(rolloutDir, `rollout-2026-12-22T10-00-00-${switchThread}.jsonl.zst`);
+    await fsp.writeFile(switchFile, zlib.zstdCompressSync(Buffer.from(jsonl(
+      { timestamp: t0, type: "session_meta", payload: { id: switchThread, cwd: TEST_ROOT } },
+      { timestamp: t0, type: "turn_context", payload: { model: "gpt-6.2-sol", service_tier: "default" } },
+      { timestamp: t0, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 1000, output_tokens: 200 } } } },
+      { timestamp: t1, type: "turn_context", payload: { model: "gpt-6.3-astra", service_tier: "fast" } },
+      { timestamp: t1, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 1200, output_tokens: 250 } } } },
+      { timestamp: t1, type: "event_msg", payload: { type: "task_complete", turn_id: "t-switch", duration_ms: 1000 } }
+    ))));
+    await appendUsageRecord({
+      job_id: "codex-switch-mcp-1",
+      thread_id: switchThread,
+      ts: t1,
+      tool: "codex_resume",
+      pool: "chatgpt_subscription",
+      model: "gpt-6.3-astra",
+      service_tier: "fast",
+      status: "completed",
+      baseline_usage: { input_tokens: 1000, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 200, reasoning_output_tokens: 0 },
+      input_tokens: 1200,
+      output_tokens: 250
+    }, ledgerPath);
+
+    const switchAll = await summarizeUsage({ period: "all", ledgerPath, codexHome });
+    const byModel = Object.fromEntries(switchAll.by_model_costs.map((m) => [m.model, m]));
+    assert.equal(byModel["gpt-6.2-sol"].input_tokens, 1000);
+    assert.equal(byModel["gpt-6.2-sol"].output_tokens, 200);
+    assert.equal(byModel["gpt-6.3-astra"].input_tokens, 200);
+    assert.equal(byModel["gpt-6.3-astra"].output_tokens, 50);
+
+    // 2. Rolling cutoff inside a single hour (10:05=100, 10:25=160, 10:50=200; cutoff 10:30 => 40, not 100)
+    // plus overlapping segment regression (stale 80 after 200) and repaired duplicate turn duration + mtime inversion
+    const rollHome = path.join(dir, "roll-home");
+    const rollDir = path.join(rollHome, "sessions", "2026", "12", "15");
+    await fsp.mkdir(rollDir, { recursive: true });
+    const rollThread = "rolling-mono-thread";
+    const cutoffMs = now - 7 * 86_400_000;
+    const before1 = new Date(cutoffMs - 25 * 60_000).toISOString();
+    const before2 = new Date(cutoffMs - 5 * 60_000).toISOString();
+    const after1 = new Date(cutoffMs + 20 * 60_000).toISOString();
+    const segA = path.join(rollDir, `rollout-2026-12-15T10-00-00-${rollThread}.jsonl.zst`);
+    const segB = path.join(rollDir, `rollout-2026-12-15T10-30-00-${rollThread}_seg2.jsonl.zst`);
+    await fsp.writeFile(segA, zlib.zstdCompressSync(Buffer.from(jsonl(
+      { timestamp: before1, type: "session_meta", payload: { id: rollThread, cwd: TEST_ROOT, timestamp: before1 } },
+      { timestamp: before1, type: "turn_context", payload: { model: "gpt-6.2-sol", service_tier: "fast" } },
+      { timestamp: before1, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 100, output_tokens: 10 } } } },
+      { timestamp: before2, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 160, output_tokens: 16 } } } },
+      { timestamp: before2, type: "event_msg", payload: { type: "task_complete", turn_id: "rep-1" } }
+    ))));
+    // Continuation segment omits unchanged settings (inherits sol/fast), repairs rep-1 duration,
+    // and includes a stale regressing snapshot (80) after 200!
+    await fsp.writeFile(segB, zlib.zstdCompressSync(Buffer.from(jsonl(
+      { timestamp: before1, type: "session_meta", payload: { id: rollThread, cwd: TEST_ROOT, timestamp: before1 } },
+      { timestamp: after1, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 200, output_tokens: 20 } } } },
+      { timestamp: after1, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 80, output_tokens: 5 } } } },
+      { timestamp: after1, type: "event_msg", payload: { type: "task_complete", turn_id: "rep-1", duration_ms: 2000 } }
+    ))));
+    // Invert mtimes so segA looks newer on filesystem, proving event chronology wins!
+    await fsp.utimes(segB, new Date(now - 60_000), new Date(now - 60_000));
+    await fsp.utimes(segA, new Date(now), new Date(now));
+
+    const [mergedRoll] = await listLocalCodexSessions({ codexHome: rollHome, limit: 10 });
+    assert.equal(mergedRoll.usage.input_tokens, 200);
+    assert.equal(mergedRoll.duration_ms, 2000); // repaired from null!
+    assert.equal(mergedRoll.service_tier, "fast");
+    assert.equal(mergedRoll.rollout_path, segB);
+
+    const rollSummary = await summarizeUsage({ period: "7d", ledgerPath: path.join(dir, "empty-roll.jsonl"), codexHome: rollHome });
+    assert.equal(rollSummary.totals.input_tokens, 40);
+    assert.equal(rollSummary.totals.output_tokens, 4);
+
+    // 3. Missing historical segment on an old thread + in-period MCP resume must NOT leak [0..baseline] into today,
+    // while a same-day CLI-originated thread resumed via MCP MUST preserve its earlier same-day CLI usage!
+    const missingHistHome = path.join(dir, "missing-hist-home");
+    const mhDir = path.join(missingHistHome, "sessions", "2026", "12", "22");
+    await fsp.mkdir(mhDir, { recursive: true });
+    const mhThread = "missing-hist-thread";
+    const sameDayThread = "same-day-cli-then-mcp";
+    const mhLedger = path.join(dir, "mh-usage.jsonl");
+    await fsp.writeFile(path.join(mhDir, `rollout-2026-12-22T12-00-00-${mhThread}.jsonl`), jsonl(
+      { timestamp: t0, type: "session_meta", payload: { id: mhThread, cwd: TEST_ROOT, timestamp: t0 } },
+      { timestamp: t1, type: "turn_context", payload: { model: "gpt-6.2-sol", service_tier: "default" } },
+      { timestamp: t1, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 120, output_tokens: 25 } } } }
+    ));
+    await fsp.writeFile(path.join(mhDir, `rollout-2026-12-22T12-05-00-${sameDayThread}.jsonl`), jsonl(
+      { timestamp: t1, type: "session_meta", payload: { id: sameDayThread, cwd: TEST_ROOT, timestamp: t1 } },
+      { timestamp: t1, type: "turn_context", payload: { model: "gpt-6.2-sol" } },
+      { timestamp: t1, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 100, output_tokens: 20 } } } },
+      { timestamp: t1, type: "turn_context", payload: { model: "gpt-6.2-sol", service_tier: "fast" } },
+      { timestamp: t1, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 150, output_tokens: 30 } } } }
+    ));
+    await appendUsageRecord({
+      job_id: "codex-mh-1",
+      thread_id: mhThread,
+      ts: t1,
+      tool: "codex_resume",
+      pool: "chatgpt_subscription",
+      model: "gpt-6.2-sol",
+      service_tier: "default",
+      status: "completed",
+      baseline_usage: { input_tokens: 100, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 20, reasoning_output_tokens: 0 },
+      input_tokens: 120,
+      output_tokens: 25
+    }, mhLedger);
+    await appendUsageRecord({
+      job_id: "codex-sameday-1",
+      thread_id: sameDayThread,
+      ts: t1,
+      tool: "codex_resume",
+      pool: "chatgpt_subscription",
+      model: "gpt-6.2-sol",
+      service_tier: "fast",
+      status: "completed",
+      baseline_usage: { input_tokens: 100, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 20, reasoning_output_tokens: 0 },
+      input_tokens: 150,
+      output_tokens: 30
+    }, mhLedger);
+    const mhToday = await summarizeUsage({ period: "today", ledgerPath: mhLedger, codexHome: missingHistHome });
+    // mhThread: 20/5 MCP only; sameDayThread: 100/20 CLI (default) + 50/10 MCP (fast) => total 170/35!
+    assert.equal(mhToday.totals.input_tokens, 170);
+    assert.equal(mhToday.totals.output_tokens, 35);
+    assert.equal(mhToday.pools.chatgpt_subscription.local_cli_calls, 1);
+    // Verify single-segment tier switch did NOT retroactively reprice sameDayThread's earlier default tokens as fast
+    const sameDaySession = (await listLocalCodexSessions({ codexHome: missingHistHome })).find((s) => s.thread_id === sameDayThread);
+    const sameDayByTier = Object.fromEntries(sameDaySession.usage_by_bucket.map((b) => [b.service_tier, b.usage.input_tokens]));
+    assert.equal(sameDayByTier.default, 100);
+    assert.equal(sameDayByTier.fast, 50);
+
+    // 4. Legacy v2.1 job record (2-field usage_at_start) backfills consistent incremental delta
+    // and enforces cached + cache_write <= input_tokens invariant
+    const legacyLedger = path.join(dir, "legacy-v21.jsonl");
+    const legacyV21Job = {
+      job_id: "codex-legacy-v21-res",
+      thread_id: "legacy-v21-thread",
+      subcommand: "resume",
+      model: "gpt-6.2-sol",
+      service_tier: "default",
+      status: "completed",
+      auth_mode: "chatgpt-subscription",
+      started_at: t1,
+      finished_at: t1,
+      usage_at_start: { output_tokens: 20, total_tokens: 100 },
+      usage: { input_tokens: 90, cached_input_tokens: 50, cache_write_input_tokens: 40, output_tokens: 30, reasoning_output_tokens: 0, total_tokens: 120 }
+    };
+    const legacyInc = incrementalJobUsage(legacyV21Job);
+    assert.equal(legacyInc.input_tokens, 10);
+    assert.ok(legacyInc.cached_input_tokens + legacyInc.cache_write_input_tokens <= legacyInc.input_tokens);
+    saveJobRecord(legacyV21Job, jobsDir);
+    assert.equal(await backfillUsageFromLegacyJobs({ ledgerPath: legacyLedger, jobsDir }), 1);
+    const backfilledRow = JSON.parse((await fsp.readFile(legacyLedger, "utf8")).trim());
+    assert.equal(backfilledRow.input_tokens, 10);
+    assert.equal(backfilledRow.output_tokens, 10);
+
+    // 5. Oversized (>16 MiB) JSONL line does NOT drop the following valid record;
+    // split turn across segments pairs task_started (seg1) with task_complete (seg2)
+    const splitHome = path.join(dir, "split-home");
+    const splitDir = path.join(splitHome, "sessions", "2026", "12", "22");
+    await fsp.mkdir(splitDir, { recursive: true });
+    const splitThread = "split-turn-and-bigline";
+    const sStart = new Date(now - 5000).toISOString();
+    const sEnd = new Date(now - 1000).toISOString();
+    const hugeLine = `{"type":"event_msg","payload":{"type":"world_state","blob":"${"z".repeat(16 * 1024 * 1024 + 64)}"}}\n`;
+    await fsp.writeFile(
+      path.join(splitDir, `rollout-2026-12-22T09-00-00-${splitThread}.jsonl`),
+      hugeLine + jsonl(
+        { timestamp: sStart, type: "session_meta", payload: { id: splitThread, cwd: TEST_ROOT, timestamp: sStart } },
+        { timestamp: sStart, type: "event_msg", payload: { type: "task_started", turn_id: "cross-seg-turn" } },
+        { type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 50, output_tokens: 5 } } } },
+        { timestamp: sStart, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 50, output_tokens: 5 } } } }
+      )
+    );
+    await fsp.writeFile(
+      path.join(splitDir, `rollout-2026-12-22T09-01-00-${splitThread}_seg2.jsonl`),
+      jsonl(
+        { timestamp: sStart, type: "session_meta", payload: { id: splitThread, cwd: TEST_ROOT, timestamp: sStart } },
+        { timestamp: sEnd, type: "event_msg", payload: { type: "task_complete", turn_id: "cross-seg-turn" } }
+      )
+    );
+    const [splitSession] = await listLocalCodexSessions({ codexHome: splitHome });
+    assert.equal(splitSession.thread_id, splitThread);
+    assert.equal(splitSession.usage.input_tokens, 50);
+    assert.equal(splitSession.duration_ms, 4000);
+
+    // 6. Deleting the last rollout in a sessions root prunes its metadata from sessions-index.json
+    const pruneHome = path.join(dir, "prune-home");
+    const pruneDir = path.join(pruneHome, "sessions", "2026", "12", "22");
+    await fsp.mkdir(pruneDir, { recursive: true });
+    const loneFile = path.join(pruneDir, "rollout-2026-12-22T01-00-00-lone-thread.jsonl");
+    await fsp.writeFile(loneFile, jsonl({ type: "session_meta", payload: { id: "lone-thread", cwd: TEST_ROOT } }));
+    assert.equal((await listLocalCodexSessions({ codexHome: pruneHome })).length, 1);
+    assert.ok(JSON.parse(await fsp.readFile(SESSIONS_INDEX_PATH, "utf8")).roots[path.join(pruneHome, "sessions")]);
+    await fsp.unlink(loneFile);
+    assert.equal((await listLocalCodexSessions({ codexHome: pruneHome })).length, 0);
+    assert.equal(JSON.parse(await fsp.readFile(SESSIONS_INDEX_PATH, "utf8")).roots[path.join(pruneHome, "sessions")], undefined);
   });
 });
 
@@ -5070,6 +5572,50 @@ globalThis.fetch = (_, { signal }) => new Promise((resolve, reject) => {
     assert.doesNotMatch(html(), />priority<|>fast<|>ultrafast<|>default<|tier-default/);
     assert.match(html(), />12\.5 tok\/s<\/span>/);
     assert.doesNotMatch(html(), /2h 00m/);
+  });
+
+  it("renders all four model families, default service_tier, and pricing/skipped-zst notes in dashboard", async () => {
+    const { bridge, nodes } = await mountApp({});
+    bridge.ontoolresult({
+      structuredContent: {
+        view: "dashboard",
+        codex_installed: true,
+        codex_authenticated: true,
+        codex_defaults: { model: "gpt-6.3-astra", model_reasoning_effort: "high", service_tier: "fast" },
+        resolved_family_models: {
+          sol: "gpt-6.2-sol",
+          astra: "gpt-6.3-astra",
+          terra: "gpt-6.1-terra",
+          luna: "gpt-6-luna"
+        },
+        usage_summary: {
+          pools: { chatgpt_subscription: {}, openai_platform_api: {} },
+          totals: { has_unpriced_usage: true, has_estimated_usage: true },
+          skipped_compressed_sessions_count: 14,
+          corrupt_sessions_count: 2,
+          by_model_costs: []
+        },
+        recent_jobs: [{
+          job_id: "codex-resume-ui-1",
+          status: "completed",
+          source: "mcp",
+          subcommand: "resume",
+          model: "gpt-6.2-sol",
+          usage: { input_tokens: 120000, output_tokens: 25000, total_tokens: 145000 },
+          incremental_usage: { input_tokens: 20000, output_tokens: 5000, total_tokens: 25000 },
+          estimated_api_usd: 0.09
+        }],
+        recent_assets: []
+      }
+    });
+    const html = nodes.get("#panel-dashboard").innerHTML;
+    assert.match(html, /gpt-6\.3-astra \/ high \/ fast/);
+    assert.match(html, /gpt-6\.2-sol · gpt-6\.3-astra · gpt-6\.1-terra · gpt-6-luna/);
+    assert.match(html, /includes unpriced calls/);
+    assert.match(html, /includes approximate estimates/);
+    assert.match(html, /14 compressed \.jsonl\.zst session\(s\) skipped/);
+    assert.match(html, /2 unreadable session archive\(s\) skipped/);
+    assert.match(html, /25,000 tokens/);
   });
 
   it("opens System Health immediately, escapes report text and supports re-check and close", async () => {
