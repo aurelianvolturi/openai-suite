@@ -358,7 +358,7 @@ export async function readCodexHealth({ diagnose = false, mode = "all", signal }
 
 export function buildFriendlyDoctorReport({
   codexInstalled, codexVersion, codexAuthenticated, authStatusText, apiStatus = {}, guardrails = {},
-  sessionsCount, rawDoctor, doctorExecError
+  sessionsCount, skippedCompressed = 0, corruptSessions = 0, rawDoctor, doctorExecError
 } = {}) {
   const raw = rawDoctor?.checks && typeof rawDoctor.checks === "object" && !Array.isArray(rawDoctor.checks)
     ? rawDoctor : null;
@@ -452,10 +452,17 @@ export function buildFriendlyDoctorReport({
   const space = diagnostics["system.disk"]?.details?.["CODEX_HOME available"];
   const rolloutFiles = diagnostics["state.paths"]?.details?.["active rollout files"];
   const count = /^\d+/.exec(rolloutFiles)?.[0] ?? sessionsCount;
-  const storage = [space && `${space} free`, count != null && `${count} local sessions`].filter(Boolean).join(" · ");
+  const skippedNote = skippedCompressed > 0
+    ? `${skippedCompressed} compressed .jsonl.zst session${skippedCompressed === 1 ? "" : "s"} skipped (requires Node >= 22.15)`
+    : null;
+  const corruptNote = corruptSessions > 0
+    ? `${corruptSessions} unreadable session archive${corruptSessions === 1 ? "" : "s"} skipped`
+    : null;
+  const storage = [space && `${space} free`, count != null && `${count} local sessions`, skippedNote, corruptNote].filter(Boolean).join(" · ");
   group("storage-history", "Local Storage & Session History", ["system.disk", "state.paths", "state.rollout_db_parity"],
     storage ? `Storage healthy (${storage})` : "Storage healthy", "Local storage or session history needs attention.",
-    "Check free disk space and the session history in your Codex home.", storage || null);
+    skippedNote ? "Upgrade Node.js to >= 22.15 to index compressed .jsonl.zst sessions." : "Check free disk space and the session history in your Codex home.",
+    storage || null);
 
   const config = diagnostics["config.load"];
   const mcp = diagnostics["mcp.config"];
@@ -506,6 +513,7 @@ export async function buildDashboardSnapshot({
     source: j.source || "mcp",
     subcommand: j.subcommand ?? null,
     model: j.model ?? null,
+    models_used: Array.isArray(j.models_used) && j.models_used.length ? j.models_used : undefined,
     effort: j.effort ?? null,
     service_tier: j.service_tier,
     speed_tier_label: j.speed_tier_label,
@@ -519,8 +527,10 @@ export async function buildDashboardSnapshot({
     cwd: j.cwd ?? null,
     rollout_path: j.rollout_path ?? null,
     usage: j.usage || null,
+    incremental_usage: j.incremental_usage ?? null,
     estimated_api_usd: j.estimated_api_usd ?? null,
     cache_savings_usd: j.cache_savings_usd ?? null,
+    pricing_confidence: j.pricing_confidence ?? null,
     files_changed_count: Array.isArray(j.files_changed)
       ? j.files_changed.length
       : j.files_changed_count || 0,
@@ -557,7 +567,9 @@ export async function buildDashboardSnapshot({
     recent_jobs: recentJobs,
     ...(includeAssets ? { recent_assets: assets } : {}),
     ...(diagnose ? { doctor: buildFriendlyDoctorReport({ ...health,
-      sessionsCount: includeLocalSessions && includeJobs ? jobPage.local_cli_count : null }) } : {})
+      sessionsCount: includeLocalSessions && includeJobs ? jobPage.local_cli_count : null,
+      skippedCompressed: usage?.skipped_compressed_sessions_count || 0,
+      corruptSessions: usage?.corrupt_sessions_count || 0 }) } : {})
   };
 }
 

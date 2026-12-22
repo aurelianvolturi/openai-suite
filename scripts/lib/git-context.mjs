@@ -21,7 +21,7 @@ const DIFF_FLAGS = [
   "--output-indicator-old=-",
   "--output-indicator-context= "
 ];
-const SECRET_PATTERN = /sk-(?:proj-)?[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----|Bearer eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
+const SECRET_PATTERN = /sk-(?:proj-)?[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)|Bearer eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g;
 const PRIVATE_KEY_START = /-----BEGIN [A-Z ]*PRIVATE KEY-----/;
 const PRIVATE_KEY_END = /-----END [A-Z ]*PRIVATE KEY-----/;
 const REDACTED = "[REDACTED_SECRET]";
@@ -73,28 +73,66 @@ function redactSecrets(text, metadata) {
 function redactDiff(raw, metadata) {
   const lines = raw.split("\n");
   const redactedLines = new Set();
+  const strippedHeaders = new Set();
   const keyStarts = new Set();
+  const flushOpenKey = (keyLines) => {
+    if (!keyLines.length) return;
+    keyStarts.add(keyLines[0]);
+    for (const keyLine of keyLines) redactedLines.add(keyLine);
+    keyLines.length = 0;
+  };
   // Follow each version independently. An unchanged BEGIN line can be shared
   // by a deleted key and its replacement, each with its own END line.
+  // Keep open-key state across hunks within the same file, strip hunk-header
+  // context while inside a key, and handle truncated head/tail PEM blocks.
   for (const otherVersion of ["+", "-"]) {
     let inHunk = false;
     let keyLines = [];
+    let hunkHeaderIndex = -1;
+    let hunkVersionLines = [];
     for (const [index, line] of lines.entries()) {
-      if (line.startsWith("@@")) inHunk = true;
+      if (line.startsWith("diff --")) {
+        flushOpenKey(keyLines);
+        inHunk = false;
+        hunkHeaderIndex = -1;
+        hunkVersionLines = [];
+        continue;
+      }
+      if (line.startsWith("@@")) {
+        inHunk = true;
+        hunkHeaderIndex = index;
+        hunkVersionLines = [];
+        if (keyLines.length) strippedHeaders.add(index);
+        continue;
+      }
       if (!inHunk || !/^[ +-]/.test(line) || line[0] === otherVersion) continue;
-      if (!keyLines.length && !PRIVATE_KEY_START.test(line)) continue;
+      hunkVersionLines.push(index);
+      if (!keyLines.length) {
+        if (PRIVATE_KEY_START.test(line)) {
+          keyLines.push(index);
+          if (PRIVATE_KEY_END.test(line)) flushOpenKey(keyLines);
+        } else if (PRIVATE_KEY_END.test(line)) {
+          if (hunkHeaderIndex >= 0) strippedHeaders.add(hunkHeaderIndex);
+          keyStarts.add(hunkVersionLines[0]);
+          for (const prevLine of hunkVersionLines) redactedLines.add(prevLine);
+        }
+        continue;
+      }
       keyLines.push(index);
       if (PRIVATE_KEY_END.test(line)) {
-        keyStarts.add(keyLines[0]);
-        for (const keyLine of keyLines) redactedLines.add(keyLine);
-        keyLines = [];
+        flushOpenKey(keyLines);
       }
     }
+    flushOpenKey(keyLines);
   }
   metadata.redactedSecretsCount += keyStarts.size;
-  return lines.map((line, index) => redactedLines.has(index)
-    ? line[0] + REDACTED
-    : redactSecrets(line, metadata)).join("\n");
+  return lines.map((line, index) => {
+    if (redactedLines.has(index)) return line[0] + REDACTED;
+    if (strippedHeaders.has(index)) {
+      return line.replace(/^(@@[^@]+@@).*$/, `$1 ${REDACTED}`);
+    }
+    return redactSecrets(line, metadata);
+  }).join("\n");
 }
 
 function fencedBlock(text, language = "") {

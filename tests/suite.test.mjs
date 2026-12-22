@@ -6,6 +6,7 @@ import path from "node:path";
 import { after, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import zlib from "node:zlib";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -114,6 +115,7 @@ Object.assign(process.env, {
 });
 
 const {
+  EFFORT_ENUM,
   isSensitiveRelativePath,
   jobSpeedTier,
   jobThroughput,
@@ -124,19 +126,24 @@ const {
   JOBS_DIR,
   JOBS_TMP_DIR,
   PRICING_CONFIG_PATH,
+  SESSIONS_INDEX_PATH,
   UI_APP_URI,
   UI_MIME_TYPE
 } = await import("../scripts/lib/constants.mjs");
 const {
   buildConfigArgs,
   ensureApiCodexEnv,
+  getCodexModelCapabilities,
   getLocalOpenAiApiKeyInfo,
   getOpenAiApiKey,
   getOpenAiApiKeyStatus,
+  normalizeApiModel,
   parseConfiguredMcpServerNames,
+  readCodexConfigSummary,
   redactApiSecrets,
   resolvePathFrom,
-  runQuickCommand
+  runQuickCommand,
+  validateCodexModelOptions
 } = await import("../scripts/lib/config.mjs");
 const {
   buildResumeArgsForRetry,
@@ -157,6 +164,7 @@ const {
   describeMcpJob,
   describeMcpJobDetail,
   getAssetManifestEntry,
+  incrementalJobUsage,
   isValidJobId,
   listAssetManifest,
   listJobRecords,
@@ -164,6 +172,7 @@ const {
   listUnifiedCodexJobs,
   pruneJobArtifacts,
   readJobRecord,
+  readResumeBaselines,
   reconcileStaleJobs,
   saveAssetManifestEntry,
   saveJobRecord,
@@ -172,16 +181,25 @@ const {
   tailJobLog
 } = await import("../scripts/lib/jobs-store.mjs");
 const { estimateTokenCostUsd, formatUsd } = await import("../scripts/lib/pricing.mjs");
-const { listLocalCodexSessions, parseJobLogEntries } = await import("../scripts/lib/codex-sessions.mjs");
+const {
+  clearSessionsMemoryCache,
+  HAS_ZSTD,
+  listLocalCodexSessions,
+  parseJobLogEntries,
+  readLogTailWindow
+} = await import("../scripts/lib/codex-sessions.mjs");
 const { buildFriendlyDoctorReport, openLocalFileInOs, sameLocalPath } = await import("../scripts/lib/ui-app.mjs");
 const {
   cancelOpenAIResponse,
   compactOpenAIResponse,
+  encodePcm16ToWav,
   extractResponsesOutput,
   fetchWithRetry,
+  getModelLifecycleInfo,
   getOpenAIResponse,
   handleOpenAiAudioSpeech,
   handleOpenAiAudioTranscribe,
+  handleOpenAiImageEdit,
   handleOpenAiImageGenerate,
   handleOpenAiListModels,
   resolveImageFormatAndPaths,
@@ -818,6 +836,71 @@ mcp_servers = { inline_one = { command = "a" }, "inline-two" = { command = "b" }
       absolute
     );
   });
+
+  it("supports persistent effort, priority fast_mode, independent API aliases, and cache capability validation", async () => {
+    assert.equal(EFFORT_ENUM.safeParse("persistent").success, true);
+    assert.equal(extractRequestMeta("codex_run", { effort: "persistent" }).params.effort, "persistent");
+    assert.equal(normalizeApiModel("astra"), "gpt-6.3-astra");
+
+    const prioArgs = buildConfigArgs({ model: "gpt-6.3-astra", effort: "persistent", service_tier: "priority" });
+    assert.ok(prioArgs.includes("fast_mode"));
+    assert.ok(prioArgs.includes('model_reasoning_effort="persistent"'));
+
+    const cacheHome = await makeTmpDir("models-cache-");
+    await fsp.writeFile(path.join(cacheHome, "models_cache.json"), JSON.stringify({
+      models: [
+        {
+          slug: "gpt-6.3-astra",
+          priority: 1,
+          visibility: "list",
+          supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }, { effort: "persistent" }],
+          additional_speed_tiers: ["fast"],
+          input_modalities: ["text", "image", "audio"]
+        },
+        {
+          slug: "gpt-6.2-sol",
+          priority: 3,
+          visibility: "list",
+          supported_reasoning_levels: [{ effort: "low" }, { effort: "high" }],
+          additional_speed_tiers: ["fast", "ultrafast"]
+        }
+      ]
+    }));
+    assert.equal(validateCodexModelOptions({ model: "gpt-6.3-astra", effort: "persistent", service_tier: "fast", codexHome: cacheHome }), null);
+    assert.match(
+      validateCodexModelOptions({ model: "gpt-6.2-sol", effort: "persistent", codexHome: cacheHome }),
+      /does not support effort 'persistent'/
+    );
+    assert.match(
+      validateCodexModelOptions({ model: "gpt-6.3-astra", service_tier: "ultrafast", codexHome: cacheHome }),
+      /does not advertise service_tier 'ultrafast'/
+    );
+    assert.equal(validateCodexModelOptions({ model: "gpt-6.3-astra", service_tier: "default", codexHome: cacheHome }), null);
+
+    // Mixed cache shapes: non-array service_tiers alongside valid additional_speed_tiers and string efforts
+    const mixedHome = await makeTmpDir("models-cache-mixed-");
+    await fsp.writeFile(path.join(mixedHome, "models_cache.json"), JSON.stringify({
+      models: [
+        {
+          slug: "gpt-6.3-mixed",
+          display_name: "GPT-6.3 Mixed",
+          visibility: "list",
+          supported_reasoning_levels: ["low", { effort: "persistent" }, null],
+          additional_speed_tiers: ["fast"],
+          service_tiers: { invalid: true },
+          input_modalities: ["text", 42, "audio"]
+        }
+      ]
+    }));
+    const caps = getCodexModelCapabilities("gpt-6.3-mixed", mixedHome);
+    assert.deepEqual(caps.efforts, ["low", "persistent"]);
+    assert.deepEqual(caps.speed_tiers, ["fast"]);
+    assert.deepEqual(caps.input_modalities, ["text", "audio"]);
+    const summary = readCodexConfigSummary(mixedHome);
+    assert.equal(summary.models.length, 1);
+    assert.deepEqual(summary.models[0].efforts, ["low", "persistent"]);
+    assert.deepEqual(summary.models[0].speed_tiers, ["fast"]);
+  });
 });
 
 describe("jobs-store & usage ledger", () => {
@@ -963,6 +1046,21 @@ describe("API-equivalent pricing", () => {
     assertUsd(estimateTokenCostUsd(speech).media_usd, 0.03);
     assertUsd(estimateTokenCostUsd({ ...speech, audio_seconds: 0 }).media_usd, 0.015);
     assertUsd(estimateTokenCostUsd({ ...speech, output_tokens: 1_000 }).estimated_usd, 0.012);
+
+    const astra63 = estimateTokenCostUsd({ model: "gpt-6.3-astra", input_tokens: 100_000, output_tokens: 10_000 });
+    assert.equal(astra63.matched_model, "gpt-6.3-astra");
+    assertUsd(astra63.estimated_usd, 1.2);
+
+    const realtime = estimateTokenCostUsd({
+      model: "gpt-realtime-2.1-mini",
+      input_tokens: 1_000_000,
+      audio_input_tokens: 0,
+      output_tokens: 500_000,
+      audio_output_tokens: 400_000
+    });
+    assert.equal(realtime.matched_model, "gpt-realtime-2.1-mini");
+    // Text in: 1M * 0.6 = 0.6; Text out: 0.1M * 2.4 = 0.24; Audio out: 0.4M * 20 = 8.0 => 8.84
+    assertUsd(realtime.estimated_usd, 8.84);
   });
 
   it("merges file and environment overrides while retaining valid default rates", async (t) => {
@@ -1021,6 +1119,88 @@ describe("API-equivalent pricing", () => {
     }
     assert.equal(formatUsd(null), "$0.00");
     assert.equal(formatUsd("not a number"), "$0.00");
+  });
+
+  it("applies service_tier multipliers, GPT-6.3 long-context rates, media-only fixes, and alias overrides", async (t) => {
+    const oldOverrides = process.env.OPENAI_SUITE_PRICING_JSON;
+    t.after(async () => {
+      if (oldOverrides === undefined) delete process.env.OPENAI_SUITE_PRICING_JSON;
+      else process.env.OPENAI_SUITE_PRICING_JSON = oldOverrides;
+      await fsp.rm(PRICING_CONFIG_PATH, { force: true });
+    });
+
+    // Standard vs Fast (2x) vs Flex (0.5x) vs Long-Context (>272k single_call)
+    const baseUsage = { model: "gpt-6.3-astra", input_tokens: 100_000, cached_input_tokens: 20_000, output_tokens: 10_000 };
+    const std = estimateTokenCostUsd({ ...baseUsage, service_tier: "default" });
+    const fast = estimateTokenCostUsd({ ...baseUsage, service_tier: "fast" });
+    const prio = estimateTokenCostUsd({ ...baseUsage, service_tier: "priority" });
+    const flex = estimateTokenCostUsd({ ...baseUsage, service_tier: "flex" });
+    const ultra = estimateTokenCostUsd({ ...baseUsage, service_tier: "ultrafast" });
+    assert.equal(std.pricing_confidence, "exact");
+    assert.equal(fast.pricing_confidence, "exact");
+    assert.equal(ultra.pricing_confidence, "estimated");
+    assertUsd(fast.estimated_usd, std.estimated_usd * 2);
+    assertUsd(prio.estimated_usd, fast.estimated_usd);
+    assertUsd(fast.cache_savings_usd, std.cache_savings_usd * 2);
+    assertUsd(flex.estimated_usd, std.estimated_usd * 0.5);
+
+    const longSingle = estimateTokenCostUsd({
+      model: "gpt-6.3-astra", input_tokens: 300_000, output_tokens: 10_000, single_call: true
+    });
+    const longMultiTurn = estimateTokenCostUsd({
+      model: "gpt-6.3-astra", input_tokens: 300_000, output_tokens: 10_000
+    });
+    // Single call >272k: 0.3M * $16 + 0.01M * $60 = $4.80 + $0.60 = $5.40
+    assertUsd(longSingle.estimated_usd, 5.4);
+    // Aggregated multi-turn: 0.3M * $8 + 0.01M * $40 = $2.40 + $0.40 = $2.80
+    assertUsd(longMultiTurn.estimated_usd, 2.8);
+
+    // Media-only models: non-zero output_tokens must NOT suppress per-minute billing;
+    // missing audio_seconds must return priced: false and pricing_confidence: "unknown".
+    const transcribeWithOut = estimateTokenCostUsd({ model: "gpt-transcribe", output_tokens: 120, audio_seconds: 60 });
+    assert.equal(transcribeWithOut.priced, true);
+    assert.equal(transcribeWithOut.pricing_confidence, "exact");
+    assertUsd(transcribeWithOut.estimated_usd, 0.0045);
+
+    const transcribeMissingDur = estimateTokenCostUsd({ model: "gpt-transcribe", output_tokens: 120 });
+    assert.equal(transcribeMissingDur.priced, false);
+    assert.equal(transcribeMissingDur.pricing_confidence, "unknown");
+    assert.equal(transcribeMissingDur.estimated_usd, 0);
+
+    // Alias override "astra" applies to canonical "gpt-6.3-astra", while explicit slug wins in same source
+    process.env.OPENAI_SUITE_PRICING_JSON = JSON.stringify({
+      tier_multipliers: { fast: 1.5 },
+      models: {
+        astra: { output_per_1m: 50 }
+      }
+    });
+    const aliasOverridden = estimateTokenCostUsd({ model: "gpt-6.3-astra", output_tokens: 1_000_000, service_tier: "fast" });
+    assert.equal(aliasOverridden.pricing_confidence, "override");
+    assertUsd(aliasOverridden.estimated_usd, 75);
+
+    process.env.OPENAI_SUITE_PRICING_JSON = JSON.stringify({
+      tier_multipliers: { default: 1.25 },
+      models: {
+        "gpt-6.3-astra": { cached_input_per_1m: 0.25 },
+        astra: { output_per_1m: 50 }
+      }
+    });
+    // Explicit canonical slug overrides alias even on dated alias lookups; partial
+    // override retains built-in long_context rates on non-overridden fields and
+    // honors default tier multiplier override.
+    const defaultMult = estimateTokenCostUsd({ model: "gpt-6.2-sol", output_tokens: 1_000_000 });
+    assert.equal(defaultMult.pricing_confidence, "override");
+    assertUsd(defaultMult.estimated_usd, 12.5);
+    assertUsd(
+      estimateTokenCostUsd({ model: "astra-2026-12-01", input_tokens: 1_000_000, cached_input_tokens: 1_000_000, service_tier: "api" }).estimated_usd,
+      0.25
+    );
+    const partialLong = estimateTokenCostUsd({
+      model: "gpt-6.3-astra", input_tokens: 300_000, cached_input_tokens: 100_000, output_tokens: 10_000,
+      service_tier: "api", single_call: true
+    });
+    // Uncached 0.2M * $16 (long-context default) + cached 0.1M * $0.25 (override) + out 0.01M * $50 (alias override)
+    assertUsd(partialLong.estimated_usd, 3.2 + 0.025 + 0.5);
   });
 });
 
@@ -1240,6 +1420,416 @@ describe("local Codex sessions and unified jobs", () => {
     assert.equal((await tailJobLog(running.job_id, { tailLines: 1 })).text,
       JSON.stringify(task("task_started")));
     assert.equal((await tailJobLog("missing-thread")).ok, false);
+  });
+
+  it("indexes .jsonl.zst sessions, merges segmented rollouts, caches in sessions-index.json, and tracks per-interval buckets", {
+    skip: !HAS_ZSTD
+  }, async (t) => {
+    const codexHome = await makeTmpDir("zstd-sessions-");
+    const day1Dir = path.join(codexHome, "sessions", "2026", "12", "01");
+    const day2Dir = path.join(codexHome, "sessions", "2026", "12", "22");
+    await Promise.all([fsp.mkdir(day1Dir, { recursive: true }), fsp.mkdir(day2Dir, { recursive: true })]);
+
+    const threadId = "01a26604-bd9f-7651-88de-518ed53430d1";
+    const now = new Date();
+    const tenDaysAgo = new Date(now.getTime() - 10 * 86_400_000);
+    const fiveMinAgo = new Date(now.getTime() - 300_000);
+    const oneMinAgo = new Date(now.getTime() - 60_000);
+    const jsonl = (...rows) => rows.map((r) => JSON.stringify(r)).join("\n") + "\n";
+
+    // Segment 1 (10 days ago, gpt-6.2-sol, default): 1000 in / 200 out, 1 turn (1500ms)
+    const seg1Path = path.join(day1Dir, `rollout-2026-12-01T10-00-00-${threadId}.jsonl.zst`);
+    const seg1Raw = jsonl(
+      { timestamp: tenDaysAgo.toISOString(), type: "session_meta", payload: { id: threadId, cwd: TEST_ROOT, timestamp: tenDaysAgo.toISOString() } },
+      { timestamp: tenDaysAgo.toISOString(), type: "turn_context", payload: { model: "gpt-6.2-sol", service_tier: "default", effort: "high" } },
+      { timestamp: tenDaysAgo.toISOString(), type: "event_msg", payload: { type: "task_started", turn_id: "turn-1" } },
+      { timestamp: tenDaysAgo.toISOString(), type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 1000, cached_input_tokens: 200, output_tokens: 200, total_tokens: 1200 } } } },
+      { timestamp: tenDaysAgo.toISOString(), type: "event_msg", payload: { type: "task_complete", turn_id: "turn-1", duration_ms: 1500 } }
+    );
+    await fsp.writeFile(seg1Path, zlib.zstdCompressSync(Buffer.from(seg1Raw)));
+    await fsp.utimes(seg1Path, tenDaysAgo, tenDaysAgo);
+
+    // Segment 2 (today, switched to gpt-6.3-astra fast): +500 in / +100 out (cum 1500/300), duplicate turn-1 + new turn-2 (2500ms)
+    const seg2Path = path.join(day2Dir, `rollout-2026-12-22T10-00-00-${threadId}_seg2.jsonl.zst`);
+    const seg2Raw = jsonl(
+      { timestamp: fiveMinAgo.toISOString(), type: "session_meta", payload: { id: threadId, cwd: TEST_ROOT, timestamp: fiveMinAgo.toISOString() } },
+      { timestamp: fiveMinAgo.toISOString(), type: "turn_context", payload: { model: "gpt-6.3-astra", service_tier: "fast", effort: "persistent" } },
+      { timestamp: fiveMinAgo.toISOString(), type: "event_msg", payload: { type: "task_complete", turn_id: "turn-1", duration_ms: 1500 } },
+      { timestamp: fiveMinAgo.toISOString(), type: "event_msg", payload: { type: "task_started", turn_id: "turn-2" } },
+      { timestamp: oneMinAgo.toISOString(), type: "event_msg", payload: { type: "item_completed", item: { id: "msg-zst", type: "AgentMessage", text: "Compressed hello!" } } },
+      { timestamp: oneMinAgo.toISOString(), type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 1500, cached_input_tokens: 300, output_tokens: 300, total_tokens: 1800 } } } },
+      { timestamp: oneMinAgo.toISOString(), type: "event_msg", payload: { type: "task_complete", turn_id: "turn-2", duration_ms: 2500 } }
+    );
+    await fsp.writeFile(seg2Path, zlib.zstdCompressSync(Buffer.from(seg2Raw)));
+    await fsp.utimes(seg2Path, now, now);
+
+    // Corrupt .jsonl.zst must be skipped without throwing
+    const corruptPath = path.join(day2Dir, "rollout-2026-12-22T09-00-00-corrupt-thread.jsonl.zst");
+    await fsp.writeFile(corruptPath, Buffer.from("not-valid-zstd-bytes"));
+
+    const sessions = await listLocalCodexSessions({ codexHome, limit: 50 });
+    assert.equal(sessions.length, 1);
+    const merged = sessions[0];
+    assert.equal(merged.thread_id, threadId);
+    assert.equal(merged.started_at, tenDaysAgo.toISOString());
+    assert.equal(merged.rollout_path, seg2Path);
+    assert.equal(merged.duration_ms, 4000); // 1500 + 2500 without double-counting turn-1
+    assert.equal(merged.model, "gpt-6.3-astra");
+    assert.equal(merged.service_tier, "fast");
+    assert.deepEqual(merged.models_used.sort(), ["gpt-6.2-sol", "gpt-6.3-astra"]);
+    assert.equal(merged.usage.input_tokens, 1500);
+    assert.equal(merged.usage.output_tokens, 300);
+    assert.equal(merged.usage_by_bucket.length, 2);
+
+    const solCost = estimateTokenCostUsd({ model: "gpt-6.2-sol", service_tier: "default", input_tokens: 1000, cached_input_tokens: 200, output_tokens: 200 });
+    const astraCost = estimateTokenCostUsd({ model: "gpt-6.3-astra", service_tier: "fast", input_tokens: 500, cached_input_tokens: 100, output_tokens: 100 });
+    assert.ok(Math.abs(merged.estimated_api_usd - (solCost.estimated_usd + astraCost.estimated_usd)) < 1e-12);
+
+    // Tail works directly on .jsonl.zst (including >1 MiB compressed log streaming ring buffer)
+    const tail = await tailJobLog(threadId, { codexHome });
+    assert.equal(tail.ok, true);
+    assert.equal(tail.source, "codex-cli");
+    assert.ok(tail.entries.some((e) => e.summary === "Compressed hello!"));
+
+    const bigZst = path.join(day2Dir, "big-tail.jsonl.zst");
+    const bigPayload = jsonl({ type: "event_msg", payload: { type: "world_state", blob: "x".repeat(1200 * 1024) } }) +
+      jsonl({ type: "event_msg", payload: { type: "item_completed", item: { id: "end-1", type: "AgentMessage", text: "Tail end" } } });
+    await fsp.writeFile(bigZst, zlib.zstdCompressSync(Buffer.from(bigPayload)));
+    const bigWindow = await readLogTailWindow(bigZst, { tailLines: 20, maxChars: 2000 });
+    assert.equal(bigWindow.truncated, true);
+    assert.ok(bigWindow.offset > 0);
+    assert.match(bigWindow.records, /Tail end/);
+
+    // Persistent sessions-index.json survives cold memory without corrupting results
+    const indexStat = await fsp.stat(SESSIONS_INDEX_PATH);
+    assert.ok(indexStat.size > 0);
+    if (process.platform !== "win32") assert.equal(indexStat.mode & 0o777, 0o600);
+    clearSessionsMemoryCache();
+    const warmSessions = await listLocalCodexSessions({ codexHome, limit: 50 });
+    assert.equal(warmSessions.length, 1);
+    assert.equal(warmSessions[0].duration_ms, 4000);
+    assert.equal(warmSessions[0].usage_by_bucket.length, 2);
+
+    // summarizeUsage today only counts Segment 2 (+500 in / +100 out on gpt-6.3-astra fast),
+    // while "all" attributes both models without inflating local_cli_calls.
+    const ledgerPath = path.join(codexHome, "empty-usage.jsonl");
+    const todaySum = await summarizeUsage({ period: "today", ledgerPath, codexHome });
+    assert.equal(todaySum.pools.chatgpt_subscription.local_cli_calls, 1);
+    assert.equal(todaySum.totals.input_tokens, 500);
+    assert.equal(todaySum.totals.output_tokens, 100);
+    assert.ok(Math.abs(todaySum.totals.subscription_api_equivalent_usd - astraCost.estimated_usd) < 1e-12);
+
+    const allSum = await summarizeUsage({ period: "all", ledgerPath, codexHome });
+    assert.equal(allSum.pools.chatgpt_subscription.local_cli_calls, 1);
+    assert.equal(allSum.totals.input_tokens, 1500);
+    assert.equal(allSum.totals.output_tokens, 300);
+    assert.deepEqual(allSum.by_model_costs.map((m) => m.model).sort(), ["gpt-6.2-sol", "gpt-6.3-astra"]);
+  });
+
+  it("accounts for first MCP resume of a CLI-originated thread incrementally without shifting history into today", async () => {
+    const dir = await makeTmpDir("cli-resume-baseline-");
+    const ledgerPath = path.join(dir, "usage.jsonl");
+    const codexHome = path.join(dir, ".codex");
+    const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "01");
+    await fsp.mkdir(rolloutDir, { recursive: true });
+
+    const threadId = "cli-origin-thread-1";
+    const tenDaysAgo = new Date(Date.now() - 10 * 86_400_000);
+    const now = new Date();
+    const cliInitial = {
+      input_tokens: 100_000, cached_input_tokens: 40_000, cache_write_input_tokens: 0,
+      output_tokens: 20_000, reasoning_output_tokens: 5_000, total_tokens: 120_000
+    };
+    const afterMcpResume = {
+      input_tokens: 120_000, cached_input_tokens: 50_000, cache_write_input_tokens: 0,
+      output_tokens: 25_000, reasoning_output_tokens: 6_000, total_tokens: 145_000
+    };
+    const expectedDelta = {
+      input_tokens: 20_000, cached_input_tokens: 10_000, cache_write_input_tokens: 0,
+      output_tokens: 5_000, reasoning_output_tokens: 1_000, total_tokens: 25_000
+    };
+
+    const rolloutFile = path.join(rolloutDir, `rollout-2026-12-01T10-00-00-${threadId}.jsonl`);
+    await fsp.writeFile(rolloutFile, [
+      { timestamp: tenDaysAgo.toISOString(), type: "session_meta", payload: { id: threadId, cwd: TEST_ROOT } },
+      { timestamp: tenDaysAgo.toISOString(), type: "turn_context", payload: { model: "gpt-6.2-sol", service_tier: "default" } },
+      { timestamp: tenDaysAgo.toISOString(), type: "event_msg", payload: { type: "token_count", info: { total_token_usage: cliInitial } } },
+      { timestamp: tenDaysAgo.toISOString(), type: "event_msg", payload: { type: "task_complete", duration_ms: 5000 } }
+    ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+    await fsp.utimes(rolloutFile, tenDaysAgo, tenDaysAgo);
+
+    // Capture full 5-field baseline before MCP resume runs
+    const baselines = await readResumeBaselines(codexHome);
+    const baseline = baselines.get(threadId);
+    assert.deepEqual(baseline, cliInitial);
+
+    // Simulate MCP resume completing today and updating rollout with cumulative tokens
+    await fsp.appendFile(rolloutFile, [
+      { timestamp: now.toISOString(), type: "event_msg", payload: { type: "token_count", info: { total_token_usage: afterMcpResume } } },
+      { timestamp: now.toISOString(), type: "event_msg", payload: { type: "task_complete", duration_ms: 2000 } }
+    ].map((r) => JSON.stringify(r)).join("\n") + "\n");
+    await fsp.utimes(rolloutFile, now, now);
+
+    const resumeJob = {
+      job_id: "codex-resume-cli-1",
+      subcommand: "resume",
+      thread_id: threadId,
+      model: "gpt-6.2-sol",
+      service_tier: "fast",
+      status: "completed",
+      started_at: new Date(now.getTime() - 2000).toISOString(),
+      finished_at: now.toISOString(),
+      duration_ms: 2000,
+      usage_at_start: baseline,
+      usage: afterMcpResume
+    };
+    assert.deepEqual(incrementalJobUsage(resumeJob), expectedDelta);
+    const described = describeMcpJob(resumeJob);
+    assert.deepEqual(described.usage, afterMcpResume);
+    assert.deepEqual(described.incremental_usage, expectedDelta);
+    const expectedMcpCost = estimateTokenCostUsd({ ...expectedDelta, model: "gpt-6.2-sol", service_tier: "fast" });
+    assert.ok(Math.abs(described.estimated_api_usd - expectedMcpCost.estimated_usd) < 1e-12);
+
+    await appendUsageRecord({
+      job_id: resumeJob.job_id,
+      thread_id: threadId,
+      ts: now.toISOString(),
+      tool: "codex_resume",
+      pool: "chatgpt_subscription",
+      model: "gpt-6.2-sol",
+      service_tier: "fast",
+      status: "completed",
+      baseline_usage: baseline,
+      ...afterMcpResume
+    }, ledgerPath);
+
+    // Today window must show ONLY the incremental 20k/5k MCP tokens (0 local CLI double-count!)
+    const today = await summarizeUsage({ period: "today", ledgerPath, codexHome });
+    assert.equal(today.pools.chatgpt_subscription.mcp_calls, 1);
+    assert.equal(today.pools.chatgpt_subscription.local_cli_calls, 0);
+    assert.equal(today.totals.input_tokens, expectedDelta.input_tokens);
+    assert.equal(today.totals.output_tokens, expectedDelta.output_tokens);
+    assert.ok(Math.abs(today.totals.subscription_api_equivalent_usd - expectedMcpCost.estimated_usd) < 1e-12);
+
+    // All-time window must show CLI 100k/20k + MCP 20k/5k = 120k/25k total (no double-count!)
+    const all = await summarizeUsage({ period: "all", ledgerPath, codexHome });
+    assert.equal(all.pools.chatgpt_subscription.mcp_calls, 1);
+    assert.equal(all.pools.chatgpt_subscription.local_cli_calls, 1);
+    assert.equal(all.totals.input_tokens, afterMcpResume.input_tokens);
+    assert.equal(all.totals.output_tokens, afterMcpResume.output_tokens);
+  });
+
+  it("handles cumulative-range model switches, rolling cutoffs, monotonic segments, missing history, legacy v2.1 backfills, and empty-dir pruning", {
+    skip: !HAS_ZSTD
+  }, async () => {
+    const dir = await makeTmpDir("v220-edge-cases-");
+    const codexHome = path.join(dir, ".codex");
+    const ledgerPath = path.join(dir, "usage.jsonl");
+    const jobsDir = path.join(dir, "jobs");
+    const rolloutDir = path.join(codexHome, "sessions", "2026", "12", "22");
+    await fsp.mkdir(rolloutDir, { recursive: true });
+    const jsonl = (...rows) => rows.map((r) => JSON.stringify(r)).join("\n") + "\n";
+
+    // 1. CLI (0..1000 on gpt-6.2-sol default) -> MCP resume (1000..1200 on gpt-6.3-astra fast):
+    // Ledger range [1000,1200] must subtract from gpt-6.3-astra fast, NOT from gpt-6.2-sol default!
+    const switchThread = "switch-cli-to-mcp-thread";
+    const now = Date.now();
+    const t0 = new Date(now - 2 * 86_400_000).toISOString();
+    const t1 = new Date(now - 10_000).toISOString();
+    const switchFile = path.join(rolloutDir, `rollout-2026-12-22T10-00-00-${switchThread}.jsonl.zst`);
+    await fsp.writeFile(switchFile, zlib.zstdCompressSync(Buffer.from(jsonl(
+      { timestamp: t0, type: "session_meta", payload: { id: switchThread, cwd: TEST_ROOT } },
+      { timestamp: t0, type: "turn_context", payload: { model: "gpt-6.2-sol", service_tier: "default" } },
+      { timestamp: t0, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 1000, output_tokens: 200 } } } },
+      { timestamp: t1, type: "turn_context", payload: { model: "gpt-6.3-astra", service_tier: "fast" } },
+      { timestamp: t1, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 1200, output_tokens: 250 } } } },
+      { timestamp: t1, type: "event_msg", payload: { type: "task_complete", turn_id: "t-switch", duration_ms: 1000 } }
+    ))));
+    await appendUsageRecord({
+      job_id: "codex-switch-mcp-1",
+      thread_id: switchThread,
+      ts: t1,
+      tool: "codex_resume",
+      pool: "chatgpt_subscription",
+      model: "gpt-6.3-astra",
+      service_tier: "fast",
+      status: "completed",
+      baseline_usage: { input_tokens: 1000, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 200, reasoning_output_tokens: 0 },
+      input_tokens: 1200,
+      output_tokens: 250
+    }, ledgerPath);
+
+    const switchAll = await summarizeUsage({ period: "all", ledgerPath, codexHome });
+    const byModel = Object.fromEntries(switchAll.by_model_costs.map((m) => [m.model, m]));
+    assert.equal(byModel["gpt-6.2-sol"].input_tokens, 1000);
+    assert.equal(byModel["gpt-6.2-sol"].output_tokens, 200);
+    assert.equal(byModel["gpt-6.3-astra"].input_tokens, 200);
+    assert.equal(byModel["gpt-6.3-astra"].output_tokens, 50);
+
+    // 2. Rolling cutoff inside a single hour (10:05=100, 10:25=160, 10:50=200; cutoff 10:30 => 40, not 100)
+    // plus overlapping segment regression (stale 80 after 200) and repaired duplicate turn duration + mtime inversion
+    const rollHome = path.join(dir, "roll-home");
+    const rollDir = path.join(rollHome, "sessions", "2026", "12", "15");
+    await fsp.mkdir(rollDir, { recursive: true });
+    const rollThread = "rolling-mono-thread";
+    const cutoffMs = now - 7 * 86_400_000;
+    const before1 = new Date(cutoffMs - 25 * 60_000).toISOString();
+    const before2 = new Date(cutoffMs - 5 * 60_000).toISOString();
+    const after1 = new Date(cutoffMs + 20 * 60_000).toISOString();
+    const segA = path.join(rollDir, `rollout-2026-12-15T10-00-00-${rollThread}.jsonl.zst`);
+    const segB = path.join(rollDir, `rollout-2026-12-15T10-30-00-${rollThread}_seg2.jsonl.zst`);
+    await fsp.writeFile(segA, zlib.zstdCompressSync(Buffer.from(jsonl(
+      { timestamp: before1, type: "session_meta", payload: { id: rollThread, cwd: TEST_ROOT, timestamp: before1 } },
+      { timestamp: before1, type: "turn_context", payload: { model: "gpt-6.2-sol", service_tier: "fast" } },
+      { timestamp: before1, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 100, output_tokens: 10 } } } },
+      { timestamp: before2, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 160, output_tokens: 16 } } } },
+      { timestamp: before2, type: "event_msg", payload: { type: "task_complete", turn_id: "rep-1" } }
+    ))));
+    // Continuation segment omits unchanged settings (inherits sol/fast), repairs rep-1 duration,
+    // and includes a stale regressing snapshot (80) after 200!
+    await fsp.writeFile(segB, zlib.zstdCompressSync(Buffer.from(jsonl(
+      { timestamp: before1, type: "session_meta", payload: { id: rollThread, cwd: TEST_ROOT, timestamp: before1 } },
+      { timestamp: after1, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 200, output_tokens: 20 } } } },
+      { timestamp: after1, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 80, output_tokens: 5 } } } },
+      { timestamp: after1, type: "event_msg", payload: { type: "task_complete", turn_id: "rep-1", duration_ms: 2000 } }
+    ))));
+    // Invert mtimes so segA looks newer on filesystem, proving event chronology wins!
+    await fsp.utimes(segB, new Date(now - 60_000), new Date(now - 60_000));
+    await fsp.utimes(segA, new Date(now), new Date(now));
+
+    const [mergedRoll] = await listLocalCodexSessions({ codexHome: rollHome, limit: 10 });
+    assert.equal(mergedRoll.usage.input_tokens, 200);
+    assert.equal(mergedRoll.duration_ms, 2000); // repaired from null!
+    assert.equal(mergedRoll.service_tier, "fast");
+    assert.equal(mergedRoll.rollout_path, segB);
+
+    const rollSummary = await summarizeUsage({ period: "7d", ledgerPath: path.join(dir, "empty-roll.jsonl"), codexHome: rollHome });
+    assert.equal(rollSummary.totals.input_tokens, 40);
+    assert.equal(rollSummary.totals.output_tokens, 4);
+
+    // 3. Missing historical segment on an old thread + in-period MCP resume must NOT leak [0..baseline] into today,
+    // while a same-day CLI-originated thread resumed via MCP MUST preserve its earlier same-day CLI usage!
+    const missingHistHome = path.join(dir, "missing-hist-home");
+    const mhDir = path.join(missingHistHome, "sessions", "2026", "12", "22");
+    await fsp.mkdir(mhDir, { recursive: true });
+    const mhThread = "missing-hist-thread";
+    const sameDayThread = "same-day-cli-then-mcp";
+    const mhLedger = path.join(dir, "mh-usage.jsonl");
+    await fsp.writeFile(path.join(mhDir, `rollout-2026-12-22T12-00-00-${mhThread}.jsonl`), jsonl(
+      { timestamp: t0, type: "session_meta", payload: { id: mhThread, cwd: TEST_ROOT, timestamp: t0 } },
+      { timestamp: t1, type: "turn_context", payload: { model: "gpt-6.2-sol", service_tier: "default" } },
+      { timestamp: t1, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 120, output_tokens: 25 } } } }
+    ));
+    await fsp.writeFile(path.join(mhDir, `rollout-2026-12-22T12-05-00-${sameDayThread}.jsonl`), jsonl(
+      { timestamp: t1, type: "session_meta", payload: { id: sameDayThread, cwd: TEST_ROOT, timestamp: t1 } },
+      { timestamp: t1, type: "turn_context", payload: { model: "gpt-6.2-sol" } },
+      { timestamp: t1, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 100, output_tokens: 20 } } } },
+      { timestamp: t1, type: "turn_context", payload: { model: "gpt-6.2-sol", service_tier: "fast" } },
+      { timestamp: t1, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 150, output_tokens: 30 } } } }
+    ));
+    await appendUsageRecord({
+      job_id: "codex-mh-1",
+      thread_id: mhThread,
+      ts: t1,
+      tool: "codex_resume",
+      pool: "chatgpt_subscription",
+      model: "gpt-6.2-sol",
+      service_tier: "default",
+      status: "completed",
+      baseline_usage: { input_tokens: 100, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 20, reasoning_output_tokens: 0 },
+      input_tokens: 120,
+      output_tokens: 25
+    }, mhLedger);
+    await appendUsageRecord({
+      job_id: "codex-sameday-1",
+      thread_id: sameDayThread,
+      ts: t1,
+      tool: "codex_resume",
+      pool: "chatgpt_subscription",
+      model: "gpt-6.2-sol",
+      service_tier: "fast",
+      status: "completed",
+      baseline_usage: { input_tokens: 100, cached_input_tokens: 0, cache_write_input_tokens: 0, output_tokens: 20, reasoning_output_tokens: 0 },
+      input_tokens: 150,
+      output_tokens: 30
+    }, mhLedger);
+    const mhToday = await summarizeUsage({ period: "today", ledgerPath: mhLedger, codexHome: missingHistHome });
+    // mhThread: 20/5 MCP only; sameDayThread: 100/20 CLI (default) + 50/10 MCP (fast) => total 170/35!
+    assert.equal(mhToday.totals.input_tokens, 170);
+    assert.equal(mhToday.totals.output_tokens, 35);
+    assert.equal(mhToday.pools.chatgpt_subscription.local_cli_calls, 1);
+    // Verify single-segment tier switch did NOT retroactively reprice sameDayThread's earlier default tokens as fast
+    const sameDaySession = (await listLocalCodexSessions({ codexHome: missingHistHome })).find((s) => s.thread_id === sameDayThread);
+    const sameDayByTier = Object.fromEntries(sameDaySession.usage_by_bucket.map((b) => [b.service_tier, b.usage.input_tokens]));
+    assert.equal(sameDayByTier.default, 100);
+    assert.equal(sameDayByTier.fast, 50);
+
+    // 4. Legacy v2.1 job record (2-field usage_at_start) backfills consistent incremental delta
+    // and enforces cached + cache_write <= input_tokens invariant
+    const legacyLedger = path.join(dir, "legacy-v21.jsonl");
+    const legacyV21Job = {
+      job_id: "codex-legacy-v21-res",
+      thread_id: "legacy-v21-thread",
+      subcommand: "resume",
+      model: "gpt-6.2-sol",
+      service_tier: "default",
+      status: "completed",
+      auth_mode: "chatgpt-subscription",
+      started_at: t1,
+      finished_at: t1,
+      usage_at_start: { output_tokens: 20, total_tokens: 100 },
+      usage: { input_tokens: 90, cached_input_tokens: 50, cache_write_input_tokens: 40, output_tokens: 30, reasoning_output_tokens: 0, total_tokens: 120 }
+    };
+    const legacyInc = incrementalJobUsage(legacyV21Job);
+    assert.equal(legacyInc.input_tokens, 10);
+    assert.ok(legacyInc.cached_input_tokens + legacyInc.cache_write_input_tokens <= legacyInc.input_tokens);
+    saveJobRecord(legacyV21Job, jobsDir);
+    assert.equal(await backfillUsageFromLegacyJobs({ ledgerPath: legacyLedger, jobsDir }), 1);
+    const backfilledRow = JSON.parse((await fsp.readFile(legacyLedger, "utf8")).trim());
+    assert.equal(backfilledRow.input_tokens, 10);
+    assert.equal(backfilledRow.output_tokens, 10);
+
+    // 5. Oversized (>16 MiB) JSONL line does NOT drop the following valid record;
+    // split turn across segments pairs task_started (seg1) with task_complete (seg2)
+    const splitHome = path.join(dir, "split-home");
+    const splitDir = path.join(splitHome, "sessions", "2026", "12", "22");
+    await fsp.mkdir(splitDir, { recursive: true });
+    const splitThread = "split-turn-and-bigline";
+    const sStart = new Date(now - 5000).toISOString();
+    const sEnd = new Date(now - 1000).toISOString();
+    const hugeLine = `{"type":"event_msg","payload":{"type":"world_state","blob":"${"z".repeat(16 * 1024 * 1024 + 64)}"}}\n`;
+    await fsp.writeFile(
+      path.join(splitDir, `rollout-2026-12-22T09-00-00-${splitThread}.jsonl`),
+      hugeLine + jsonl(
+        { timestamp: sStart, type: "session_meta", payload: { id: splitThread, cwd: TEST_ROOT, timestamp: sStart } },
+        { timestamp: sStart, type: "event_msg", payload: { type: "task_started", turn_id: "cross-seg-turn" } },
+        { type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 50, output_tokens: 5 } } } },
+        { timestamp: sStart, type: "event_msg", payload: { type: "token_count", info: { total_token_usage: { input_tokens: 50, output_tokens: 5 } } } }
+      )
+    );
+    await fsp.writeFile(
+      path.join(splitDir, `rollout-2026-12-22T09-01-00-${splitThread}_seg2.jsonl`),
+      jsonl(
+        { timestamp: sStart, type: "session_meta", payload: { id: splitThread, cwd: TEST_ROOT, timestamp: sStart } },
+        { timestamp: sEnd, type: "event_msg", payload: { type: "task_complete", turn_id: "cross-seg-turn" } }
+      )
+    );
+    const [splitSession] = await listLocalCodexSessions({ codexHome: splitHome });
+    assert.equal(splitSession.thread_id, splitThread);
+    assert.equal(splitSession.usage.input_tokens, 50);
+    assert.equal(splitSession.duration_ms, 4000);
+
+    // 6. Deleting the last rollout in a sessions root prunes its metadata from sessions-index.json
+    const pruneHome = path.join(dir, "prune-home");
+    const pruneDir = path.join(pruneHome, "sessions", "2026", "12", "22");
+    await fsp.mkdir(pruneDir, { recursive: true });
+    const loneFile = path.join(pruneDir, "rollout-2026-12-22T01-00-00-lone-thread.jsonl");
+    await fsp.writeFile(loneFile, jsonl({ type: "session_meta", payload: { id: "lone-thread", cwd: TEST_ROOT } }));
+    assert.equal((await listLocalCodexSessions({ codexHome: pruneHome })).length, 1);
+    assert.ok(JSON.parse(await fsp.readFile(SESSIONS_INDEX_PATH, "utf8")).roots[path.join(pruneHome, "sessions")]);
+    await fsp.unlink(loneFile);
+    assert.equal((await listLocalCodexSessions({ codexHome: pruneHome })).length, 0);
+    assert.equal(JSON.parse(await fsp.readFile(SESSIONS_INDEX_PATH, "utf8")).roots[path.join(pruneHome, "sessions")], undefined);
   });
 });
 
@@ -2008,6 +2598,85 @@ describe("git-context, diff review and secret exclusion", () => {
     assert.equal(ctx.context.match(/^@@ /gm)?.length, 1);
     assert.match(ctx.context, /^-line 20\n\+KEPT_START\n\+KEPT_END\n line 21$/m);
   });
+
+  it("conservatively redacts truncated unclosed PEM private key blocks in diffs", async () => {
+    const repo = await createReviewRepo({
+      "cert.txt": [
+        "line 1",
+        "-----BEGIN PRIVATE KEY-----",
+        "UNCLOSED_SECRET_BODY_LINE_1",
+        "UNCLOSED_SECRET_BODY_LINE_2",
+        ...Array.from({ length: 12 }, (_, i) => `filler-${i}`),
+        "-----END PRIVATE KEY-----",
+        ""
+      ].join("\n")
+    });
+    await fsp.writeFile(path.join(repo, "cert.txt"), [
+      "line 1",
+      "-----BEGIN PRIVATE KEY-----",
+      "ROTATED_UNCLOSED_SECRET_BODY",
+      "UNCLOSED_SECRET_BODY_LINE_2",
+      ...Array.from({ length: 12 }, (_, i) => `filler-${i}`),
+      "-----END PRIVATE KEY-----",
+      ""
+    ].join("\n"));
+    const ctx = await collectGitReviewContext(repo);
+    assert.equal(ctx.ok, true, ctx.error);
+    assert.doesNotMatch(ctx.context, /UNCLOSED_SECRET_BODY|ROTATED_UNCLOSED_SECRET_BODY/);
+    assert.ok(ctx.redactedSecretsCount >= 1);
+  });
+
+  it("keeps PEM private-key redaction state active across separate hunks within one file", async () => {
+    const repo = await createReviewRepo({
+      "multi-hunk-cert.txt": [
+        "header",
+        "-----BEGIN PRIVATE KEY-----",
+        "HUNK1_OLD_SECRET",
+        ...Array.from({ length: 12 }, (_, i) => `unchanged-key-body-${i}`),
+        "HUNK2_OLD_SECRET",
+        "-----END PRIVATE KEY-----",
+        "footer",
+        ""
+      ].join("\n")
+    });
+    await fsp.writeFile(path.join(repo, "multi-hunk-cert.txt"), [
+      "header",
+      "-----BEGIN PRIVATE KEY-----",
+      "HUNK1_NEW_SECRET",
+      ...Array.from({ length: 12 }, (_, i) => `unchanged-key-body-${i}`),
+      "HUNK2_NEW_SECRET",
+      "-----END PRIVATE KEY-----",
+      "footer",
+      ""
+    ].join("\n"));
+    const ctx = await collectGitReviewContext(repo);
+    assert.equal(ctx.ok, true, ctx.error);
+    assert.ok((ctx.context.match(/^@@ /gm)?.length ?? 0) >= 2, "expected multiple hunks in fixture");
+    assert.doesNotMatch(ctx.context, /HUNK1_OLD_SECRET|HUNK1_NEW_SECRET|HUNK2_OLD_SECRET|HUNK2_NEW_SECRET/);
+
+    // Hunk containing only the tail of a PEM block (unmatched END without visible BEGIN)
+    const tailRepo = await createReviewRepo({
+      "tail-cert.txt": [
+        "-----BEGIN PRIVATE KEY-----",
+        ...Array.from({ length: 12 }, (_, i) => `top-secret-key-line-${i}`),
+        "TAIL_SECRET_OLD",
+        "-----END PRIVATE KEY-----",
+        "after-key",
+        ""
+      ].join("\n")
+    });
+    await fsp.writeFile(path.join(tailRepo, "tail-cert.txt"), [
+      "-----BEGIN PRIVATE KEY-----",
+      ...Array.from({ length: 12 }, (_, i) => `top-secret-key-line-${i}`),
+      "TAIL_SECRET_NEW",
+      "-----END PRIVATE KEY-----",
+      "after-key",
+      ""
+    ].join("\n"));
+    const tailCtx = await collectGitReviewContext(tailRepo);
+    assert.equal(tailCtx.ok, true, tailCtx.error);
+    assert.doesNotMatch(tailCtx.context, /TAIL_SECRET_OLD|TAIL_SECRET_NEW|top-secret-key-line-/);
+  });
 });
 
 describe("review parsing, deduplication and two-pass merge", () => {
@@ -2123,6 +2792,18 @@ describe("review parsing, deduplication and two-pass merge", () => {
     assert.deepEqual(parseStructuredReview(raw).findings, [finding]);
     assert.match(formatStructuredReview(raw), /Unused argument/);
     assert.equal(deduplicateFindings([null, finding]).length, 1);
+  });
+
+  it("redacts secrets from failed pass stderr diagnostics during two-pass merge", () => {
+    const secret = "sk-proj-ReviewStderrLeakCheck1234567890";
+    const merged = mergeTwoPassReviews({
+      j1: { status: "failed", stderr_tail: `Auth failed with ${secret} Bearer tok_xyz123` },
+      j2: { status: "failed", errors: [`Upstream echoed ${secret}`] }
+    });
+    assert.equal(merged.isError, true);
+    assert.equal(merged.text.includes(secret), false);
+    assert.equal(JSON.stringify(merged.structuredContent).includes(secret), false);
+    assert.match(merged.text, /\[REDACTED_API_KEY\]/);
   });
 });
 
@@ -2518,9 +3199,78 @@ describe("openai-api helpers", () => {
       {
         method: "POST",
         url: "https://openai-suite.test/v1/responses/compact",
-        body: { model: "gpt-6.2-astra", input: "Keep context", previous_response_id: responseId }
+        body: { model: "gpt-6.3-astra", input: "Keep context", previous_response_id: responseId }
       }
     ]);
+  });
+
+  it("redacts echoed secrets in HTTP 200 failed responses and rejects unsupported GPT-6.3 API tiers", async (t) => {
+    const secret = "sk-proj-Http200FailLeakCheck1234567890";
+    const requests = mockOpenAi(t, () => Response.json({
+      id: "resp_fail_200",
+      status: "failed",
+      error: { code: "invalid_request", message: `Key rejected: ${secret} Bearer secret_tok_999` }
+    }));
+
+    const badTier = await runOpenAIResponses({ input: "test", model: "gpt-6.3-astra", service_tier: "flex" });
+    assert.equal(badTier.isError, true);
+    assert.match(badTier.content[0].text, /does not support service_tier 'flex'/);
+    assert.equal(requests.length, 0);
+
+    const res = await runOpenAIResponses({ input: "test", stream: false, background: false });
+    assert.equal(res.isError, true);
+    assert.equal(res.content[0].text.includes(secret), false);
+    assert.equal(JSON.stringify(res.structuredContent).includes(secret), false);
+    assert.match(res.content[0].text, /\[REDACTED_API_KEY\]/);
+    assert.match(res.structuredContent.error.message, /Bearer \[REDACTED\]/);
+  });
+
+  it("rejects HTTP 200 error-only envelopes in GET/POST responses and redacts secret keys before clipping", async (t) => {
+    const keySecret = "sk-proj-EnvelopeKeyNameLeak999999";
+    const valSecret = "sk-proj-EnvelopeValueLeak888888";
+    const replies = [
+      Response.json({ error: { [keySecret]: `echo ${valSecret} ${"x".repeat(500)}` } }),
+      Response.json({
+        id: "resp_clip_fail",
+        status: "failed",
+        error: { [keySecret]: `${"a".repeat(200)} ${valSecret}` }
+      }),
+      Response.json({
+        id: "resp_completed_with_err",
+        status: "completed",
+        output_text: "ok",
+        error: { message: `leaked ${valSecret}` }
+      }),
+      Response.json({ id: "resp_cancel_err", error: { message: `leaked ${valSecret}` } }),
+      Response.json({ id: "resp_compact_err", error: { message: `leaked ${valSecret}` } })
+    ];
+    mockOpenAi(t, () => replies.shift());
+
+    const getErr = await getOpenAIResponse({ response_id: "resp_missing" });
+    assert.equal(getErr.isError, true);
+    assert.equal(getErr.content[0].text.includes(keySecret), false);
+    assert.equal(getErr.content[0].text.includes(valSecret), false);
+    assert.equal(JSON.stringify(getErr.structuredContent).includes(keySecret), false);
+    assert.equal(JSON.stringify(getErr.structuredContent).includes(valSecret), false);
+
+    const postErr = await runOpenAIResponses({ input: "test", stream: false, background: false, max_output_chars: 120 });
+    assert.equal(postErr.isError, true);
+    assert.equal(postErr.content[0].text.includes(keySecret), false);
+    assert.equal(postErr.content[0].text.includes(valSecret), false);
+    assert.equal(JSON.stringify(postErr.structuredContent).includes(keySecret), false);
+    assert.equal(JSON.stringify(postErr.structuredContent).includes(valSecret), false);
+
+    const getCompletedWithErr = await getOpenAIResponse({ response_id: "resp_completed_with_err" });
+    assert.equal(getCompletedWithErr.isError, true);
+    assert.equal(JSON.stringify(getCompletedWithErr).includes(valSecret), false);
+
+    const cancelWithErr = await cancelOpenAIResponse({ response_id: "resp_cancel_err" });
+    assert.equal(cancelWithErr.isError, true);
+    assert.equal(JSON.stringify(cancelWithErr).includes(valSecret), false);
+
+    const compactWithErr = await compactOpenAIResponse({ input: "keep" });
+    assert.equal(compactWithErr.isError, true);
+    assert.equal(JSON.stringify(compactWithErr).includes(valSecret), false);
   });
 
   it("keeps structured response JSON parseable while returning citations separately", async (t) => {
@@ -2630,37 +3380,380 @@ describe("openai-api helpers", () => {
     assert.equal(requests[0].body.n, 3);
   });
 
-  it("validates speech length and extension before charging and accepts the boundary length", async (t) => {
+  it("validates speech length, format, overwrite, Realtime WS, Chat Audio REST, and legacy TTS shutdown", async (t) => {
     const cwd = await makeTmpDir();
     t.after(() => fsp.rm(cwd, { recursive: true, force: true }));
-    const audio = Uint8Array.of(1, 2, 3);
-    const requests = mockOpenAi(t, () => new Response(audio, {
-      headers: { "content-type": "audio/wav" }
-    }));
+    const rawPcm = Buffer.from([1, 0, 2, 0, 3, 0, 4, 0]);
+    const mp3Audio = Buffer.from("ID3-mock-mp3");
+    const legacyAudio = Uint8Array.of(9, 8, 7);
+
+    const requests = mockOpenAi(t, (init) => {
+      const last = requests.at(-1);
+      if (last.url.endsWith("/realtime/client_secrets")) {
+        return Response.json({ value: "ek_synthetic_realtime_token" });
+      }
+      if (last.url.endsWith("/chat/completions")) {
+        return Response.json({
+          id: "chatcmpl_audio_1",
+          choices: [{ finish_reason: "stop", message: { audio: { data: mp3Audio.toString("base64") } } }],
+          usage: { prompt_tokens: 12, completion_tokens: 40, completion_tokens_details: { audio_tokens: 35 } }
+        });
+      }
+      return new Response(legacyAudio, { headers: { "content-type": "audio/wav" } });
+    });
+
+    const sentFrames = [];
+    class MockRealtimeWebSocket {
+      constructor(url, protocols) {
+        this.url = url;
+        this.protocols = protocols;
+        this.readyState = 0;
+        this.listeners = new Map();
+        queueMicrotask(() => {
+          this.readyState = 1;
+          this.emit("open", {});
+        });
+      }
+      addEventListener(type, fn) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(fn);
+      }
+      emit(type, evt) {
+        for (const fn of this.listeners.get(type) || []) fn(evt);
+      }
+      send(data) {
+        const frame = JSON.parse(data);
+        sentFrames.push(frame);
+        if (frame.type === "response.create") {
+          queueMicrotask(() => {
+            this.emit("message", { data: JSON.stringify({ type: "response.output_audio.delta", delta: rawPcm.toString("base64") }) });
+            this.emit("message", {
+              data: JSON.stringify({
+                type: "response.done",
+                response: {
+                  id: "resp_rt_1",
+                  status: "completed",
+                  usage: { input_tokens: 15, output_tokens: 50, output_token_details: { audio_tokens: 45 } }
+                }
+              })
+            });
+          });
+        }
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
 
     for (const input of ["", "a".repeat(4097)]) {
-      const result = await handleOpenAiAudioSpeech({ cwd, output_path: "speech.wav", input });
+      const result = await handleOpenAiAudioSpeech({ cwd, output_path: "speech.wav", input }, { createWebSocket: MockRealtimeWebSocket });
       assert.equal(result.isError, true);
       assert.match(result.content[0].text, /between 1 and 4096 characters/);
     }
     for (const args of [
       { output_path: "speech.wav", response_format: "mp3" },
-      { output_path: "speech.txt" }
+      { output_path: "speech.txt" },
+      { output_path: "speech.aac" }
     ]) {
-      const result = await handleOpenAiAudioSpeech({ cwd, input: "test", ...args });
+      const result = await handleOpenAiAudioSpeech({ cwd, input: "test", ...args }, { createWebSocket: MockRealtimeWebSocket });
       assert.equal(result.isError, true);
-      assert.match(result.content[0].text, /Format mismatch/);
     }
     assert.equal(requests.length, 0);
     assert.deepEqual(await fsp.readdir(cwd), []);
 
-    const result = await handleOpenAiAudioSpeech({ cwd, output_path: "speech.wav", input: "a".repeat(4096) });
-    assert.equal(result.isError, undefined, result.content[0].text);
-    assert.equal(result.structuredContent.output_path, path.join(cwd, "speech.wav"));
-    assert.deepEqual(await fsp.readFile(result.structuredContent.output_path), Buffer.from(audio));
-    assert.equal(requests.length, 1);
-    assert.equal(requests[0].body.response_format, "wav");
-    assert.equal(requests[0].body.input.length, 4096);
+    // Default wav routes to gpt-realtime-2.1-mini with 44-byte WAV header + boundary length 4096
+    const rtResult = await handleOpenAiAudioSpeech(
+      { cwd, output_path: "draft.v2", input: "a".repeat(4096) },
+      { createWebSocket: MockRealtimeWebSocket }
+    );
+    assert.equal(rtResult.isError, undefined, rtResult.content[0].text);
+    assert.equal(rtResult.structuredContent.model, "gpt-realtime-2.1-mini");
+    assert.equal(rtResult.structuredContent.endpoint_used, "realtime");
+    assert.equal(rtResult.structuredContent.output_path, path.join(cwd, "draft.v2.wav"));
+    const wavBytes = await fsp.readFile(rtResult.structuredContent.output_path);
+    assert.deepEqual(wavBytes, encodePcm16ToWav(rawPcm, 24000, 1));
+    assert.equal(wavBytes.subarray(0, 4).toString("ascii"), "RIFF");
+    assert.equal(sentFrames.some((f) => f.type === "conversation.item.create" && f.item.content[0].text.length === 4096), true);
+
+    // Overwrite protection blocks replacing existing file unless overwrite: true
+    const blockedOverwrite = await handleOpenAiAudioSpeech(
+      { cwd, output_path: "draft.v2.wav", input: "second" },
+      { createWebSocket: MockRealtimeWebSocket }
+    );
+    assert.equal(blockedOverwrite.isError, true);
+    assert.match(blockedOverwrite.content[0].text, /already exists.*overwrite: true/i);
+
+    const allowedOverwrite = await handleOpenAiAudioSpeech(
+      { cwd, output_path: "draft.v2.wav", input: "second", overwrite: true },
+      { createWebSocket: MockRealtimeWebSocket }
+    );
+    assert.equal(allowedOverwrite.isError, undefined, allowedOverwrite.content[0].text);
+
+    // Default mp3 routes to gpt-audio-mini over /chat/completions
+    const mp3Result = await handleOpenAiAudioSpeech({ cwd, output_path: "clip.mp3", input: "hello mp3" });
+    assert.equal(mp3Result.isError, undefined, mp3Result.content[0].text);
+    assert.equal(mp3Result.structuredContent.model, "gpt-audio-mini");
+    assert.equal(mp3Result.structuredContent.endpoint_used, "chat_audio");
+    assert.deepEqual(await fsp.readFile(path.join(cwd, "clip.mp3")), mp3Audio);
+
+    // Legacy TTS warns before 2027-01-06 and blocks on/after 2027-01-06
+    const beforeShutdown = await handleOpenAiAudioSpeech(
+      { cwd, output_path: "legacy.wav", input: "old tts", model: "gpt-4o-mini-tts" },
+      { nowMs: Date.parse("2026-12-22T12:00:00Z") }
+    );
+    assert.equal(beforeShutdown.isError, undefined, beforeShutdown.content[0].text);
+    assert.equal(beforeShutdown.structuredContent.endpoint_used, "audio_speech");
+    assert.match(beforeShutdown.structuredContent.deprecation_warning, /2027-01-06/);
+
+    const afterShutdown = await handleOpenAiAudioSpeech(
+      { cwd, output_path: "legacy-after.wav", input: "old tts", model: "gpt-4o-mini-tts" },
+      { nowMs: Date.parse("2027-01-06T00:00:00Z") }
+    );
+    assert.equal(afterShutdown.isError, true);
+    assert.match(afterShutdown.content[0].text, /shut down on 2027-01-06/i);
+  });
+
+  it("handles Node without WebSocket, malformed Realtime/Chat Audio payloads, and atomic file permissions/symlinks", async (t) => {
+    const cwd = await makeTmpDir("speech-hardening-");
+    t.after(() => fsp.rm(cwd, { recursive: true, force: true }));
+
+    // 1. Node 20 fallback (no global WebSocket): implicit wav routes to gpt-audio-mini; explicit realtime errors cleanly
+    const prevWs = globalThis.WebSocket;
+    globalThis.WebSocket = undefined;
+    t.after(() => { globalThis.WebSocket = prevWs; });
+
+    const validWav = encodePcm16ToWav(Buffer.from([1, 0, 2, 0]));
+    let chatReply = () => Response.json({
+      id: "chatcmpl_fallback",
+      choices: [{ finish_reason: "stop", message: { audio: { data: validWav.toString("base64") } } }],
+      usage: { prompt_tokens: 5, completion_tokens: 10 }
+    });
+    mockOpenAi(t, () => {
+      if (globalThis.__mockRealtimeSecret) {
+        globalThis.__mockRealtimeSecret = false;
+        return Response.json({ value: "ek_secret_token_never_leak_12345" });
+      }
+      return chatReply();
+    });
+
+    // Stem sibling directory must not block writing draft.v2.wav
+    await fsp.mkdir(path.join(cwd, "stem-dir"));
+    const stemWav = await handleOpenAiAudioSpeech({ cwd, output_path: "stem-dir", input: "hello" });
+    assert.equal(stemWav.isError, undefined, stemWav.content[0]?.text);
+    assert.equal(stemWav.structuredContent.output_path, path.join(cwd, "stem-dir.wav"));
+
+    const node20Wav = await handleOpenAiAudioSpeech({ cwd, output_path: "node20.wav", input: "hello" });
+    assert.equal(node20Wav.isError, undefined, node20Wav.content[0]?.text);
+    assert.equal(node20Wav.structuredContent.model, "gpt-audio-mini");
+    assert.equal(node20Wav.structuredContent.endpoint_used, "chat_audio");
+
+    // Multi-megabyte valid base64 audio (6 MiB decoded / 8 MiB base64) must not overflow V8 regex stack
+    const largePayload = Buffer.alloc(6 * 1024 * 1024, 0x2a);
+    chatReply = () => Response.json({
+      id: "chatcmpl_large",
+      choices: [{ finish_reason: "stop", message: { audio: { data: largePayload.toString("base64") } } }]
+    });
+    const largeMp3 = await handleOpenAiAudioSpeech({ cwd, output_path: "large.mp3", input: "big" });
+    assert.equal(largeMp3.isError, undefined, largeMp3.content[0]?.text);
+    assert.equal(largeMp3.structuredContent.bytes, largePayload.length);
+
+    const explicitRtNoWs = await handleOpenAiAudioSpeech({
+      cwd, output_path: "rt-fail.wav", input: "hello", model: "gpt-realtime-2.1-mini"
+    });
+    assert.equal(explicitRtNoWs.isError, true);
+    assert.match(explicitRtNoWs.content[0].text, /WebSocket support.*gpt-audio-mini/i);
+
+    // 2. Chat Audio rejects truncated/missing finish_reason, odd PCM16, bad WAV, and malformed base64
+    const protectedFile = path.join(cwd, "keep.mp3");
+    await fsp.writeFile(protectedFile, Buffer.from("ORIGINAL"), { mode: 0o640 });
+    for (const [label, outPath, replyFn, pattern] of [
+      ["length finish", "keep.mp3", () => Response.json({
+        id: "chatcmpl_len",
+        choices: [{ finish_reason: "length", message: { audio: { data: Buffer.from("PARTIAL").toString("base64") } } }]
+      }), /finish_reason='length'/],
+      ["missing finish", "keep.mp3", () => Response.json({
+        id: "chatcmpl_nofinish",
+        choices: [{ message: { audio: { data: Buffer.from("PARTIAL").toString("base64") } } }]
+      }), /finish_reason='missing'/],
+      ["bad b64", "keep.mp3", () => Response.json({
+        id: "chatcmpl_b64",
+        choices: [{ finish_reason: "stop", message: { audio: { data: "%%%not-base64%%%" } } }]
+      }), /malformed base64/i],
+      ["odd pcm16", "odd.pcm", () => Response.json({
+        id: "chatcmpl_oddpcm",
+        choices: [{ finish_reason: "stop", message: { audio: { data: Buffer.from([1]).toString("base64") } } }]
+      }), /truncated PCM16/i],
+      ["bad wav", "bad.wav", () => Response.json({
+        id: "chatcmpl_badwav",
+        choices: [{ finish_reason: "stop", message: { audio: { data: Buffer.from("NOT-A-WAV").toString("base64") } } }]
+      }), /invalid WAV/i]
+    ]) {
+      chatReply = replyFn;
+      const bad = await handleOpenAiAudioSpeech({ cwd, output_path: outPath, input: "hi", overwrite: true });
+      assert.equal(bad.isError, true, label);
+      assert.match(bad.content[0].text, pattern, label);
+    }
+    assert.equal((await fsp.readFile(protectedFile)).toString(), "ORIGINAL");
+
+    // 3. Overwrite preserves POSIX file mode and rejects symlink destination
+    chatReply = () => Response.json({
+      id: "chatcmpl_ok",
+      choices: [{ finish_reason: "stop", message: { audio: { data: Buffer.from("UPDATED").toString("base64") } } }]
+    });
+    const okOverwrite = await handleOpenAiAudioSpeech({ cwd, output_path: "keep.mp3", input: "hi", overwrite: true });
+    assert.equal(okOverwrite.isError, undefined, okOverwrite.content[0]?.text);
+    assert.equal((await fsp.readFile(protectedFile)).toString(), "UPDATED");
+    if (process.platform !== "win32") {
+      assert.equal((await fsp.stat(protectedFile)).mode & 0o777, 0o640);
+      assert.equal((await fsp.stat(path.join(cwd, "node20.wav"))).mode & 0o777, 0o600);
+      const linkPath = path.join(cwd, "link.mp3");
+      await fsp.symlink(protectedFile, linkPath);
+      const symlinkBlocked = await handleOpenAiAudioSpeech({ cwd, output_path: "link.mp3", input: "hi", overwrite: true });
+      assert.equal(symlinkBlocked.isError, true);
+      assert.match(symlinkBlocked.content[0].text, /symlink/i);
+    }
+
+    // 4. Realtime rejects malformed JSON null frame, empty audio delta, missing status, and odd-byte PCM16, and detaches listeners
+    for (const [label, emitFrames, expectedErr] of [
+      ["null frame", (ws) => ws.emit("message", { data: "null" }), /invalid WebSocket frame/i],
+      ["empty delta", (ws) => {
+        ws.emit("message", { data: JSON.stringify({ type: "response.output_audio.delta", delta: "" }) });
+      }, /empty audio data/i],
+      ["missing done status", (ws) => {
+        ws.emit("message", { data: JSON.stringify({ type: "response.output_audio.delta", delta: Buffer.from([1, 0]).toString("base64") }) });
+        ws.emit("message", { data: JSON.stringify({ type: "response.done", response: { id: "rt_nostatus" } }) });
+      }, /missing status/i],
+      ["odd PCM16", (ws) => {
+        ws.emit("message", { data: JSON.stringify({ type: "response.output_audio.delta", delta: Buffer.from([1, 2, 3]).toString("base64") }) });
+        ws.emit("message", { data: JSON.stringify({ type: "response.done", response: { id: "rt_odd", status: "completed" } }) });
+      }, /truncated PCM16 audio/i]
+    ]) {
+      let removedCount = 0;
+      let closedCount = 0;
+      class BadFrameWs {
+        constructor() {
+          this.readyState = 1;
+          this.listeners = new Map();
+          queueMicrotask(() => this.emit("open", {}));
+        }
+        addEventListener(type, fn) {
+          if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+          this.listeners.get(type).add(fn);
+        }
+        removeEventListener(type, fn) {
+          if (this.listeners.get(type)?.delete(fn)) removedCount++;
+        }
+        emit(type, evt) {
+          for (const fn of [...(this.listeners.get(type) || [])]) fn(evt);
+        }
+        send(raw) {
+          if (JSON.parse(raw).type === "response.create") queueMicrotask(() => emitFrames(this));
+        }
+        close() {
+          closedCount++;
+          this.readyState = 3;
+        }
+      }
+      globalThis.__mockRealtimeSecret = true;
+      const res = await handleOpenAiAudioSpeech(
+        { cwd, output_path: `bad-${label.replace(/\s+/g, "-")}.wav`, input: "hi", model: "gpt-realtime-2.1-mini" },
+        { createWebSocket: BadFrameWs }
+      );
+      assert.equal(res.isError, true, label);
+      assert.match(res.content[0].text, expectedErr, label);
+      assert.equal(closedCount, 1, label);
+      assert.ok(removedCount >= 4, `${label} should detach all listeners`);
+    }
+    assert.throws(() => encodePcm16ToWav(Buffer.from([1, 2, 3])), /Incomplete PCM16/);
+  });
+
+  it("validates gpt-transcribe languages/formats, image options, overwrite safety, and model lifecycle snapshots", async (t) => {
+    const cwd = await makeTmpDir();
+    t.after(() => fsp.rm(cwd, { recursive: true, force: true }));
+    const audioFile = path.join(cwd, "clip.mp3");
+    const imgFile = path.join(cwd, "src.png");
+    const maskFile = path.join(cwd, "mask.png");
+    await Promise.all([
+      fsp.writeFile(audioFile, Buffer.from("ID3")),
+      fsp.writeFile(imgFile, Buffer.from([137, 80, 78, 71])),
+      fsp.writeFile(maskFile, Buffer.from([137, 80, 78, 71]))
+    ]);
+
+    const capturedForms = [];
+    const requests = mockOpenAi(t, (init) => {
+      if (init.body instanceof FormData) capturedForms.push(init.body);
+      const last = requests.at(-1);
+      if (last.url.endsWith("/models")) {
+        return Response.json({
+          data: [
+            { id: "gpt-4o-mini-tts-2025-12-15" },
+            { id: "gpt-image-2-2026-04-21" },
+            { id: "gpt-4o-mini-transcribe-2025-12-15" },
+            { id: "gpt-6.3-astra" }
+          ]
+        });
+      }
+      if (last.url.endsWith("/audio/transcriptions")) {
+        return Response.json({ text: "hello", languages: [{ code: "en" }] });
+      }
+      return Response.json({ data: [{ b64_json: Buffer.from("img").toString("base64") }] });
+    });
+
+    // Transcribe contract checks
+    const badFmt = await handleOpenAiAudioTranscribe({ cwd, audio_path: "clip.mp3", response_format: "verbose_json" });
+    assert.equal(badFmt.isError, true);
+    assert.match(badFmt.content[0].text, /does not support response_format 'verbose_json'/);
+
+    const bothLangs = await handleOpenAiAudioTranscribe({ cwd, audio_path: "clip.mp3", language: "en", languages: ["en"] });
+    assert.equal(bothLangs.isError, true);
+
+    for (const invalidLang of ["not a code 123", "eng", "en-US"]) {
+      const badLang = await handleOpenAiAudioTranscribe({ cwd, audio_path: "clip.mp3", language: invalidLang });
+      assert.equal(badLang.isError, true, invalidLang);
+      assert.match(badLang.content[0].text, /ISO 639-1/i, invalidLang);
+    }
+
+    const okTranscribe = await handleOpenAiAudioTranscribe({ cwd, audio_path: "clip.mp3", language: "EN" });
+    assert.equal(okTranscribe.isError, undefined, okTranscribe.content[0].text);
+    assert.equal(capturedForms[0].get("language"), null);
+    assert.equal(capturedForms[0].get("languages"), JSON.stringify(["en"]));
+
+    // Image option validation + overwrite protection + GPT Image 2+ input_fidelity omission
+    const retiredImg = await handleOpenAiImageGenerate({ cwd, output_path: "ret.png", prompt: "x", model: "gpt-image-1" });
+    assert.equal(retiredImg.isError, true);
+    assert.match(retiredImg.content[0].text, /retired on 2026-10-23/i);
+
+    const gifMask = await handleOpenAiImageEdit({ cwd, image_paths: ["src.png"], mask_path: "mask.png", output_path: "out.gif", prompt: "x" });
+    assert.equal(gifMask.isError, true);
+    assert.match(gifMask.content[0].text, /GIF image edits do not support mask_path/i);
+
+    const jpegTrans = await handleOpenAiImageGenerate({ cwd, output_path: "out.jpg", prompt: "x", background: "transparent" });
+    assert.equal(jpegTrans.isError, true);
+
+    const svgMulti = await handleOpenAiImageGenerate({ cwd, output_path: "out.svg", prompt: "x", n: 2 });
+    assert.equal(svgMulti.isError, true);
+
+    const editRes = await handleOpenAiImageEdit({
+      cwd, image_paths: ["src.png"], output_path: "edited.png", prompt: "brighten", input_fidelity: "high"
+    });
+    assert.equal(editRes.isError, false, editRes.content[0].text);
+    assert.equal(capturedForms.at(-1).get("input_fidelity"), null);
+    assert.match(editRes.structuredContent.warnings[0], /Omitted input_fidelity/);
+
+    // Overwrite refusal on existing edited.png
+    const blockedImg = await handleOpenAiImageGenerate({ cwd, output_path: "edited.png", prompt: "replace" });
+    assert.equal(blockedImg.isError, true);
+    assert.match(blockedImg.content[0].text, /already exists.*overwrite: true/i);
+
+    // Model lifecycle prefix matching for dated snapshots
+    const listed = await handleOpenAiListModels({});
+    assert.equal(listed.isError, undefined);
+    const byId = Object.fromEntries(listed.structuredContent.model_details.map((d) => [d.id, d]));
+    assert.equal(byId["gpt-4o-mini-tts-2025-12-15"].shutdown_date, "2027-01-06");
+    assert.equal(byId["gpt-image-2-2026-04-21"].shutdown_date, "2027-02-10");
+    assert.equal(byId["gpt-4o-mini-transcribe-2025-12-15"].shutdown_date, "2027-02-26");
+    assert.equal(byId["gpt-6.3-astra"].shutdown_date, undefined);
+    assert.equal(getModelLifecycleInfo("gpt-image-2.6-sunburst"), null);
   });
 });
 
@@ -4479,6 +5572,50 @@ globalThis.fetch = (_, { signal }) => new Promise((resolve, reject) => {
     assert.doesNotMatch(html(), />priority<|>fast<|>ultrafast<|>default<|tier-default/);
     assert.match(html(), />12\.5 tok\/s<\/span>/);
     assert.doesNotMatch(html(), /2h 00m/);
+  });
+
+  it("renders all four model families, default service_tier, and pricing/skipped-zst notes in dashboard", async () => {
+    const { bridge, nodes } = await mountApp({});
+    bridge.ontoolresult({
+      structuredContent: {
+        view: "dashboard",
+        codex_installed: true,
+        codex_authenticated: true,
+        codex_defaults: { model: "gpt-6.3-astra", model_reasoning_effort: "high", service_tier: "fast" },
+        resolved_family_models: {
+          sol: "gpt-6.2-sol",
+          astra: "gpt-6.3-astra",
+          terra: "gpt-6.1-terra",
+          luna: "gpt-6-luna"
+        },
+        usage_summary: {
+          pools: { chatgpt_subscription: {}, openai_platform_api: {} },
+          totals: { has_unpriced_usage: true, has_estimated_usage: true },
+          skipped_compressed_sessions_count: 14,
+          corrupt_sessions_count: 2,
+          by_model_costs: []
+        },
+        recent_jobs: [{
+          job_id: "codex-resume-ui-1",
+          status: "completed",
+          source: "mcp",
+          subcommand: "resume",
+          model: "gpt-6.2-sol",
+          usage: { input_tokens: 120000, output_tokens: 25000, total_tokens: 145000 },
+          incremental_usage: { input_tokens: 20000, output_tokens: 5000, total_tokens: 25000 },
+          estimated_api_usd: 0.09
+        }],
+        recent_assets: []
+      }
+    });
+    const html = nodes.get("#panel-dashboard").innerHTML;
+    assert.match(html, /gpt-6\.3-astra \/ high \/ fast/);
+    assert.match(html, /gpt-6\.2-sol · gpt-6\.3-astra · gpt-6\.1-terra · gpt-6-luna/);
+    assert.match(html, /includes unpriced calls/);
+    assert.match(html, /includes approximate estimates/);
+    assert.match(html, /14 compressed \.jsonl\.zst session\(s\) skipped/);
+    assert.match(html, /2 unreadable session archive\(s\) skipped/);
+    assert.match(html, /25,000 tokens/);
   });
 
   it("opens System Health immediately, escapes report text and supports re-check and close", async () => {

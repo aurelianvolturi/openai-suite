@@ -7,7 +7,7 @@ import {
 import { z } from "zod";
 
 const root = document.getElementById("root");
-const app = new App({ name: "openai-suite-ui", version: "2.1.7" }, {});
+const app = new App({ name: "openai-suite-ui", version: "2.2.0" }, {});
 const views = { dashboard: "Dashboard", code_review: "Review", image_preview: "Images" };
 const periods = ["today", "7d", "30d", "all"];
 const PAGE_SIZE = 30;
@@ -430,7 +430,9 @@ function dashboardFingerprint(dashboard) {
   return JSON.stringify([
     dashboard.codex_binary, dashboard.codex_installed, dashboard.codex_authenticated, dashboard.codex_version,
     dashboard.codex_auth_status, dashboard.codex_defaults?.model, dashboard.codex_defaults?.model_reasoning_effort,
+    dashboard.codex_defaults?.service_tier,
     dashboard.resolved_family_models?.sol, dashboard.resolved_family_models?.astra,
+    dashboard.resolved_family_models?.terra, dashboard.resolved_family_models?.luna,
     dashboard.openai_api_key_configured, dashboard.openai_api_key_source, dashboard.openai_api_disabled,
     dashboard.openai_base_url, dashboard.can_manage_jobs,
     dashboard.active_job_count, dashboard.total_jobs_count, Array.isArray(dashboard.recent_jobs),
@@ -439,9 +441,9 @@ function dashboardFingerprint(dashboard) {
       job.source, job.model, job.subcommand, job.effort, job.service_tier, job.speed_tier_label,
       job.output_tokens_per_sec, job.tokens_per_sec, Object.hasOwn(job, "duration_ms"), job.duration_ms,
       job.estimated_api_usd,
-      job.usage, job.retries_429
+      job.usage, job.incremental_usage, job.retries_429
     ]),
-    usage?.totals, usage?.pools, usage?.by_model_costs,
+    usage?.totals, usage?.pools, usage?.by_model_costs, usage?.skipped_compressed_sessions_count, usage?.corrupt_sessions_count,
     Array.isArray(dashboard.recent_assets),
     list(dashboard.recent_assets).map((asset) => [
       asset?.path, asset?.asset_id, asset?.id, asset?.created_at, asset?.model, asset?.operation,
@@ -948,7 +950,17 @@ function renderUsage(summary) {
         ${kv("Audio calls", fmtNum(api.audio_calls))}
       </div>
     </div>
-    <p class="sub pricing-note">Estimated using configurable API pricing table</p>
+    <p class="sub pricing-note">${esc([
+      "Estimated using configurable API pricing table",
+      totals.has_unpriced_usage ? "includes unpriced calls" : null,
+      totals.has_estimated_usage ? "includes approximate estimates" : null,
+      summary?.skipped_compressed_sessions_count > 0
+        ? `${fmtNum(summary.skipped_compressed_sessions_count)} compressed .jsonl.zst session(s) skipped (requires Node >= 22.15)`
+        : null,
+      summary?.corrupt_sessions_count > 0
+        ? `${fmtNum(summary.corrupt_sessions_count)} unreadable session archive(s) skipped`
+        : null
+    ].filter(Boolean).join(" · "))}</p>
     <div class="table-wrap" role="region" aria-label="Cost by model" tabindex="0" data-focus="model-table">
       <table class="cost-table">
         <caption>Cost by model</caption>
@@ -994,8 +1006,9 @@ function renderDashboard() {
       </div>
       ${kv("Codex version", d.codex_version || "Unavailable")}
       ${kv("Authentication", d.codex_auth_status || "Unknown")}
-      ${kv("Codex defaults", [d.codex_defaults?.model, d.codex_defaults?.model_reasoning_effort].filter(Boolean).join(" / ") || "Default")}
-      ${families.sol || families.astra ? kv("Model families", [families.sol, families.astra].filter(Boolean).join(" · ")) : ""}
+      ${kv("Codex defaults", [d.codex_defaults?.model, d.codex_defaults?.model_reasoning_effort, d.codex_defaults?.service_tier].filter(Boolean).join(" / ") || "Default")}
+      ${families.sol || families.astra || families.terra || families.luna
+        ? kv("Model families", [families.sol, families.astra, families.terra, families.luna].filter(Boolean).join(" · ")) : ""}
       ${d.openai_base_url ? kv("API endpoint", d.openai_base_url) : ""}
     </div>
     ${health}
@@ -1019,7 +1032,7 @@ function renderDashboard() {
           <span class="job-row-meta">
             <span>${esc(job.effort || "Default effort")}</span>
             ${jobSpeedChip(job)}
-            <span>${job.usage ? fmtNum(tokenCount(job.usage)) : "—"} tokens</span>
+            <span>${job.incremental_usage || job.usage ? fmtNum(tokenCount(job.incremental_usage || job.usage)) : "—"} tokens</span>
             <span>Est. ${fmtUsd(job.estimated_api_usd)}</span>
             ${job.retries_429 > 0 ? `<span class="pill pill-warn">${fmtNum(job.retries_429)} retries</span>` : ""}
           </span>
@@ -1206,7 +1219,8 @@ function renderJobDialog() {
       ${detail.parent_thread_id ? kv("Forked from", detail.parent_thread_id) : ""}
       ${detail.worktree_path ? kv("Worktree", [detail.worktree_path, detail.worktree_branch].filter(Boolean).join(" · ")) : ""}
       ${detail.model ? kv("Model", detail.model) : ""}
-      ${detail.usage ? kv("Tokens", fmtNum(tokenCount(detail.usage))) : ""}
+      ${detail.incremental_usage ? kv("Tokens (this resume)", fmtNum(tokenCount(detail.incremental_usage))) : ""}
+      ${detail.usage ? kv(detail.incremental_usage ? "Thread total tokens" : "Tokens", fmtNum(tokenCount(detail.usage))) : ""}
       ${speed ? kv("Speed", throughput ? `${speed} (total ${throughput})` : speed)
         : throughput ? kv("Total throughput", throughput) : ""}
       ${duration ? kv("Duration", duration) : ""}

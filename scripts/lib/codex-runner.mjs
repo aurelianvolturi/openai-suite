@@ -32,6 +32,7 @@ import {
   pruneJobArtifacts,
   readJobRecord,
   readResumeBaselines,
+  resolveResumeBaseline,
   saveJobRecord,
   saveOutputArtifact
 } from "./jobs-store.mjs";
@@ -1038,6 +1039,8 @@ async function executePreparedCommand({
 
   saveJobRecord(job);
 
+  const resumeBaseline = resolveResumeBaseline(job);
+
   await appendUsageRecord({
     job_id: job.job_id,
     thread_id: job.thread_id,
@@ -1047,6 +1050,7 @@ async function executePreparedCommand({
     model: job.model,
     service_tier: job.service_tier,
     status: job.status,
+    ...(resumeBaseline ? { baseline_usage: resumeBaseline } : {}),
     input_tokens: job.usage?.input_tokens || 0,
     cached_input_tokens: job.usage?.cached_input_tokens || 0,
     cache_write_input_tokens: job.usage?.cache_write_input_tokens || 0,

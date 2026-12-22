@@ -23,6 +23,7 @@ import {
   IMAGE_FORMAT_ENUM,
   IMAGE_MODERATION_ENUM,
   IMAGE_QUALITY_ENUM,
+  ISO_639_1_RE,
   JOBS_DIR,
   JOBS_TMP_DIR,
   jobSpeedTier,
@@ -44,6 +45,7 @@ import {
   resolveCodexBinary,
   resolveCodexFamilyModel,
   resolvePathFrom,
+  validateCodexModelOptions,
   writeApiKeyStatusReport
 } from "./lib/config.mjs";
 import {
@@ -325,6 +327,15 @@ async function launchCodex(subcommand, params, extra, reviewMeta = {}) {
   }
   // An absent model on resume/fork preserves the rollout's recorded model when found locally.
   const model = normalizeModel(params.model) ?? inheritedModel ?? (subcommand === "exec" ? resolveCodexFamilyModel("sol") : undefined);
+  const capabilityError = validateCodexModelOptions({
+    model,
+    effort: params.effort,
+    service_tier: params.service_tier,
+    codexHome: env.CODEX_HOME
+  });
+  if (capabilityError) {
+    throw invalid(capabilityError);
+  }
   const sandbox = params.sandbox ?? (resume || fork ? null : "read-only");
   const addDirs = (params.add_dirs || []).map((dir) => resolvePathFrom(cwd, dir));
   ensureJobsDirSync(JOBS_TMP_DIR);
@@ -1063,9 +1074,10 @@ function registerApiTools(server) {
     moderation: IMAGE_MODERATION_ENUM.optional(),
     output_compression: z.number().int().min(0).max(100).optional(),
     n: z.number().int().min(1).max(4).optional(),
+    overwrite: z.boolean().optional().describe("Allow replacing existing output files (default false)."),
     return_preview: z.boolean().optional().describe("Include image bytes in the result.")
   };
-  const writesFile = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true };
+  const writesFile = { readOnlyHint: false, idempotentHint: false, openWorldHint: true };
   const withAssetIds = (handler) => async (params, extra) => {
     const result = await handler(params, extra);
     // Keep inline previews available even if the persistent manifest was unwritable.
@@ -1096,6 +1108,7 @@ function registerApiTools(server) {
     _meta: INLINE_UI_META
   }, withAssetIds(handleOpenAiImageEdit));
 
+  const isoLanguageCode = z.string().trim().regex(ISO_639_1_RE, "Expected a 2-letter ISO 639-1 language code (e.g. 'en', 'ru').");
   server.registerTool("openai_audio_transcribe", {
     title: "Transcribe Audio",
     description: "Transcribe a local audio or video file.",
@@ -1103,7 +1116,8 @@ function registerApiTools(server) {
       audio_path: z.string().min(1),
       cwd: z.string().optional(),
       model: z.string().optional(),
-      language: z.string().optional().describe("ISO 639-1 code."),
+      language: isoLanguageCode.optional().describe("Single ISO 639-1 code (translated to languages on gpt-transcribe)."),
+      languages: z.array(isoLanguageCode).min(1).optional().describe("ISO 639-1 language hints for gpt-transcribe."),
       prompt: z.string().optional(),
       response_format: z.enum(["json", "text", "srt", "verbose_json", "vtt", "diarized_json"]).optional()
     },
@@ -1112,7 +1126,7 @@ function registerApiTools(server) {
 
   server.registerTool("openai_audio_speech", {
     title: "Generate Speech",
-    description: "Save synthesized speech to an audio file.",
+    description: "Save synthesized speech to an audio file (defaults to gpt-realtime-2.1-mini for wav/pcm or gpt-audio-mini for mp3/opus/flac).",
     inputSchema: {
       input: z.string().min(1).max(4096),
       output_path: z.string().min(1),
@@ -1121,7 +1135,9 @@ function registerApiTools(server) {
       voice: z.string().optional(),
       instructions: z.string().optional(),
       response_format: z.enum(["mp3", "opus", "aac", "flac", "wav", "pcm"]).optional(),
-      speed: z.number().min(0.25).max(4).optional()
+      speed: z.number().min(0.25).max(4).optional(),
+      overwrite: z.boolean().optional().describe("Allow replacing an existing output file (default false)."),
+      timeout_sec: timeout
     },
     annotations: writesFile
   }, handleOpenAiAudioSpeech);
