@@ -73,7 +73,13 @@ Use `openai_image_generate` and `openai_image_edit` with `gpt-image-2.6-sunburst
 
 Open `customization://openai-suite` or `openai_suite_dashboard` to view the tabbed OpenAI & Codex Dashboard. It combines live MCP jobs with local Codex CLI jobs indexed from `~/.codex/sessions` (both `.jsonl` and Zstd-compressed `.jsonl.zst` on Node ≥ 22.15, cached in `PLUGIN_DATA/sessions-index.json`), per-interval model/tier token counts, and a tier-aware API-equivalent USD cost estimator. For subscription-backed Codex jobs, the estimator is a comparison with API pricing, not the actual ChatGPT subscription bill. The MCP App also provides a review viewer and image preview.
 
-The local diagnostics journal at `PLUGIN_DATA/events.jsonl` records redacted tool outcomes, validation errors, and guard decisions as versioned JSON lines (`v: 1`). It retains two generations (`events.jsonl` and `events.1.jsonl`) and rotates at 512 KiB by default. Set `OPENAI_SUITE_MAX_EVENTS_BYTES` to change the rotation threshold. Codex job details expose `request_meta` with safe argument names, selected controls, and prompt and file counts. Set `OPENAI_SUITE_DISABLE_TELEMETRY=1` to disable journal writes and leave `request_meta` set to `null` on new Codex jobs.
+## Privacy & Local Data
+
+- **Zero remote telemetry:** This plugin has no telemetry backend, cloud analytics, or cross-device sync. Both MCP servers run strictly over local `stdio`; the only outbound network calls go directly to OpenAI (`OPENAI_BASE_URL`, default `https://api.openai.com/v1`) for OpenAI Platform API tools and through your local `codex` CLI under your own account.
+- **What is stored locally (`PLUGIN_DATA`):** All state stays on the machine where the plugin runs (created with `0700`/`0600` permissions on POSIX) and is never shared with the author, other users, or other devices:
+  - `events.jsonl` / `events.1.jsonl`: versioned (`v: 1`) diagnostics journal recording redacted tool outcomes, validation errors, and guardrail decisions (rotates at 512 KiB by default, retaining 2 generations). Raw prompts, input text, and secrets (`sk-...`, `Bearer`, `Authorization`, PEM private keys) are never persisted; Codex job details expose only `request_meta` (allowlisted argument names, validated controls, `cwd`, and prompt/file counts).
+  - `usage.jsonl`, `jobs/`, `reviews.json`, `assets.json`, `sessions-index.json`: local usage ledger, Codex job records/logs, recent code reviews, generated asset paths, and the local `~/.codex/sessions` metadata index.
+- **Controls & deletion:** Set `OPENAI_SUITE_DISABLE_TELEMETRY=1` to disable `events.jsonl` writes and leave `request_meta` set to `null` on new Codex jobs. Tune rotation and retention via `OPENAI_SUITE_MAX_EVENTS_BYTES` (default 512 KiB), `OPENAI_SUITE_MAX_JOBS` (default 100), and `OPENAI_SUITE_RETENTION_DAYS` (default 14). Remove the files in `PLUGIN_DATA` at any time to clear all local history and analytics.
 
 ## Slash commands
 
