@@ -444,10 +444,13 @@ export function buildFriendlyDoctorReport({
       severity(ws) === "ok" ? "WebSocket handshake succeeded." : null);
   }
 
+  const tierGuardDetail = [
+    guardrails.allow_fast ? "Fast/Priority confirmation opted out." : "Fast/Priority requests require confirmation.",
+    guardrails.allow_ultrafast ? "UltraFast confirmation opted out." : "UltraFast requests require confirmation."
+  ].join(" ");
   group("sandbox-safety", "Sandbox & Safety Guardrails", ["sandbox.helpers", "sandbox.filesystem_paths"],
     "Sandbox and approval settings are readable.", "The sandbox needs attention.",
-    "Review your Codex sandbox settings.", guardrails.allow_ultrafast ? "You opted out of UltraFast confirmation." :
-    "UltraFast requests require confirmation.");
+    "Review your Codex sandbox settings.", tierGuardDetail);
 
   const space = diagnostics["system.disk"]?.details?.["CODEX_HOME available"];
   const rolloutFiles = diagnostics["state.paths"]?.details?.["active rollout files"];

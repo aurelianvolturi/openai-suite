@@ -143,6 +143,16 @@ function normalizedTier(value) {
   }
 }
 
+function tierRank(tier) {
+  switch (tier) {
+    case "flex": return 0;
+    case "default": return 1;
+    case "fast": return 2;
+    case "ultrafast": return 3;
+    default: return null;
+  }
+}
+
 export function detectTelemetrySignals(record, recentEvents = []) {
   const { event, tool, thread_id } = record;
   const params = record.params ?? {};
@@ -164,6 +174,17 @@ export function detectTelemetrySignals(record, recentEvents = []) {
     const prior = recentEvents.findLast(row => isTieredExecution(row, thread_id));
     const priorTier = normalizedTier(prior?.params?.service_tier);
     if (priorTier && priorTier !== tier) signals.push("resume_tier_changed");
+  }
+  const rank = tierRank(tier);
+  if (CODEX_EXECUTION_TOOLS.has(tool) && params.cwd && rank != null && rank >= 2) {
+    const now = Date.parse(record.ts);
+    if (Number.isFinite(now) && recentEvents.some(prior => {
+      const elapsed = now - Date.parse(prior?.ts);
+      const priorRank = tierRank(normalizedTier(prior?.params?.service_tier) ?? "default");
+      return elapsed >= 0 && elapsed <= RETRY_WINDOW_MS &&
+        CODEX_EXECUTION_TOOLS.has(prior?.tool) && prior.params?.cwd === params.cwd &&
+        prior.outcome?.status === "timed_out" && priorRank != null && priorRank < rank;
+    })) signals.push("tier_escalated_after_timeout");
   }
   if (tool === "codex_run" && params.cwd && params.prompt_chars > 0) {
     const now = Date.parse(record.ts);
@@ -472,14 +493,20 @@ export function recordTelemetryEvent(input, options = {}) {
     const written = withJournalLock(file, () => {
       let recent = options.recentEvents;
       if (!recent && record.event === "tool_call") {
-        if (record.tool === "codex_resume" && record.thread_id && normalizedTier(record.params.service_tier)) {
-          recent = readEvents({ eventsPath: file, limit: 1 }, scanBytes,
-            row => isTieredExecution(row, record.thread_id));
-        } else if (record.tool === "codex_run" && record.params.cwd && record.params.prompt_chars > 0) {
-          recent = readEvents({ eventsPath: file, tool: record.tool, sinceMs: Date.parse(record.ts) - RETRY_WINDOW_MS },
-            scanBytes, row => row.event === "tool_call" && row.params?.cwd === record.params.cwd &&
-              row.outcome?.status === "timed_out" && row.params?.prompt_chars >= 1000);
+        const collected = [];
+        const normTier = normalizedTier(record.params.service_tier);
+        const needsTimeoutHistory = CODEX_EXECUTION_TOOLS.has(record.tool) && record.params.cwd &&
+          ((record.tool === "codex_run" && record.params.prompt_chars > 0) || (tierRank(normTier) ?? 0) >= 2);
+        if (needsTimeoutHistory) {
+          collected.push(...readEvents({ eventsPath: file, sinceMs: Date.parse(record.ts) - RETRY_WINDOW_MS },
+            scanBytes, row => row.event === "tool_call" && CODEX_EXECUTION_TOOLS.has(row.tool) &&
+              row.params?.cwd === record.params.cwd && row.outcome?.status === "timed_out"));
         }
+        if (record.tool === "codex_resume" && record.thread_id && normTier) {
+          collected.push(...readEvents({ eventsPath: file, limit: 1 }, scanBytes,
+            row => isTieredExecution(row, record.thread_id)));
+        }
+        if (collected.length) recent = collected;
       }
       record.signals = detectTelemetrySignals({
         ...record,

@@ -475,7 +475,7 @@ function registerCodexTools(server, { mode = "all" } = {}) {
     cwd: z.string().optional(),
     model: z.string().optional().describe("Slug or sol/astra/terra/luna."),
     effort: EFFORT_ENUM.optional(),
-    service_tier: CODEX_TIER_ENUM.optional(),
+    service_tier: CODEX_TIER_ENUM.optional().describe("Default 'default'. 'fast'/'priority' (2x usage) and 'ultrafast' require confirmation."),
     sandbox: SANDBOX_ENUM.optional(),
     approval_policy: APPROVAL_POLICY_ENUM.optional(),
     approvals_reviewer: APPROVALS_REVIEWER_ENUM.optional(),
@@ -487,7 +487,7 @@ function registerCodexTools(server, { mode = "all" } = {}) {
     ignore_user_config: z.boolean().optional().describe("Skip user config and rules."),
     ephemeral: z.boolean().optional(),
     output_schema_json: z.string().optional(),
-    timeout_sec: z.number().int().min(15).max(MAX_TIMEOUT_SEC).optional(),
+    timeout_sec: z.number().int().min(15).max(MAX_TIMEOUT_SEC).optional().describe("Default 600s, max 1800s. Use 600-900s for deep default-tier Astra/high tasks."),
     max_output_chars: z.number().int().min(0).optional().describe("Default 3500. 0 returns all."),
     use_api_key: z.boolean().optional().describe("Bill shell OPENAI_API_KEY or PLUGIN_DATA/api-config.json (isolated from api setup key).")
   };
@@ -542,10 +542,10 @@ function registerCodexTools(server, { mode = "all" } = {}) {
         structured: z.boolean().optional().describe("JSON findings (default true)."),
         model: z.string().optional(),
         effort: EFFORT_ENUM.optional(),
-        service_tier: CODEX_TIER_ENUM.optional(),
+        service_tier: CODEX_TIER_ENUM.optional().describe("Default 'default'. 'fast'/'priority' (2x usage) and 'ultrafast' require confirmation."),
         lightweight: z.boolean().optional(),
         ignore_user_config: z.boolean().optional(),
-        timeout_sec: z.number().int().min(15).max(MAX_TIMEOUT_SEC).optional(),
+        timeout_sec: z.number().int().min(15).max(MAX_TIMEOUT_SEC).optional().describe("Default 600s, max 1800s."),
         max_output_chars: z.number().int().min(0).optional().describe("Default 6000, 0 unlimited."),
         use_api_key: z.boolean().optional().describe("Bill shell OPENAI_API_KEY or PLUGIN_DATA/api-config.json (isolated from api setup key).")
       },
@@ -627,7 +627,7 @@ function registerCodexTools(server, { mode = "all" } = {}) {
         uncommitted: "uncommitted staged, unstaged, and untracked changes"
       }[gitCtx.scope];
       const effort = params.effort ?? "high";
-      const serviceTier = params.service_tier ?? "fast";
+      const serviceTier = params.service_tier ?? "default";
       const maxOutputChars = params.max_output_chars ?? 6000;
 
       function launchReviewPass(passMode, model, subcommand) {
@@ -757,8 +757,11 @@ function registerCodexTools(server, { mode = "all" } = {}) {
       const logLine = job.jsonl_log ? `\nJSONL Log: ${job.jsonl_log}` : "";
       if (job.status !== "completed") {
         const detail = job.errors?.join(" | ") || job.stderr_tail || `Exit code ${job.exit_code ?? "unknown"}`;
+        const timeoutHint = job.status === "timed_out"
+          ? "\nTimeout Hint: Increase timeout_sec (default 600s, max 1800s) or narrow review scope/files; NEVER escalate service_tier without explicit user confirmation."
+          : "";
         return {
-          ...toolError(`Review ${job.job_id} ${job.status}: ${clipOutputText(detail, maxOutputChars)}${threadLine}${outputPath}${logLine}`),
+          ...toolError(`Review ${job.job_id} ${job.status}: ${clipOutputText(detail, maxOutputChars)}${timeoutHint}${threadLine}${outputPath}${logLine}`),
           structuredContent: metadata
         };
       }
@@ -1016,7 +1019,7 @@ function registerApiTools(server) {
       model: z.string().optional(),
       instructions: z.string().optional(),
       reasoning_effort: API_EFFORT_ENUM.optional(),
-      service_tier: API_TIER_ENUM.optional(),
+      service_tier: API_TIER_ENUM.optional().describe("'fast'/'priority' (2x pricing) and 'ultrafast' require confirmation."),
       web_search: z.boolean().optional(),
       code_interpreter: z.boolean().optional(),
       image_paths: z.array(z.string()).optional(),

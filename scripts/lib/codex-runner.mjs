@@ -182,7 +182,8 @@ export function createJsonlCollector(onEvent = null) {
     turnCompleted: false,
     turnFailed: false,
     rawEventCount: 0,
-    lastEventType: null
+    lastEventType: null,
+    lastEventAt: null
   };
 
   let buffer = "";
@@ -202,6 +203,7 @@ export function createJsonlCollector(onEvent = null) {
 
     state.rawEventCount += 1;
     state.lastEventType = evt.type ?? null;
+    state.lastEventAt = Date.now();
 
     if (evt.type === "thread.started") {
       if (typeof evt.thread_id === "string" && VALID_THREAD_ID_RE.test(evt.thread_id)) {
@@ -590,6 +592,23 @@ export function formatCodexSummary(
   if (job.errors?.length) {
     lines.push(`Errors: ${job.errors.join(" | ")}`);
   }
+  if (job.status === "timed_out") {
+    if (job.events_count != null || job.commands_run?.length || job.files_changed?.length) {
+      const idleSec = Number.isFinite(job.idle_before_exit_ms) ? Math.round(job.idle_before_exit_ms / 1000) : null;
+      if ((job.commands_run?.length || 0) > 0 || (job.files_changed?.length || 0) > 0 || (job.events_count || 0) > 2) {
+        lines.push(
+          `Timeout Diagnostics: Active session (${job.commands_run?.length || 0} commands, ${job.events_count ?? "?"} events; last=${job.last_event_type || "unknown"}${idleSec != null ? `, quiet ${idleSec}s before cutoff` : ""}).`
+        );
+      } else {
+        lines.push(
+          `Timeout Diagnostics: No completed output item before cutoff (${job.events_count ?? 0} events; last=${job.last_event_type || "none"}). Note: codex exec --json buffers each message until item.completed, so long default-tier responses emit nothing until finished.`
+        );
+      }
+    }
+    lines.push(
+      "Timeout Hint: Increase timeout_sec (default 600s, max 1800s) or split/shorten expected output before resuming; NEVER escalate service_tier (e.g. 'fast'/'priority'/'ultrafast') without explicit user confirmation."
+    );
+  }
   if (job.status && job.status !== "completed" && job.jsonl_log) {
     lines.push(`JSONL Log: ${job.jsonl_log}`);
   }
@@ -633,7 +652,8 @@ function emptyAttempt(job, status, error) {
     status, exit_code: -1, thread_id: job.thread_id,
     worktree_path: null, worktree_branch: null, usage: null,
     files_changed: [], commands_run: [], warnings: [], errors: [error],
-    messages: [], final_message: "", stderr_tail: ""
+    messages: [], final_message: "", stderr_tail: "",
+    events_count: 0, last_event_type: null, idle_before_exit_ms: null
   };
 }
 
@@ -647,6 +667,7 @@ function runSingleCodexAttempt({
   safeUnlink(lastMessageFile);
 
   return new Promise((resolve) => {
+    const attemptStartedAt = Date.now();
     let child;
     try {
       child = spawnCodexProcess(codexBin, args, { cwd, env, use_api_key: useApiKey });
@@ -770,7 +791,10 @@ function runSingleCodexAttempt({
         usage: state.usage, files_changed: state.filesChanged, commands_run: state.commands,
         warnings: [...state.warnings, ...logWarnings], errors, messages: state.messages,
         final_message: readTextIfExists(lastMessageFile) || state.messages.at(-1) || "",
-        stderr_tail: stderrTail.trim()
+        stderr_tail: stderrTail.trim(),
+        events_count: state.rawEventCount,
+        last_event_type: state.lastEventType,
+        idle_before_exit_ms: Math.max(0, Date.now() - (state.lastEventAt ?? attemptStartedAt))
       });
     }
 
@@ -889,6 +913,7 @@ async function executePreparedCommand({
     stderr_tail: "",
     pid: null,
     owner_pid: process.pid,
+    timeout_sec: timeoutSec > 0 ? timeoutSec : null,
     jsonl_log: jsonlLogPath
   };
 
@@ -1027,6 +1052,9 @@ async function executePreparedCommand({
   job.errors = attemptRes.errors;
   job.final_message = attemptRes.final_message;
   job.stderr_tail = attemptRes.stderr_tail;
+  job.events_count = attemptRes.events_count ?? 0;
+  job.last_event_type = attemptRes.last_event_type ?? null;
+  job.idle_before_exit_ms = attemptRes.idle_before_exit_ms ?? null;
 
   // Only create separate .output.md when clipped beyond maxOutputChars
   if (

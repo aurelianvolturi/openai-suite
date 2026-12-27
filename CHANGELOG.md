@@ -2,6 +2,22 @@
 
 All notable changes to **OpenAI & Codex Suite** are documented in this file.
 
+## [2.2.1] - 2026-12-27
+
+### Fixed & Hardened — Tier Confirmation Guardrails, Safe Review Default & Timeout Diagnostics
+- **Enforced `force_ask` guardrail for `fast`, `priority`, and `ultrafast` tiers (`hooks/pre-tool-guard.mjs`):**
+  - Guarded `service_tier` values `"fast"`, `"priority"` (2× usage/pricing), and `"ultrafast"`, plus `enable_features` overrides `"fast_mode"` and `"ultrafast_mode"`, with `"decision": "force_ask"` (ignoring Antigravity's *Always Allow* cache).
+  - Split opt-outs cleanly so `allow_fast` (`OPENAI_SUITE_ALLOW_FAST=1`, `OPENAI_SUITE_GUARD_ALLOW=fast|priority`, `PLUGIN_DATA/guardrails.json`) and `allow_ultrafast` (`OPENAI_SUITE_ALLOW_ULTRAFAST=1`, `OPENAI_SUITE_GUARD_ALLOW=ultrafast`, `PLUGIN_DATA/guardrails.json`) are strictly independent.
+  - Updated `loadGuardrailsConfig()` (`scripts/lib/config.mjs`) and Health Check `sandbox-safety` diagnostics (`scripts/lib/ui-app.mjs`) to report Fast/Priority and UltraFast confirmation states separately.
+- **Switched `codex_review` default `service_tier` from `"fast"` to `"default"` (`scripts/mcp-server.mjs`):**
+  - Eliminated silent 2× quota consumption on `codex_review` when `service_tier` is omitted.
+  - Added concise schema descriptions for `service_tier` and `timeout_sec` (`600`s default, `1800`s max) across `codex_run`, `codex_resume`, `codex_fork`, `codex_review`, and `openai_responses`.
+  - Updated `rules/AGENTS.md`, skills (`codex-rescue`, `codex-review`, `codex-swarm`, `openai-responses`), and `README.md` to forbid parent/main agents and `codex-worker` from escalating `service_tier` without explicit user confirmation, document the one-word `default` fallback after a tier denial, and provide `600`–`900`s `timeout_sec` guidance for deep `default`-tier runs.
+- **Timeout diagnostics & escalation telemetry (`scripts/lib/codex-runner.mjs`, `scripts/lib/telemetry.mjs`):**
+  - Recorded `timeout_sec`, `events_count`, `last_event_type`, and `idle_before_exit_ms` on Codex jobs and surfaced `Timeout Diagnostics:` + `Timeout Hint:` in `formatCodexSummary()` (and `Timeout Hint:` on timed-out `codex_review` errors) to distinguish active tool sessions from buffered `codex exec --json` cutoffs without recommending tier escalation.
+  - Added the `tier_escalated_after_timeout` telemetry signal when an elevated tier runs within 5 minutes of a lower-tier timeout in the same `cwd`.
+  - Expanded the automated test suite from 149 to **156 passing tests**.
+
 ## [2.2.0] - 2026-12-22
 
 ### Added & Improved — Compressed Session Indexing, Segment Merging, Accurate Resume Accounting & Pricing v2

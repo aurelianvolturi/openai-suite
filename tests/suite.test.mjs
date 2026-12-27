@@ -137,6 +137,7 @@ const {
   getLocalOpenAiApiKeyInfo,
   getOpenAiApiKey,
   getOpenAiApiKeyStatus,
+  loadGuardrailsConfig,
   normalizeApiModel,
   parseConfiguredMcpServerNames,
   readCodexConfigSummary,
@@ -622,6 +623,54 @@ for (let i = 0; i < 4; i++) {
     assert.deepEqual(detectTelemetrySignals({ event: "guard_decision", outcome: { status: "allow" }, malformed_payload: true }),
       ["guard_malformed_payload"]);
     assert.deepEqual(detectTelemetrySignals({ tool: "codex_review", params: { approval_policy: "on-request" } }), []);
+
+    // tier_escalated_after_timeout unit checks
+    const timedOutDefault = {
+      ts: "2026-12-27T08:40:00Z", event: "tool_call", tool: "codex_run",
+      params: { cwd: "/repo", service_tier: "default", prompt_chars: 200 },
+      outcome: { status: "timed_out" }
+    };
+    const fastRetry = {
+      ts: "2026-12-27T08:42:00Z", event: "tool_call", tool: "codex_run",
+      params: { cwd: "/repo", service_tier: "fast", prompt_chars: 200 },
+      outcome: { status: "completed" }
+    };
+    assert.deepEqual(detectTelemetrySignals(fastRetry, [timedOutDefault]), ["tier_escalated_after_timeout"]);
+    assert.deepEqual(detectTelemetrySignals({ ...fastRetry, params: { ...fastRetry.params, service_tier: "priority" } }, [timedOutDefault]),
+      ["tier_escalated_after_timeout"]);
+    assert.deepEqual(detectTelemetrySignals({ ...fastRetry, params: { ...fastRetry.params, service_tier: "ultrafast" } }, [timedOutDefault]),
+      ["tier_escalated_after_timeout"]);
+    assert.deepEqual(detectTelemetrySignals({ ...fastRetry, tool: "codex_resume", thread_id: "thr-1" },
+      [{ ...timedOutDefault, thread_id: "thr-1" }]), ["resume_tier_changed", "tier_escalated_after_timeout"]);
+    assert.deepEqual(detectTelemetrySignals({ ...fastRetry, params: { ...fastRetry.params, service_tier: "default" } }, [timedOutDefault]), []);
+    assert.deepEqual(detectTelemetrySignals({ ...fastRetry, ts: "2026-12-27T08:45:01Z" }, [timedOutDefault]), []);
+    assert.deepEqual(detectTelemetrySignals({ ...fastRetry, params: { ...fastRetry.params, cwd: "/other" } }, [timedOutDefault]), []);
+  });
+
+  it("persists tier_escalated_after_timeout and keeps resume_tier_changed using the latest thread execution", async () => {
+    const pluginDataDir = await makeTmpDir("telemetry-escalation-");
+    const cwd = "/repo/escalation";
+    const baseTs = Date.parse("2026-12-27T09:00:00Z");
+    const rec = (offsetSec, data) => recordTelemetryEvent(
+      { ts: new Date(baseTs + offsetSec * 1000).toISOString(), event: "tool_call", ...data },
+      { pluginDataDir }
+    );
+    const t0 = rec(0, { tool: "codex_run", thread_id: "thr-a", params: { cwd, service_tier: "default", prompt_chars: 100 }, outcome: { status: "timed_out" } });
+    assert.deepEqual(t0.signals, []);
+    const sameTier = rec(30, { tool: "codex_run", thread_id: "thr-b", params: { cwd, service_tier: "default", prompt_chars: 100 }, outcome: { status: "completed" } });
+    assert.deepEqual(sameTier.signals, []);
+    const escalated = rec(60, { tool: "codex_run", thread_id: "thr-c", params: { cwd, service_tier: "fast", prompt_chars: 100 }, outcome: { status: "completed" } });
+    assert.deepEqual(escalated.signals, ["tier_escalated_after_timeout"]);
+    const otherCwd = rec(90, { tool: "codex_run", thread_id: "thr-d", params: { cwd: "/other", service_tier: "fast", prompt_chars: 100 }, outcome: { status: "completed" } });
+    assert.deepEqual(otherCwd.signals, []);
+    const escalatedResume = rec(120, { tool: "codex_resume", thread_id: "thr-a", params: { cwd, service_tier: "priority", prompt_chars: 100 }, outcome: { status: "completed" } });
+    assert.deepEqual(escalatedResume.signals, ["resume_tier_changed", "tier_escalated_after_timeout"]);
+    // Same-tier resume after a prior fast run on thr-c should NOT falsely trigger resume_tier_changed
+    const nonChangedResume = rec(150, { tool: "codex_resume", thread_id: "thr-c", params: { cwd, service_tier: "fast", prompt_chars: 100 }, outcome: { status: "completed" } });
+    assert.deepEqual(nonChangedResume.signals, ["tier_escalated_after_timeout"]);
+    // Beyond 5m window (baseTs + 301s) should not escalate relative to t0
+    const late = rec(301, { tool: "codex_run", thread_id: "thr-e", params: { cwd, service_tier: "fast", prompt_chars: 100 }, outcome: { status: "completed" } });
+    assert.deepEqual(late.signals, []);
   });
 });
 
@@ -2897,7 +2946,36 @@ describe("codex-runner JSONL accumulation, retry preservation & abort cancellati
     assert.ok(timedOutSummary.includes("Status: timed_out"));
     assert.ok(timedOutSummary.includes("Sandbox: read-only"));
     assert.ok(timedOutSummary.includes("Service Tier: ultrafast"));
+    assert.ok(timedOutSummary.includes("Timeout Hint: Increase timeout_sec (default 600s, max 1800s)"));
+    assert.ok(timedOutSummary.includes("NEVER escalate service_tier"));
+    assert.equal(timedOutSummary.includes("Timeout Diagnostics:"), false);
     assert.ok(timedOutSummary.includes("JSONL Log: /tmp/codex-2.jsonl"));
+
+    const activeTimeout = formatCodexSummary({
+      status: "timed_out",
+      job_id: "codex-3",
+      commands_run: [{ command: "ls", exit_code: 0 }],
+      events_count: 15,
+      last_event_type: "item.completed",
+      idle_before_exit_ms: 4200,
+      errors: ["Codex timed out after 300s."]
+    });
+    assert.ok(activeTimeout.includes("Timeout Diagnostics: Active session (1 commands, 15 events; last=item.completed, quiet 4s before cutoff)."));
+    assert.ok(activeTimeout.includes("Timeout Hint:"));
+
+    const silentTimeout = formatCodexSummary({
+      status: "timed_out",
+      job_id: "codex-4",
+      commands_run: [],
+      files_changed: [],
+      events_count: 2,
+      last_event_type: "turn.started",
+      idle_before_exit_ms: 239000,
+      errors: ["Codex timed out after 240s."]
+    });
+    assert.ok(silentTimeout.includes("Timeout Diagnostics: No completed output item before cutoff (2 events; last=turn.started)."));
+    assert.ok(silentTimeout.includes("codex exec --json buffers each message until item.completed"));
+    assert.ok(silentTimeout.includes("Timeout Hint:"));
 
     assert.equal(isTransient429({ errors: ["HTTP 429 Too Many Requests"] }), true);
     assert.equal(isTransient429({ errors: ["429 insufficient_quota billing"] }), false);
@@ -3824,17 +3902,51 @@ describe("PreToolUse safety guardrail hook", () => {
 
   it("guards lazy calls through each suite server, including JSON-string Arguments", () => {
     const cases = [
-      ["openai-suite_codex", "codex_fork", { thread_id: "fixture-thread", service_tier: "ultrafast" }, "ask"],
-      ["openai-suite_api", "openai_responses", '{"service_tier":"ultrafast"}', "ask"],
+      ["openai-suite_codex", "codex_fork", { thread_id: "fixture-thread", service_tier: "ultrafast" }, "force_ask"],
+      ["openai-suite_api", "openai_responses", '{"service_tier":"ultrafast"}', "force_ask"],
       ["openai-suite_bridge", "codex_fork", '{"sandbox":"danger-full-access"}', "force_ask"]
     ];
     for (const [server, name, args, expected] of cases) {
       const decision = evaluateGuard(lazyTool(server, name, args));
       assert.equal(decision.decision, expected, `${server} ${name}`);
-      assert.match(decision.reason, expected === "ask" ? /ultrafast/ : /danger-full-access/);
+      assert.match(decision.reason, name === "codex_fork" && server === "openai-suite_bridge" ? /danger-full-access/ : /ultrafast/);
     }
     assert.equal(evaluateGuard(lazyTool("openai-suite_api", "openai_responses", "{")).decision, "force_ask");
     assert.deepEqual(evaluateGuard(lazyTool("other_api", "openai_responses", cases[1][2])), { decision: "allow" });
+  });
+
+  it("forces confirmation for fast/priority tiers and fast_mode/ultrafast_mode feature flags", () => {
+    for (const [server, name] of [
+      ["openai-suite_codex", "codex_run"],
+      ["openai-suite_codex", "codex_resume"],
+      ["openai-suite_codex", "codex_fork"],
+      ["openai-suite_codex", "codex_review"],
+      ["openai-suite_api", "openai_responses"]
+    ]) {
+      for (const tier of ["fast", "priority", "FAST", " priority "]) {
+        const decision = evaluateGuard(lazyTool(server, name, { service_tier: tier }));
+        assert.equal(decision.decision, "force_ask", `${server}/${name} ${tier}`);
+        assert.match(decision.reason, /2x/);
+        assert.match(decision.reason, new RegExp(tier.trim()));
+      }
+    }
+    const directFast = evaluateGuard({
+      toolCall: { name: "mcp_openai-suite_codex_codex_run", args: { service_tier: "fast" } }
+    });
+    assert.equal(directFast.decision, "force_ask");
+    assert.match(directFast.reason, /2x/);
+
+    const fastFeat = evaluateGuard({
+      toolCall: { name: "mcp_openai-suite_codex_codex_run", args: { enable_features: ["fast_mode"] } }
+    });
+    assert.equal(fastFeat.decision, "force_ask");
+    assert.match(fastFeat.reason, /fast_mode.*2x/);
+
+    const ultraFeat = evaluateGuard({
+      toolCall: { name: "mcp_openai-suite_codex_codex_run", args: { enable_features: ["ultrafast_mode"] } }
+    });
+    assert.equal(ultraFeat.decision, "force_ask");
+    assert.match(ultraFeat.reason, /ultrafast_mode/);
   });
 
   it("fails closed when the hook receives malformed JSON on stdin", async () => {
@@ -3851,7 +3963,7 @@ describe("PreToolUse safety guardrail hook", () => {
     const direct = (args) => ({ toolCall: { name: "mcp_openai-suite_codex_codex_run", args } });
     const secretPrompt = "guard prompt that should stay private";
     const cases = [
-      [direct({ service_tier: "ultrafast" }), "ask", ["guard_confirmation_required"]],
+      [direct({ service_tier: "ultrafast" }), "force_ask", ["guard_confirmation_required"]],
       [direct({ sandbox: "danger-full-access" }), "force_ask", ["guard_confirmation_required"]],
       ['{"toolCall":', "force_ask", ["guard_confirmation_required", "guard_malformed_payload"]],
       [lazyTool("openai-suite_codex", "codex_run", "{"), "force_ask",
@@ -3919,7 +4031,7 @@ let sent = false;
 const stdoutWrite = process.stdout.write;
 const mkdir = fs.mkdirSync;
 process.stdout.write = function (line, ...args) {
-  if (line.startsWith('{"decision":"ask"')) sent = true;
+  if (line.startsWith('{"decision":"force_ask"')) sent = true;
   return stdoutWrite.call(this, line, ...args);
 };
 fs.mkdirSync = function (dir, ...args) {
@@ -3932,7 +4044,7 @@ fs.mkdirSync = function (dir, ...args) {
       NODE_OPTIONS: "--require " + JSON.stringify(preload.split(path.sep).join("/")) };
     const written = await runNodeEntry(hookScript, { env, input });
     assert.equal(written.stderr, "");
-    assert.match(written.stdout, /^\{"decision":"ask"[^\n]*\}\n$/);
+    assert.match(written.stdout, /^\{"decision":"force_ask"[^\n]*\}\n$/);
     assert.equal(readTelemetryEvents({ pluginDataDir })[0].source, "hook_guard");
     const blocked = path.join(pluginDataDir, "blocked");
     await fsp.writeFile(blocked, "");
@@ -3943,28 +4055,74 @@ fs.mkdirSync = function (dir, ...args) {
   for (const [label, envOverrides, config] of [
     ["OPENAI_SUITE_ALLOW_ULTRAFAST=1", { OPENAI_SUITE_ALLOW_ULTRAFAST: "1" }],
     ["OPENAI_SUITE_GUARD_ALLOW=ultrafast", { OPENAI_SUITE_GUARD_ALLOW: "ultrafast" }],
-    ["guardrails.json", {}, { allow_ultrafast: true }]
+    ["guardrails.json allow_ultrafast", {}, { allow_ultrafast: true }]
   ]) {
-    it(`allows ultrafast through ${label} while still requiring confirmation for high-risk overrides`, async () => {
+    it(`allows ultrafast through ${label} while still requiring force_ask for fast/priority and high-risk overrides`, async () => {
       const dataDir = await makeTmpDir("guardrails-");
       if (config) await fsp.writeFile(path.join(dataDir, "guardrails.json"), JSON.stringify(config));
       const env = { ...process.env, PLUGIN_DATA: dataDir, ...envOverrides };
       const check = async (server, name, args) => {
-        const input = JSON.stringify(lazyTool(server, name, JSON.stringify({ service_tier: "ultrafast", ...args })));
+        const input = JSON.stringify(lazyTool(server, name, JSON.stringify(args)));
         const { stdout } = await runNodeEntry(hookScript, { env, input });
         return JSON.parse(stdout);
       };
 
-      assert.deepEqual(await check("openai-suite_api", "openai_responses", {}), { decision: "allow" });
-      assert.deepEqual(await check("openai-suite_codex", "codex_fork", {}), { decision: "allow" });
+      assert.deepEqual(await check("openai-suite_api", "openai_responses", { service_tier: "ultrafast" }), { decision: "allow" });
+      assert.deepEqual(await check("openai-suite_codex", "codex_fork", { service_tier: "ultrafast" }), { decision: "allow" });
+      for (const fastArgs of [{ service_tier: "fast" }, { service_tier: "priority" }, { enable_features: ["fast_mode"] }]) {
+        const decision = await check("openai-suite_codex", "codex_run", fastArgs);
+        assert.equal(decision.decision, "force_ask");
+        assert.match(decision.reason, /2x/);
+      }
       for (const [args, reason] of highRisk) {
-        const decision = await check("openai-suite_codex", "codex_run", args);
+        const decision = await check("openai-suite_codex", "codex_run", { service_tier: "ultrafast", ...args });
         assert.equal(decision.decision, "force_ask");
         assert.match(decision.reason, reason);
         assert.doesNotMatch(decision.reason, /ultrafast/);
       }
     });
   }
+
+  for (const [label, envOverrides, config] of [
+    ["OPENAI_SUITE_ALLOW_FAST=1", { OPENAI_SUITE_ALLOW_FAST: "1" }],
+    ["OPENAI_SUITE_GUARD_ALLOW=fast", { OPENAI_SUITE_GUARD_ALLOW: "fast" }],
+    ["OPENAI_SUITE_GUARD_ALLOW=priority", { OPENAI_SUITE_GUARD_ALLOW: "priority" }],
+    ["guardrails.json allow_fast", {}, { allow_fast: true }]
+  ]) {
+    it(`allows fast/priority through ${label} while still requiring force_ask for ultrafast and high-risk overrides`, async () => {
+      const dataDir = await makeTmpDir("guardrails-fast-");
+      if (config) await fsp.writeFile(path.join(dataDir, "guardrails.json"), JSON.stringify(config));
+      const env = { ...process.env, PLUGIN_DATA: dataDir, ...envOverrides };
+      const check = async (server, name, args) => {
+        const input = JSON.stringify(lazyTool(server, name, JSON.stringify(args)));
+        const { stdout } = await runNodeEntry(hookScript, { env, input });
+        return JSON.parse(stdout);
+      };
+
+      assert.deepEqual(await check("openai-suite_api", "openai_responses", { service_tier: "fast" }), { decision: "allow" });
+      assert.deepEqual(await check("openai-suite_codex", "codex_fork", { service_tier: "priority" }), { decision: "allow" });
+      assert.deepEqual(await check("openai-suite_codex", "codex_run", { enable_features: ["fast_mode"] }), { decision: "allow" });
+      const ultraDecision = await check("openai-suite_codex", "codex_run", { service_tier: "ultrafast" });
+      assert.equal(ultraDecision.decision, "force_ask");
+      assert.match(ultraDecision.reason, /ultrafast/);
+      for (const [args, reason] of highRisk) {
+        const decision = await check("openai-suite_codex", "codex_run", { service_tier: "fast", ...args });
+        assert.equal(decision.decision, "force_ask");
+        assert.match(decision.reason, reason);
+        assert.doesNotMatch(decision.reason, /fast/);
+      }
+    });
+  }
+
+  it("loads independent allow_fast and allow_ultrafast flags in loadGuardrailsConfig", async () => {
+    const dataDir = await makeTmpDir("guardrails-config-");
+    assert.deepEqual(loadGuardrailsConfig({ env: {}, pluginDataDir: dataDir }), { allow_fast: false, allow_ultrafast: false });
+    await fsp.writeFile(path.join(dataDir, "guardrails.json"), JSON.stringify({ allow_ultrafast: true }));
+    assert.deepEqual(loadGuardrailsConfig({ env: {}, pluginDataDir: dataDir }), { allow_fast: false, allow_ultrafast: true });
+    assert.deepEqual(loadGuardrailsConfig({ env: { OPENAI_SUITE_ALLOW_FAST: "1" }, pluginDataDir: dataDir }), { allow_fast: true, allow_ultrafast: true });
+    assert.deepEqual(loadGuardrailsConfig({ env: { OPENAI_SUITE_GUARD_ALLOW: "priority" }, pluginDataDir: await makeTmpDir("guardrails-empty-") }),
+      { allow_fast: true, allow_ultrafast: false });
+  });
 });
 
 // Codex 0.174.0 keys checks by id; the process may exit nonzero with valid JSON.
@@ -3994,6 +4152,14 @@ describe("friendly doctor diagnostics", () => {
     assert.equal(report.summary.warn, 1);
     assert.equal(report.codex_version, "0.174.0");
     assert.match(check(report, "openai-api-key").summary, /optional/i);
+    assert.match(check(report, "sandbox-safety").detail, /Fast\/Priority requests require confirmation\./);
+    assert.match(check(report, "sandbox-safety").detail, /UltraFast requests require confirmation\./);
+    const optOutReport = buildFriendlyDoctorReport({
+      rawDoctor, codexInstalled: true, codexAuthenticated: true,
+      guardrails: { allow_fast: false, allow_ultrafast: true }
+    });
+    assert.match(check(optOutReport, "sandbox-safety").detail, /Fast\/Priority requests require confirmation\./);
+    assert.match(check(optOutReport, "sandbox-safety").detail, /UltraFast confirmation opted out\./);
     assert.match(check(report, "storage-history").summary, /8 GiB.*12 local sessions/);
     for (const apiStatus of [{ configured: true, source: "setup" }, { disabled: true }]) {
       assert.equal(buildFriendlyDoctorReport({ rawDoctor, apiStatus }).overall_status, "healthy");
@@ -4766,6 +4932,10 @@ globalThis.fetch = (_, { signal }) => new Promise((resolve, reject) => {
       assert.ok(actionIndex >= 0 && approvalIndex > actionIndex && approvalIndex < args.indexOf("--"), name);
       assert.equal(args[approvalIndex - 1], "-c", name);
       assert.equal(args.includes("-a"), false, name);
+      if (name === "codex_review") {
+        assert.ok(args.includes('service_tier="default"'), "codex_review must default to service_tier=default");
+        assert.equal(args.includes("fast_mode"), false, "codex_review must not enable fast_mode by default");
+      }
     }
   });
 
@@ -6066,5 +6236,16 @@ describe("codex-worker & delegation consistency", () => {
     }
     assert.match(docs.rules, /single-shot|without retrying/i);
     assert.match(docs.swarm, /never let `codex-worker` auto-retry/i);
+
+    for (const name of ["rules", "rescue", "review", "swarm", "readme"]) {
+      const text = docs[name];
+      assert.match(text, /force_ask/, `${name} must document force_ask for elevated tiers`);
+      assert.match(text, /"fast"/, `${name} must mention fast tier guardrail`);
+      assert.match(text, /"priority"/, `${name} must mention priority tier guardrail`);
+      assert.match(text, /"ultrafast"/, `${name} must mention ultrafast tier guardrail`);
+      assert.match(text, /default(?:s)? to(?: `service_tier:)? `"default"`|`service_tier: "default"`/i, `${name} must document default service_tier`);
+      assert.doesNotMatch(text, /codex_review`? defaults to `?`?"fast"`?/i, `${name} must not say codex_review defaults to fast`);
+      assert.match(text, /escalate `service_tier`.*without explicit user confirmation/i, `${name} must forbid unconfirmed tier escalation`);
+    }
   });
 });

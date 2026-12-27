@@ -2,7 +2,7 @@
   <img src="assets/logo.svg" alt="OpenAI & Codex Suite" width="96" height="96" />
   <h1>OpenAI &amp; Codex Suite for Antigravity</h1>
   <p>Codex CLI and OpenAI Platform API tools, a low-quota worker, and an interactive dashboard.</p>
-  <img src="https://img.shields.io/badge/version-2.2.0-10A37F" alt="Version 2.2.0" />
+  <img src="https://img.shields.io/badge/version-2.2.1-10A37F" alt="Version 2.2.1" />
   <img src="https://img.shields.io/badge/node-%3E%3D20.3-2563EB" alt="Node >= 20.3" />
 </div>
 
@@ -34,7 +34,7 @@ npm ci --omit=dev
 
 The split avoids sending API tool schemas to the main model on every turn. Both servers use Node stdio and a 1,800-second timeout.
 
-For new coding or investigation tasks use `codex_run`; pass an explicit `cwd`, an appropriate `sandbox`, and optionally `model`, `effort`, `service_tier`, `approval_policy` and `approvals_reviewer`. Use `codex_resume` with the returned `thread_id` for follow-up, or `codex_fork` to branch its context. `worktree: true` requests a managed Git worktree. `codex_queue` supports queue management and `codex_worktrees` worktree inspection. `codex_review` supports standard, adversarial, design and two-pass reviews, including `scope: "files"` with `files` for static file review. It defaults to `service_tier: "fast"`.
+For new coding or investigation tasks use `codex_run`; pass an explicit `cwd`, an appropriate `sandbox`, and optionally `model`, `effort`, `service_tier`, `approval_policy` and `approvals_reviewer`. Use `codex_resume` with the returned `thread_id` for follow-up, or `codex_fork` to branch its context. `worktree: true` requests a managed Git worktree. `codex_queue` supports queue management and `codex_worktrees` worktree inspection. `codex_review` supports standard, adversarial, design and two-pass reviews, including `scope: "files"` with `files` for static file review. It defaults to `service_tier: "default"`.
 
 ## Low-quota delegation and swarms
 
@@ -59,7 +59,7 @@ Prompt:
 
 `codex-worker` forwards arguments verbatim in a single shot — it never invents unrequested flags (`approval_policy`, `approvals_reviewer`), never polls `manage_task` / `codex_job_status`, never retries/resumes/switches tiers on timeout or error, and sends one compact final report (status, error, `thread_id`, effective `sandbox`/`service_tier`, paths, and logs). Use parallel direct `codex_run` calls (for long/write tasks) or parallel `codex-worker` calls for parallel Codex work. `/swarm` uses Antigravity workers, defaulting to the coordinator's model, and does not provide native GPT workers; do not override `/swarm` worker models unless the user asks. `workspace: "share"` shares Antigravity directory storage; Codex's `worktree: true` requests a Git worktree. `swarm add{fork}` forks Antigravity worker context, while `codex_fork` forks a Codex thread. A swarm worker without MCP can fall back to local `codex exec`; its sessions are indexed into the dashboard.
 
-The guardrail normally asks before `service_tier: "ultrafast"`. Opt out with `OPENAI_SUITE_ALLOW_ULTRAFAST=1` or set `{"allow_ultrafast": true}` in `PLUGIN_DATA/guardrails.json`. `run_workflow` automatically denies `ask` hook decisions, so plan for that when using guarded options. Respect other approval and sandbox settings.
+The guardrail enforces `force_ask` (ignoring Always Allow) for `service_tier: "fast"`, `"priority"` (2× usage/pricing), and `"ultrafast"`, as well as `enable_features` entries `"fast_mode"` and `"ultrafast_mode"`. Opt out independently with `OPENAI_SUITE_ALLOW_FAST=1` / `OPENAI_SUITE_ALLOW_ULTRAFAST=1`, `OPENAI_SUITE_GUARD_ALLOW` (`fast`, `priority`, `ultrafast`), or `{"allow_fast": true}` / `{"allow_ultrafast": true}` in `PLUGIN_DATA/guardrails.json`. `run_workflow` automatically denies `ask`/`force_ask` hook decisions, so plan for that when using guarded options. `timeout_sec` defaults to `600` (max `1800`); neither `codex-worker` nor the parent agent may escalate `service_tier` on timeout or retry without explicit user confirmation. Respect other approval and sandbox settings.
 
 ## OpenAI API
 

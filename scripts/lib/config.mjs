@@ -457,10 +457,18 @@ export function getOpenAiApiKeyStatus({ mode = "all" } = {}) {
 
 export function loadGuardrailsConfig({ env = process.env, pluginDataDir = env.PLUGIN_DATA } = {}) {
   const configPath = pluginDataDir ? path.join(pluginDataDir, "guardrails.json") : GUARDRAILS_CONFIG_PATH;
-  const allowed = /^(?:1|true|yes)$/i.test(String(env.OPENAI_SUITE_ALLOW_ULTRAFAST ?? "").trim()) ||
-    String(env.OPENAI_SUITE_GUARD_ALLOW ?? "").split(",").some(value => value.trim().toLowerCase() === "ultrafast") ||
-    readPluginConfig(configPath)?.allow_ultrafast === true;
-  return { allow_ultrafast: allowed };
+  const fileCfg = readPluginConfig(configPath);
+  const guardAllow = String(env.OPENAI_SUITE_GUARD_ALLOW ?? "")
+    .split(",")
+    .map((value) => value.trim().toLowerCase());
+  const allow_fast = /^(?:1|true|yes)$/i.test(String(env.OPENAI_SUITE_ALLOW_FAST ?? "").trim()) ||
+    guardAllow.includes("fast") ||
+    guardAllow.includes("priority") ||
+    fileCfg?.allow_fast === true;
+  const allow_ultrafast = /^(?:1|true|yes)$/i.test(String(env.OPENAI_SUITE_ALLOW_ULTRAFAST ?? "").trim()) ||
+    guardAllow.includes("ultrafast") ||
+    fileCfg?.allow_ultrafast === true;
+  return { allow_fast, allow_ultrafast };
 }
 
 export function getOpenAiBaseUrl() {

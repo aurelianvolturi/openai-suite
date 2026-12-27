@@ -12,13 +12,38 @@ const MALFORMED_PAYLOAD = {
   reason: "OpenAI & Codex Suite guardrail: malformed hook payload JSON; confirmation required."
 };
 
+function normalizeTier(raw) {
+  if (typeof raw !== "string") return null;
+  const tier = raw.trim().toLowerCase();
+  if (tier === "fast" || tier === "priority") return "fast";
+  if (tier === "ultrafast" || tier === "ultra_fast" || tier === "ultra-fast") return "ultrafast";
+  return null;
+}
+
+function parseGuardAllow(env) {
+  return String(env.OPENAI_SUITE_GUARD_ALLOW ?? "")
+    .split(",")
+    .map((value) => value.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+function allowsFast(env, guardrailsConfig) {
+  const optOut = env.OPENAI_SUITE_ALLOW_FAST;
+  const allowed = parseGuardAllow(env);
+  return (
+    (typeof optOut === "string" && ["1", "true", "yes"].includes(optOut.trim().toLowerCase())) ||
+    allowed.includes("fast") ||
+    allowed.includes("priority") ||
+    guardrailsConfig?.allow_fast === true
+  );
+}
+
 function allowsUltrafast(env, guardrailsConfig) {
   const optOut = env.OPENAI_SUITE_ALLOW_ULTRAFAST;
+  const allowed = parseGuardAllow(env);
   return (
-    (typeof optOut === "string" && ["1", "true", "yes"].includes(optOut.toLowerCase())) ||
-    String(env.OPENAI_SUITE_GUARD_ALLOW ?? "")
-      .split(",")
-      .some((value) => value.trim() === "ultrafast") ||
+    (typeof optOut === "string" && ["1", "true", "yes"].includes(optOut.trim().toLowerCase())) ||
+    allowed.includes("ultrafast") ||
     guardrailsConfig?.allow_ultrafast === true
   );
 }
@@ -74,21 +99,49 @@ function evaluateCall({ toolName, args, malformed }, options) {
       "trust=true permanently adds cwd as trusted in ~/.codex/config.toml"
     );
   }
-  const requiresConfirmation = reasons.length > 0;
-  if (
-    args.service_tier === "ultrafast" &&
-    !allowsUltrafast(options.env ?? {}, options.guardrailsConfig)
-  ) {
-    reasons.push(
-      toolName === "openai_responses"
-        ? "service_tier='ultrafast' requests an elevated OpenAI Platform API service tier"
-        : "service_tier='ultrafast' consumes ChatGPT subscription rate-limit windows much faster"
-    );
+  const env = options.env ?? {};
+  const guardrailsConfig = options.guardrailsConfig;
+  const tierGroup = normalizeTier(args.service_tier);
+  const rawTier = typeof args.service_tier === "string" ? args.service_tier.trim() : "";
+  const enabledFeatures = Array.isArray(args.enable_features)
+    ? args.enable_features.filter((f) => typeof f === "string").map((f) => f.trim().toLowerCase())
+    : [];
+
+  const requestsFastTier = tierGroup === "fast";
+  const requestsFastFeature = enabledFeatures.includes("fast_mode");
+  if ((requestsFastTier || requestsFastFeature) && !allowsFast(env, guardrailsConfig)) {
+    if (requestsFastTier) {
+      reasons.push(
+        toolName === "openai_responses"
+          ? `service_tier='${rawTier}' requests an elevated OpenAI Platform API service tier (2x pricing)`
+          : `service_tier='${rawTier}' consumes ChatGPT subscription rate-limit windows 2x faster`
+      );
+    } else {
+      reasons.push(
+        "enable_features=['fast_mode'] consumes ChatGPT subscription rate-limit windows 2x faster"
+      );
+    }
+  }
+
+  const requestsUltraTier = tierGroup === "ultrafast";
+  const requestsUltraFeature = enabledFeatures.includes("ultrafast_mode");
+  if ((requestsUltraTier || requestsUltraFeature) && !allowsUltrafast(env, guardrailsConfig)) {
+    if (requestsUltraTier) {
+      reasons.push(
+        toolName === "openai_responses"
+          ? "service_tier='ultrafast' requests an elevated OpenAI Platform API service tier"
+          : "service_tier='ultrafast' consumes ChatGPT subscription rate-limit windows much faster"
+      );
+    } else {
+      reasons.push(
+        "enable_features=['ultrafast_mode'] consumes ChatGPT subscription rate-limit windows much faster"
+      );
+    }
   }
 
   if (reasons.length > 0) {
     return {
-      decision: requiresConfirmation ? "force_ask" : "ask",
+      decision: "force_ask",
       reason: `OpenAI & Codex Suite guardrail: ${reasons.join("; ")}.`
     };
   }
